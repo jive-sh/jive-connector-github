@@ -1,16 +1,13 @@
-# jive-connector-git-host-github
+# jive-connector-github
 
-Connects a GitHub account to [Jive](https://jive.sh) and lets an organization's pipelines and workflows use it without
-ever holding it. It is a [Convex component](https://docs.convex.dev/components): the component keeps the account's
-token sealed, and every use of it is one function call, checked against a grant before GitHub is asked anything.
-
-A pipeline that needs GitHub usually gets a personal access token in a secret, which every job that can read the secret
-can use for everything the token can do. Here a job gets no GitHub credential at all. It asks for one operation on one
-repository, the component does it, and a job without a grant for that operation on that repository is refused.
+Connect one GitHub account to [Jive](https://jive.sh) to use its organizations, repositories, and GitHub Pages sites.
+The [Convex component](https://docs.convex.dev/components) seals the account's authorization and checks each job's
+grant before calling GitHub. A job can fetch repository source or publish site files through the same connection,
+with no GitHub token to distribute to the job.
 
 ```ts
 // An installing app's function: the source of one repository at one commit, for a job allowed to read it.
-const link = await ctx.runAction(components.gitHostGithub.repositories.archiveLink, {
+const link = await ctx.runAction(components.github.repositories.archiveLink, {
   connection, // from connection.connect
   caller: { holder: "repository:1234", organization }, // who asks and for which organization, as the app verified both
   id: "acme/site",
@@ -20,10 +17,10 @@ const link = await ctx.runAction(components.gitHostGithub.repositories.archiveLi
 // { status: "refused", reason: "repository:1234 has no grant of \"read\" on the repository \"acme/site\"" }
 ```
 
-It implements the git-host provider of
-[jive-abstract-connector-git-host](https://github.com/jive-sh/jive-abstract-connector-git-host), where the functions'
-arguments and answers are declared. What checks grants and seals the token is
-[jive-abstract-connector](https://github.com/jive-sh/jive-abstract-connector).
+The [git-host provider](https://github.com/jive-sh/jive-abstract-resource-provider-git-host) defines the organization
+and repository functions. The [static-site-host provider](https://github.com/jive-sh/jive-abstract-resource-provider-static-site-host)
+defines the site functions. [jive-abstract-connector](https://github.com/jive-sh/jive-abstract-connector) seals
+credentials and checks each call's grant.
 
 ## Install it
 
@@ -33,10 +30,10 @@ Import `githubIdentity` from the package root for the system, display name, and 
 // convex/convex.config.ts
 import { defineApp } from "convex/server";
 import { v } from "convex/values";
-import gitHostGithub from "jive-connector-git-host-github/convex.config.js";
+import github from "jive-connector-github/convex.config.js";
 
 const app = defineApp({ env: { CONNECTION_KEY: v.optional(v.string()) } });
-app.use(gitHostGithub, { env: { CONNECTION_KEY: app.env.CONNECTION_KEY } });
+app.use(github, { env: { CONNECTION_KEY: app.env.CONNECTION_KEY } });
 export default app;
 ```
 
@@ -49,8 +46,20 @@ accounts with `connection.activateAdditionalAccounts`, pin existing bindings to 
 
 ## What a connection can do
 
-The sign-in asks GitHub for two scopes, `repo` and `read:org`, and a token that comes back with any others, or fewer,
-is ended instead of kept.
+Select the resource types to enable for a new sign-in. The connector requests the union of their
+[GitHub OAuth scopes](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps) and ends
+any token whose granted scopes differ from the request.
+
+| Provider | Resource type | GitHub scope |
+| --- | --- | --- |
+| `git-host` | `organization` | `read:org` reads organization and team memberships and organization projects. |
+| `git-host` | `repository` | `repo` covers reading, provisioning and modifying public and private repositories. |
+| `static-site-host` | `site` | `repo` covers managing Pages settings and writing to the repository's publishing branch. |
+
+Use `connection.request({ requested, replacing })` to preview the warning. Each entry in `requested` names a
+`provider` and `resourceType`. Pass the existing connection ID and organization in `replacing` to see which
+enabled resource types the replacement sign-in will drop. For example, selecting only sites drops repository
+operations even though both use `repo`.
 
 | | What it does at GitHub | Permission |
 | --- | --- | --- |
@@ -62,11 +71,19 @@ is ended instead of kept.
 | `repositories.remove` | Nothing: answers `personNeeded` with its settings page. Deleting needs a scope no connection asks for | `administer` |
 | `organizations.get`, `list` | Reads the organizations the account belongs to | `read` |
 | `organizations.create`, `remove` | Nothing: answers `personNeeded` with GitHub's page. GitHub creates organizations only in a browser | `administer` |
+| `sites.create`, `update`, `remove` | Sets up a Pages site from `gh-pages`, changes its domain, or removes the site | `administer` |
+| `sites.list` | Lists Pages sites for a GitHub owner | `administer` |
+| `sites.get`, `publish`, `publication` | Reads the site, publishes a gzipped tar archive to `gh-pages`, or checks the build status | `publish` |
 | `connection.issue` | Refuses. GitHub can't make a narrower token from this sign-in, and the connection's own token is given to nobody | |
 
 **A protected default branch** refuses force pushes and deletion to everyone, administrators included. It is a
 repository ruleset with nobody on its bypass list, which adds to the rules a repository already has. GitHub's free
 organization plan doesn't protect a private repository, so creating one there is refused before anything is created.
+
+**A Pages publication** writes one commit to the current head of `gh-pages`. The archive must contain
+`index.html` and `.nojekyll` at its root. A site's custom domain must match the archive's `CNAME`. The connector
+accepts at most 20 MiB compressed, 100 MiB unpacked, 8 MiB per file, and 5,000 files. If the branch moves during
+publication, its newer contents are preserved.
 
 **An id is `owner/name`, and GitHub ignores its case.** A renamed repository's old name is missing, although GitHub
 itself would redirect it. Each repository result includes GitHub's numeric repository ID as `immutableId`.
@@ -97,6 +114,14 @@ Connect with it only an account whose owner knows it is Jive signing in.
 
 Where GitHub gives an expiring token, it lasts eight hours, and the component renews it with a refresh token that
 works once and ends after six months without use.
+
+## Migrate an existing connection
+
+Both `jive-connector-git-host-github` and `jive-connector-static-site-host-github-pages` requested `repo` and
+`read:org`. Either credential covers all three resource types. An organization server can import the sealed
+credential through `connection.importSealed` with the same `CONNECTION_KEY`, the old system name (`github` or
+`github-pages`), and the resource types to enable. Existing GitHub authorization can carry over without a new
+sign-in. Bindings and grants move through the organization server's migration.
 
 ## Open questions
 

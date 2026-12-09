@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Effect, Result } from "effect";
+import { EVERY_RESOURCE_TYPE, resourceTypesCoveredBy } from "../src/component/github/credential";
 import { mayReceiveToken } from "../src/component/github/http/impl";
+import { scopesOf } from "../src/component/github/signIn";
 import { gitHubSystem } from "../src/component/github/system";
 import { CODE, FakeGitHub, REDIRECT, VERIFIER } from "./fake-github";
 
@@ -9,6 +11,8 @@ let system: ReturnType<typeof gitHubSystem>;
 const token = { accessToken: "good-token", refreshToken: null };
 const immutableIds = null;
 const BROUGHT = JSON.stringify({ code: CODE, codeVerifier: VERIFIER, redirectUri: REDIRECT });
+const ORGANIZATIONS_ONLY = [{ provider: "git-host", resourceType: "organization" }];
+const exchange = (blob: string, requested = EVERY_RESOURCE_TYPE) => system.exchange({ blob, requested });
 const PROTECTING = { id: 1, enforcement: "active", bypass_actors: [], rules: [{ type: "deletion" }, { type: "non_fast_forward" }] };
 
 beforeEach(() => {
@@ -28,9 +32,9 @@ const spec = { organization: "acme", name: "site", visibility: "public" as const
 describe("the sign-in", () => {
   test("exchanges the one-time code, with its verifier, for an expiring credential and its account", async () => {
     const before = Date.now();
-    const { credential, account } = await ask(system.exchange({ blob: BROUGHT }));
+    const { credential, account } = await ask(exchange(BROUGHT));
     expect(account).toEqual({ id: "42", name: "Person" });
-    expect(JSON.parse(credential.blob)).toEqual({ accessToken: "issued-token-1", refreshToken: "refresh-token-1" });
+    expect(JSON.parse(credential.blob)).toEqual({ accessToken: "issued-token-1", refreshToken: "refresh-token-1", scopes: ["repo", "read:org"] });
     expect(credential.refreshable).toBe(true);
     expect(credential.expiresAt).toBeGreaterThanOrEqual(before + 28_800_000);
     expect(credential.expiresAt).toBeLessThanOrEqual(Date.now() + 28_800_000);
@@ -38,13 +42,13 @@ describe("the sign-in", () => {
 
   test("a token GitHub gives no end is kept as one that never expires and can't be renewed", async () => {
     github.expires = false;
-    const { credential } = await ask(system.exchange({ blob: BROUGHT }));
+    const { credential } = await ask(exchange(BROUGHT));
     expect(credential.expiresAt).toBeNull();
     expect(credential.refreshable).toBe(false);
   });
 
   test("a code with another sign-in's verifier is refused", async () => {
-    expect(await failure(system.exchange({ blob: JSON.stringify({ code: CODE, codeVerifier: "w".repeat(43), redirectUri: REDIRECT }) }))).toContain("bad_verification_code");
+    expect(await failure(exchange(JSON.stringify({ code: CODE, codeVerifier: "w".repeat(43), redirectUri: REDIRECT })))).toContain("bad_verification_code");
   });
 
   test.each([
@@ -54,31 +58,72 @@ describe("the sign-in", () => {
     { name: "no scope", scope: "" },
   ])("a token with $name is ended and never kept", async ({ scope }) => {
     github.grantedScope = scope;
-    expect(await failure(system.exchange({ blob: BROUGHT }))).toContain("were asked for");
+    expect(await failure(exchange(BROUGHT))).toContain("were asked for");
     expect(github.ended).toEqual(["issued-token-1"]);
   });
 
   test("GitHub naming offline_access among the scopes changes nothing", async () => {
     github.grantedScope = "offline_access,read:org,repo";
-    expect((await ask(system.exchange({ blob: BROUGHT }))).account.name).toBe("Person");
+    expect((await ask(exchange(BROUGHT))).account.name).toBe("Person");
   });
 
   test("a token whose account can't be read is ended", async () => {
     github.userBroken = true;
-    await failure(system.exchange({ blob: BROUGHT }));
+    await failure(exchange(BROUGHT));
     expect(github.ended).toEqual(["issued-token-1"]);
   });
 
   test("a blob that isn't a sign-in is refused before anything is sent", async () => {
-    for (const blob of ["", "gho_token", JSON.stringify({ accessToken: "x" })]) await failure(system.exchange({ blob }));
+    for (const blob of ["", "gho_token", JSON.stringify({ accessToken: "x" })]) await failure(exchange(blob));
     expect(github.seen).toEqual([]);
   });
 
   test("renews with the refresh token, and the one before it works no more", async () => {
-    const { credential } = await ask(system.exchange({ blob: BROUGHT }));
+    const { credential } = await ask(exchange(BROUGHT));
     const renewed = await ask(system.refresh({ blob: credential.blob }));
-    expect(JSON.parse(renewed.blob)).toEqual({ accessToken: "issued-token-2", refreshToken: "refresh-token-2" });
+    expect(JSON.parse(renewed.blob)).toEqual({ accessToken: "issued-token-2", refreshToken: "refresh-token-2", scopes: ["repo", "read:org"] });
     expect(await failure(system.refresh({ blob: credential.blob }))).toContain("bad_refresh_token");
+  });
+
+  test("a sign-in that asked for fewer scopes keeps a token with exactly those, and records them", async () => {
+    github.grantedScope = "read:org";
+    const { credential, covers } = await ask(exchange(BROUGHT, ORGANIZATIONS_ONLY));
+    expect(JSON.parse(credential.blob).scopes).toEqual(["read:org"]);
+    expect(covers).toEqual(ORGANIZATIONS_ONLY);
+  });
+
+  test("a sign-in that asked for fewer scopes ends a token GitHub gave more", async () => {
+    expect(await failure(exchange(BROUGHT, ORGANIZATIONS_ONLY))).toContain("were asked for");
+    expect(github.ended).toEqual(["issued-token-1"]);
+  });
+
+  test("a renewed token keeps the narrower scopes the credential recorded", async () => {
+    github.grantedScope = "read:org";
+    const { credential } = await ask(exchange(BROUGHT, ORGANIZATIONS_ONLY));
+    expect(JSON.parse((await ask(system.refresh({ blob: credential.blob }))).blob).scopes).toEqual(["read:org"]);
+  });
+
+  test.each([
+    { name: "broader scopes", scope: "repo,read:org" },
+    { name: "missing scopes", scope: "" },
+  ])("ends a renewed token with $name", async ({ scope }) => {
+    github.grantedScope = "read:org";
+    const { credential } = await ask(exchange(BROUGHT, ORGANIZATIONS_ONLY));
+    github.grantedScope = scope;
+    expect(await failure(system.refresh({ blob: credential.blob }))).toContain("were asked for");
+    expect(github.ended).toEqual(["issued-token-2"]);
+  });
+
+  test("a credential sealed before credentials recorded scopes is read as the old connectors' repo and read:org", async () => {
+    const { credential } = await ask(exchange(BROUGHT));
+    const { scopes: _scopes, ...older } = JSON.parse(credential.blob);
+    expect(resourceTypesCoveredBy(scopesOf(JSON.stringify(older)))).toEqual(EVERY_RESOURCE_TYPE);
+    expect(JSON.parse((await ask(system.refresh({ blob: JSON.stringify(older) }))).blob).scopes).toEqual(["repo", "read:org"]);
+  });
+
+  test("a device sign-in asks GitHub for the scopes it is given", async () => {
+    await ask(system.startDevice({ scopes: ["read:org"] }));
+    expect(new URLSearchParams(github.seen.at(-1)?.body).get("scope")).toBe("read:org offline_access");
   });
 
   test("ends this one token, never the app's whole grant, and one already ended is fine", async () => {
@@ -94,7 +139,7 @@ describe("the sign-in", () => {
 
   test("no failure's message carries a code, verifier, token or secret", async () => {
     const messages = [
-      await failure(system.exchange({ blob: JSON.stringify({ code: "bad-code", codeVerifier: VERIFIER, redirectUri: REDIRECT }) })),
+      await failure(exchange(JSON.stringify({ code: "bad-code", codeVerifier: VERIFIER, redirectUri: REDIRECT }))),
       await failure(system.refresh({ blob: JSON.stringify({ accessToken: "a-token", refreshToken: "a-refresh" }) })),
       await failure(system.resources.repository.get({ token: { accessToken: "a-token", refreshToken: null }, immutableIds, id: "acme/site" })),
     ];

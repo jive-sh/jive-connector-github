@@ -68,6 +68,12 @@ describe("the GitHub sign-in page", () => {
     expect(filled).toEqual([]);
   });
 
+  test("requests only read:org when the extension selects organizations", async () => {
+    const { value, opened } = host((page) => answered(page, { code: "c", state: "state-value" }));
+    await Effect.runPromise(connect.run(value, [{ provider: "git-host", resourceType: "organization" }]));
+    expect(opened[0]?.searchParams.get("scope")).toBe("read:org offline_access");
+  });
+
   test.each<{ readonly name: string; readonly answer: Readonly<Record<string, string>>; readonly reason: string }>([
     { name: "another sign-in's state", answer: { code: "c", state: "other" }, reason: "isn't for this sign-in" },
     { name: "no state", answer: { code: "c" }, reason: "isn't for this sign-in" },
