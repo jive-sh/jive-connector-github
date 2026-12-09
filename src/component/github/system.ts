@@ -1,6 +1,6 @@
 import { Effect, Layer, pipe } from "effect";
 import { githubIdentity } from "../../identity";
-import { credentialFor, resourceTypesCoveredBy } from "./credential";
+import { credentialFor, EVERY_RESOURCE_TYPE, resourceTypesCoveredBy, type RequestedResource } from "./credential";
 import { GitHubFailure } from "./failure";
 import { gitHubHttpLayer, type GitHubAddresses } from "./http/impl";
 import type { GitHubHttp, GitHubToken } from "./http/interface";
@@ -27,15 +27,26 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
   return {
     system: githubIdentity.system,
     refusals: signIn.deviceRefusals,
-    startDevice: (input?: { readonly scopes: ReadonlyArray<string> }) => run(() => signIn.startDevice(input)),
-    exchange: (input: { readonly blob: string }) => run(() => signIn.exchange(input)),
+    startDevice: (input: { readonly scopes: ReadonlyArray<string> }) => run(() => signIn.startDevice(input)),
+    exchange: ({ blob, requested }: {
+      readonly blob: string;
+      readonly requested: ReadonlyArray<RequestedResource>;
+    }) => run(function* () {
+      const asked = credentialFor({ requested });
+      if (asked.status === "refused") return yield* new GitHubFailure({ message: asked.reason });
+      const exchanged = yield* signIn.exchange({ blob, scopes: asked.scopes });
+      return { ...exchanged, covers: [...resourceTypesCoveredBy(signIn.scopesOf(exchanged.credential.blob))] };
+    }),
     refresh: (input: { readonly blob: string }) => run(() => signIn.refresh(input)),
     end: (input: { readonly token: GitHubToken }) => run(() => signIn.endToken(input.token)),
     secretsOf: (token: GitHubToken): ReadonlyArray<string> => signIn.secretsOf(token),
     tokenOf: (blob: string): GitHubToken => signIn.tokenOf(blob),
-    credentialFor,
-    /** The resource types a sealed credential covers, from the scopes GitHub granted it. */
-    coveredBy: (blob: string) => resourceTypesCoveredBy(signIn.scopesOf(blob)),
+    credentialFor: (input: { readonly requested: ReadonlyArray<RequestedResource> }) => {
+      const asked = credentialFor(input);
+      if (asked.status === "refused") throw new Error(asked.reason);
+      return { request: { scopes: [...asked.scopes], parameters: {} }, warning: asked.warning };
+    },
+    legacyResources: EVERY_RESOURCE_TYPE,
     issue: () => Effect.succeed({ status: "refused" as const, reason: NO_NARROWER_CREDENTIAL }),
     resources: {
       organization: {

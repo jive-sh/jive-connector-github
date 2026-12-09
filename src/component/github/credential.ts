@@ -1,5 +1,6 @@
-import { gitHost } from "jive-abstract-connector-git-host";
-import { staticSiteHost } from "jive-abstract-connector-static-site-host";
+import type { ResourceTypeRef } from "jive-abstract-connector";
+import { gitHost } from "jive-abstract-resource-provider-git-host";
+import { staticSiteHost } from "jive-abstract-resource-provider-static-site-host";
 import { EXPIRING_TOKEN_SCOPE } from "../../oauth-app";
 
 /**
@@ -13,10 +14,7 @@ export type Scope = "repo" | "read:org";
 /** In the order a request names them, so one set of resource types always asks for the same text. */
 const SCOPE_ORDER: ReadonlyArray<Scope> = ["repo", "read:org"];
 
-export interface RequestedResource {
-  readonly provider: string;
-  readonly resourceType: string;
-}
+export type RequestedResource = ResourceTypeRef;
 
 /**
  * The narrowest scopes under which every function of the type works:
@@ -74,10 +72,5 @@ export const sameScopes = ({ granted, asked }: { readonly granted: ReadonlyArray
   return given.size === asked.length && asked.every((scope) => given.has(scope));
 };
 
-/** What a sign-in asks for when it names no resource types: all of them, as every sign-in before checkboxes did. */
-export const everyScope = (): ReadonlyArray<Scope> => {
-  const request = credentialFor({ requested: EVERY_RESOURCE_TYPE });
-  return request.status === "requested" ? request.scopes : [];
-};
 /** The scopes the sign-in asks GitHub for, with the one that makes the token expire and refresh. */
 export const scopeParameter = (scopes: ReadonlyArray<string>): string => [...scopes, EXPIRING_TOKEN_SCOPE].join(" ");

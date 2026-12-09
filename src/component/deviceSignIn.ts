@@ -4,6 +4,7 @@ import { defineDeviceSignIn, type DeviceSignInAttempt } from "jive-abstract-conn
 import { api } from "./_generated/api";
 import { query } from "./_generated/server";
 import { github } from "./connector";
+import { credentialFor } from "./github/credential";
 import { deviceRefusals, verificationUrl } from "./github/signIn";
 
 const deviceSignIn = defineDeviceSignIn({
@@ -11,12 +12,14 @@ const deviceSignIn = defineDeviceSignIn({
   name: "GitHub",
   verificationUrl,
   sealingKey: () => process.env["CONNECTION_KEY"],
-  begin: async () => {
-    const answer = await Effect.runPromise(Effect.result(github.startDevice()));
+  begin: async ({ requested }) => {
+    const asked = credentialFor({ requested });
+    if (asked.status === "refused") return asked;
+    const answer = await Effect.runPromise(Effect.result(github.startDevice({ scopes: asked.scopes })));
     return Result.isSuccess(answer) ? answer.success : null;
   },
-  approve: async (ctx, { owner, uses, deviceCode }): Promise<DeviceSignInAttempt> => {
-    const answer = await ctx.runAction(api.connection.connectShared, { owner, uses, blob: JSON.stringify({ deviceCode }) });
+  approve: async (ctx, { owner, uses, deviceCode, requested }): Promise<DeviceSignInAttempt> => {
+    const answer = await ctx.runAction(api.connection.connectShared, { owner, uses, requested, blob: JSON.stringify({ deviceCode }) });
     if (answer.status === "connected") return {
       status: "connected", account: answer.account.name, connectionId: answer.connection,
       ...("previousNotEnded" in answer && typeof answer.previousNotEnded === "string" ? { previousNotEnded: answer.previousNotEnded } : {}),

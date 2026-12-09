@@ -1,6 +1,9 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
+import { gitHost } from "jive-abstract-resource-provider-git-host";
+import { staticSiteHost } from "jive-abstract-resource-provider-static-site-host";
+import { EVERY_RESOURCE_TYPE } from "../src/component/github/credential";
 import schema from "../src/component/schema";
 import { CODE, DEVICE_CODE, FakeGitHub, REDIRECT, SOURCE_COMMIT, SOURCE_HEAD, USER_CODE, VERIFIER } from "./fake-github";
 
@@ -17,6 +20,9 @@ const ENVIRONMENT = ["CONNECTION_KEY", "GITHUB_API_URL", "GITHUB_WEB_URL"] as co
 const before = new Map(ENVIRONMENT.map((name) => [name, process.env[name]]));
 const JOB = { holder: "repository:1", organization: "org" };
 const BROUGHT = JSON.stringify({ code: CODE, codeVerifier: VERIFIER, redirectUri: REDIRECT });
+const ORGANIZATION = { provider: "git-host", resourceType: "organization" };
+const REPOSITORY = { provider: "git-host", resourceType: "repository" };
+const SITE = { provider: "static-site-host", resourceType: "site" };
 
 let github: FakeGitHub;
 let t: TestConvex<typeof schema>;
@@ -37,6 +43,7 @@ beforeEach(async () => {
     owner: "owner",
     uses: [{ organization: "org", reach: ["acme"] }, { organization: "org2", reach: ["freebies"] }],
     blob: BROUGHT,
+    requested: EVERY_RESOURCE_TYPE,
   });
   if (answer.status !== "connected") throw new Error(JSON.stringify(answer));
   connection = answer.connection;
@@ -48,7 +55,7 @@ afterAll(() => {
 });
 
 describe("GitHub device authorization", () => {
-  const start = (organization = "org") => run("deviceSignIn:start", { owner: "owner", organization });
+  const start = (organization = "org", requested = EVERY_RESOURCE_TYPE) => run("deviceSignIn:start", { owner: "owner", organization, requested });
   const uses = [{ organization: "org", reach: ["acme"] }, { organization: "org2", reach: ["freebies"] }];
   const poll = (requestId: string, owner = "owner", available = uses) => run("deviceSignIn:poll", { owner, requestId, uses: available });
   const permitPoll = () => t.run(async ({ db }) => {
@@ -111,6 +118,67 @@ describe("GitHub device authorization", () => {
     github.deviceVerificationUrl = "https://example.test/login/device";
     expect(await start()).toMatchObject({ status: "refused" });
     expect(await t.run(({ db }) => db.query("deviceSignIns").unique())).toBeNull();
+  });
+
+  test("requests repo for Pages and enables only Pages even though repo covers repositories", async () => {
+    const begun = await start("org", [SITE]);
+    expect(begun.status).toBe("started");
+    expect(new URLSearchParams(github.seen[0]?.body).get("scope")).toBe("repo offline_access");
+    await permitPoll();
+    github.deviceResult = "approved";
+    github.grantedScope = "repo";
+    expect(await poll(begun.requestId)).toMatchObject({ status: "connected", connectionId: connection });
+    const connected = await t.query(makeFunctionReference<"query">("connection:forOrganization"), { organization: "org" });
+    expect(connected).toEqual([expect.objectContaining({ connection, resources: [SITE] })]);
+  });
+});
+
+describe("the replacement warning", () => {
+  const request = makeFunctionReference<"query">("connection:request");
+  const replacing = () => ({ connection, organization: "org" });
+
+  test("names every enabled type omitted from the selection, even when it uses the same GitHub scope", async () => {
+    const selected = { requested: [SITE] };
+    const first = await t.query(request, selected);
+    const replacement = await t.query(request, { ...selected, replacing: replacing() });
+    expect(first).toMatchObject({ status: "ready", request: { scopes: ["repo"], parameters: {} } });
+    expect(replacement).toEqual({
+      ...first,
+      warning: `${first.warning} If you replace this sign-in, you’ll lose access to ${gitHost.resourceTypes.organization.label} and ${gitHost.resourceTypes.repository.label}.`,
+    });
+  });
+
+  test("adds no warning when all enabled types are selected again", async () => {
+    const selected = { requested: [ORGANIZATION, REPOSITORY, SITE] };
+    expect(await t.query(request, { ...selected, replacing: replacing() })).toEqual(await t.query(request, selected));
+  });
+
+  test("names Pages sites when they are omitted, even though repositories also use repo", async () => {
+    const selected = { requested: [ORGANIZATION, REPOSITORY] };
+    const first = await t.query(request, selected);
+    const replacement = await t.query(request, { ...selected, replacing: replacing() });
+    expect(replacement).toEqual({
+      ...first,
+      warning: `${first.warning} If you replace this sign-in, you’ll lose access to ${staticSiteHost.resourceTypes.site.label}.`,
+    });
+  });
+
+  test("uses the resources enabled on the current connection after a narrower sign-in", async () => {
+    github.grantedScope = "repo";
+    const replaced = await run("connection:connectShared", {
+      owner: "owner",
+      uses: [{ organization: "org", reach: ["acme"] }],
+      requested: [SITE],
+      blob: BROUGHT,
+    });
+    expect(replaced).toMatchObject({ status: "connected", connection });
+    const selected = { requested: [REPOSITORY] };
+    const first = await t.query(request, selected);
+    const replacement = await t.query(request, { ...selected, replacing: replacing() });
+    expect(replacement).toEqual({
+      ...first,
+      warning: `${first.warning} If you replace this sign-in, you’ll lose access to ${staticSiteHost.resourceTypes.site.label}.`,
+    });
   });
 });
 
@@ -388,7 +456,7 @@ describe("the credential", () => {
   });
 
   test("isn't connected from a code GitHub refuses", async () => {
-    const refused = await run("connection:connectShared", { owner: "another-owner", uses: [{ organization: "other", reach: ["acme"] }], blob: JSON.stringify({ code: "no", codeVerifier: VERIFIER, redirectUri: REDIRECT }) });
+    const refused = await run("connection:connectShared", { owner: "another-owner", uses: [{ organization: "other", reach: ["acme"] }], requested: EVERY_RESOURCE_TYPE, blob: JSON.stringify({ code: "no", codeVerifier: VERIFIER, redirectUri: REDIRECT }) });
     expect(refused).toMatchObject({ status: "refused" });
   });
 });

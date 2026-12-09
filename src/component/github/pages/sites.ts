@@ -1,7 +1,7 @@
 import { Effect, Option, pipe } from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import type { SystemResource } from "jive-abstract-connector";
-import type { staticSiteHost } from "jive-abstract-connector-static-site-host";
+import type { staticSiteHost } from "jive-abstract-resource-provider-static-site-host";
 import { GitHubFailure } from "../failure";
 import { mayReceiveToken, type GitHubAddresses } from "../http/impl";
 import type { GitHubToken } from "../http/interface";

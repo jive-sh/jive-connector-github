@@ -1,6 +1,6 @@
 import { Effect } from "effect";
 import type { Connect, ConnectFailed, ConnectHost } from "jive-abstract-connector";
-import { everyScope, scopeParameter } from "../component/github/credential";
+import { credentialFor, EVERY_RESOURCE_TYPE, scopeParameter, type RequestedResource } from "../component/github/credential";
 import { OAUTH_CLIENT_ID } from "../oauth-app";
 
 const AUTHORIZE = "https://github.com/login/oauth/authorize";
@@ -27,8 +27,10 @@ const sha256 = (text: string): Effect.Effect<Uint8Array> =>
  * It brings back GitHub's one-time code, never a token: the component exchanges it with the PKCE verifier, so a token
  * first exists there. The code is useless to anything that sees it without the verifier.
  */
-function* signIn(host: ConnectHost): Effect.fn.Return<string, ConnectFailed> {
+function* signIn(host: ConnectHost, requested: ReadonlyArray<RequestedResource>): Effect.fn.Return<string, ConnectFailed> {
   if (host.kind !== "extension") return yield* Effect.fail(failed("GitHub is connected from the Jive extension, which can read the address GitHub sends the browser back to"));
+  const credential = credentialFor({ requested });
+  if (credential.status === "refused") return yield* Effect.fail(failed(credential.reason));
   const state = yield* host.random();
   const codeVerifier = yield* host.random();
   if (!PKCE_VERIFIER.test(codeVerifier) || state === codeVerifier) return yield* Effect.fail(failed("the extension gave no usable random value"));
@@ -38,7 +40,7 @@ function* signIn(host: ConnectHost): Effect.fn.Return<string, ConnectFailed> {
   for (const [name, value] of Object.entries({
     client_id: OAUTH_CLIENT_ID,
     redirect_uri: REDIRECT_URI,
-    scope: scopeParameter(everyScope()),
+    scope: scopeParameter(credential.scopes),
     state,
     code_challenge: challenge,
     code_challenge_method: "S256",
@@ -56,9 +58,10 @@ function* signIn(host: ConnectHost): Effect.fn.Return<string, ConnectFailed> {
   return JSON.stringify({ code, codeVerifier, redirectUri: REDIRECT_URI });
 }
 
-export const connect: Connect = {
+export const connect = {
   hosts: ["extension"],
-  run: (host) => Effect.map(Effect.gen(() => signIn(host)), (blob) => ({ blob, expiresAt: null, refreshable: false })),
-};
+  run: (host: ConnectHost, requested = EVERY_RESOURCE_TYPE) =>
+    Effect.map(Effect.gen(() => signIn(host, requested)), (blob) => ({ blob, expiresAt: null, refreshable: false })),
+} satisfies Connect;
 
 export default connect;

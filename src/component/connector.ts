@@ -1,6 +1,6 @@
 import { defineConnector } from "jive-abstract-connector";
-import { gitHost } from "jive-abstract-connector-git-host";
-import { staticSiteHost } from "jive-abstract-connector-static-site-host";
+import { gitHost } from "jive-abstract-resource-provider-git-host";
+import { staticSiteHost } from "jive-abstract-resource-provider-static-site-host";
 import { GITHUB } from "./github/http/impl";
 import type { GitHubToken } from "./github/http/interface";
 import { gitHubSystem } from "./github/system";

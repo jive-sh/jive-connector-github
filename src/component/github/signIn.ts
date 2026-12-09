@@ -1,7 +1,7 @@
 import { Effect, Option, Schema, pipe } from "effect";
 import { EXPIRING_TOKEN_SCOPE } from "../../oauth-app";
 import { decoded, succeeded, unexpected } from "./answers";
-import { everyScope, sameScopes, scopeParameter } from "./credential";
+import { sameScopes, scopeParameter } from "./credential";
 import { GitHubFailure } from "./failure";
 import { GitHubHttp, type GitHubToken } from "./http/interface";
 
@@ -13,11 +13,9 @@ export interface Credential {
   readonly refreshable: boolean;
 }
 
-/** `scopes`: what the sign-in asked GitHub for, which the token must have exactly. */
-const askedScopes = { scopes: Schema.optionalKey(Schema.Array(Schema.String)) };
 const ConnectBlob = Schema.fromJsonString(Schema.Union([
-  Schema.Struct({ code: Schema.String, codeVerifier: Schema.String, redirectUri: Schema.String, ...askedScopes }),
-  Schema.Struct({ deviceCode: Schema.String, ...askedScopes }),
+  Schema.Struct({ code: Schema.String, codeVerifier: Schema.String, redirectUri: Schema.String }),
+  Schema.Struct({ deviceCode: Schema.String }),
 ]));
 
 /**
@@ -52,7 +50,7 @@ const DeviceCode = Schema.fromJsonString(Schema.Struct({
 
 export const verificationUrl = "https://github.com/login/device";
 
-export function* startDevice({ scopes }: { readonly scopes: ReadonlyArray<string> } = { scopes: everyScope() }) {
+export function* startDevice({ scopes }: { readonly scopes: ReadonlyArray<string> }) {
   const http = yield* GitHubHttp;
   const startedAt = Date.now();
   const answer = yield* http.deviceCode(scopeParameter(scopes));
@@ -148,7 +146,7 @@ function* askForToken(input: { readonly doing: string; readonly scopes: Readonly
   };
 }
 
-export function* exchange({ blob }: { readonly blob: string }): Effect.fn.Return<
+export function* exchange({ blob, scopes }: { readonly blob: string; readonly scopes: ReadonlyArray<string> }): Effect.fn.Return<
   { readonly credential: Credential; readonly account: { readonly id: string; readonly name: string } },
   GitHubFailure,
   GitHubHttp
@@ -157,7 +155,6 @@ export function* exchange({ blob }: { readonly blob: string }): Effect.fn.Return
   const maybeBrought = Schema.decodeUnknownOption(ConnectBlob)(blob);
   if (Option.isNone(maybeBrought)) return yield* new GitHubFailure({ message: `${doing}: what the connect code brought isn't a GitHub sign-in` });
   const brought = maybeBrought.value;
-  const scopes = brought.scopes ?? everyScope();
   const { token, credential } = yield* askForToken("deviceCode" in brought
     ? { deviceCode: brought.deviceCode, doing, scopes }
     : { form: { code: brought.code, code_verifier: brought.codeVerifier, redirect_uri: brought.redirectUri }, doing, scopes });

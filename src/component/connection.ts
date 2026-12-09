@@ -1,6 +1,6 @@
 import { connector } from "./connector";
 
-export const { status, forOrganization, types, forget, allow, issue, sealedOf, beginRefresh, releaseRefresh, reseal } = connector.connection;
+export const { status, forOrganization, types, forget, allow, issue, sealedOf, beginRefresh, releaseRefresh, reseal, offers, exportSealed } = connector.connection;
 export const store: typeof connector.connection.store = connector.connection.store;
 export const ofOrganization: typeof connector.connection.ofOrganization = connector.connection.ofOrganization;
 export const activateAdditionalAccounts: typeof connector.connection.activateAdditionalAccounts = connector.connection.activateAdditionalAccounts;
@@ -9,3 +9,5 @@ export const connect: typeof connector.connection.connect = connector.connection
 export const connectShared: typeof connector.connection.connectShared = connector.connection.connectShared;
 export const disconnect: typeof connector.connection.disconnect = connector.connection.disconnect;
 export const authorized: typeof connector.connection.authorized = connector.connection.authorized;
+export const request: typeof connector.connection.request = connector.connection.request;
+export const importSealed: typeof connector.connection.importSealed = connector.connection.importSealed;
