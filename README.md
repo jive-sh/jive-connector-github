@@ -52,7 +52,7 @@ any token whose granted scopes differ from the request.
 
 | Provider | Resource type | GitHub scope |
 | --- | --- | --- |
-| `git-host` | `organization` | `read:org` reads the account's organization and team memberships. |
+| `git-host` | `organization` | `read:org` reads organization and team memberships and organization projects. |
 | `git-host` | `repository` | `repo` covers reading, provisioning and modifying public and private repositories. |
 | `static-site-host` | `site` | `repo` covers managing Pages settings and writing to the repository's publishing branch. |
 
@@ -79,6 +79,11 @@ operations even though both use `repo`.
 **A protected default branch** refuses force pushes and deletion to everyone, administrators included. It is a
 repository ruleset with nobody on its bypass list, which adds to the rules a repository already has. GitHub's free
 organization plan doesn't protect a private repository, so creating one there is refused before anything is created.
+
+**A Pages publication** writes one commit to the current head of `gh-pages`. The archive must contain
+`index.html` and `.nojekyll` at its root. A site's custom domain must match the archive's `CNAME`. The connector
+accepts at most 20 MiB compressed, 100 MiB unpacked, 8 MiB per file, and 5,000 files. If the branch moves during
+publication, its newer contents are preserved.
 
 **An id is `owner/name`, and GitHub ignores its case.** A renamed repository's old name is missing, although GitHub
 itself would redirect it. Each repository result includes GitHub's numeric repository ID as `immutableId`.
@@ -109,6 +114,14 @@ Connect with it only an account whose owner knows it is Jive signing in.
 
 Where GitHub gives an expiring token, it lasts eight hours, and the component renews it with a refresh token that
 works once and ends after six months without use.
+
+## Migrate an existing connection
+
+Both `jive-connector-git-host-github` and `jive-connector-static-site-host-github-pages` requested `repo` and
+`read:org`. Either credential covers all three resource types. An organization server can import the sealed
+credential through `connection.importSealed` with the same `CONNECTION_KEY`, the old system name (`github` or
+`github-pages`), and the resource types to enable. Existing GitHub authorization can carry over without a new
+sign-in. Bindings and grants move through the organization server's migration.
 
 ## Open questions
 

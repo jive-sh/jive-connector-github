@@ -33,8 +33,8 @@ const SCOPES_OF_TYPE: ReadonlyArray<{ readonly provider: string; readonly resour
 
 /** What each scope lets the credential do, as GitHub's scope page describes it. */
 const CAN_DO: Readonly<Record<Scope, string>> = {
-  repo: "read and change the code, settings and GitHub Pages sites of every repository your GitHub account can reach, public or private, create repositories in your organizations, and manage your organizations' projects, invitations, team memberships and webhooks",
-  "read:org": "see which organizations and teams your GitHub account belongs to",
+  repo: "use your GitHub account’s permissions to read and change the code, settings and GitHub Pages sites of repositories, public or private, create repositories in your organizations, and manage projects, invitations, team memberships and webhooks",
+  "read:org": "see which organizations and teams your GitHub account belongs to and read organization projects",
 };
 
 /** Every resource type this connector offers, which a sign-in made before resources could be checked covered. */
@@ -60,7 +60,7 @@ export const credentialFor = ({ requested }: { readonly requested: ReadonlyArray
   return {
     status: "requested",
     scopes: asked,
-    warning: `This sign-in lets Jive ${abilities.join("; and ")}. It can't delete a repository. GitHub's page names the app "GitHub CLI". It lasts until you disconnect it here or revoke it at https://github.com/settings/applications.`,
+    warning: `This sign-in lets Jive ${abilities.join(", and ")}. It can't delete a repository. GitHub's page names the app "GitHub CLI". You can disconnect it here or revoke it at https://github.com/settings/applications.`,
   };
 };
 
