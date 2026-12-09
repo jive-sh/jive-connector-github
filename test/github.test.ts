@@ -30,7 +30,7 @@ describe("the sign-in", () => {
     const before = Date.now();
     const { credential, account } = await ask(system.exchange({ blob: BROUGHT }));
     expect(account).toEqual({ id: "42", name: "Person" });
-    expect(JSON.parse(credential.blob)).toEqual({ accessToken: "issued-token-1", refreshToken: "refresh-token-1" });
+    expect(JSON.parse(credential.blob)).toEqual({ accessToken: "issued-token-1", refreshToken: "refresh-token-1", scopes: ["repo", "read:org"] });
     expect(credential.refreshable).toBe(true);
     expect(credential.expiresAt).toBeGreaterThanOrEqual(before + 28_800_000);
     expect(credential.expiresAt).toBeLessThanOrEqual(Date.now() + 28_800_000);
@@ -77,8 +77,51 @@ describe("the sign-in", () => {
   test("renews with the refresh token, and the one before it works no more", async () => {
     const { credential } = await ask(system.exchange({ blob: BROUGHT }));
     const renewed = await ask(system.refresh({ blob: credential.blob }));
-    expect(JSON.parse(renewed.blob)).toEqual({ accessToken: "issued-token-2", refreshToken: "refresh-token-2" });
+    expect(JSON.parse(renewed.blob)).toEqual({ accessToken: "issued-token-2", refreshToken: "refresh-token-2", scopes: ["repo", "read:org"] });
     expect(await failure(system.refresh({ blob: credential.blob }))).toContain("bad_refresh_token");
+  });
+
+  test("a sign-in that asked for fewer scopes keeps a token with exactly those, and records them", async () => {
+    github.grantedScope = "read:org";
+    const { credential } = await ask(system.exchange({ blob: JSON.stringify({ code: CODE, codeVerifier: VERIFIER, redirectUri: REDIRECT, scopes: ["read:org"] }) }));
+    expect(JSON.parse(credential.blob).scopes).toEqual(["read:org"]);
+    expect(system.coveredBy(credential.blob)).toEqual([{ provider: "git-host", resourceType: "organization" }]);
+  });
+
+  test("a sign-in that asked for fewer scopes ends a token GitHub gave more", async () => {
+    expect(await failure(system.exchange({ blob: JSON.stringify({ code: CODE, codeVerifier: VERIFIER, redirectUri: REDIRECT, scopes: ["read:org"] }) }))).toContain("were asked for");
+    expect(github.ended).toEqual(["issued-token-1"]);
+  });
+
+  test("a renewed token keeps the narrower scopes the credential recorded", async () => {
+    github.grantedScope = "read:org";
+    const signIn = JSON.stringify({ code: CODE, codeVerifier: VERIFIER, redirectUri: REDIRECT, scopes: ["read:org"] });
+    const { credential } = await ask(system.exchange({ blob: signIn }));
+    expect(JSON.parse((await ask(system.refresh({ blob: credential.blob }))).blob).scopes).toEqual(["read:org"]);
+  });
+
+  test.each([
+    { name: "broader scopes", scope: "repo,read:org" },
+    { name: "missing scopes", scope: "" },
+  ])("ends a renewed token with $name", async ({ scope }) => {
+    github.grantedScope = "read:org";
+    const signIn = JSON.stringify({ code: CODE, codeVerifier: VERIFIER, redirectUri: REDIRECT, scopes: ["read:org"] });
+    const { credential } = await ask(system.exchange({ blob: signIn }));
+    github.grantedScope = scope;
+    expect(await failure(system.refresh({ blob: credential.blob }))).toContain("were asked for");
+    expect(github.ended).toEqual(["issued-token-2"]);
+  });
+
+  test("a credential sealed before credentials recorded scopes is read as the old connectors' repo and read:org", async () => {
+    const { credential } = await ask(system.exchange({ blob: BROUGHT }));
+    const { scopes: _scopes, ...older } = JSON.parse(credential.blob);
+    expect(system.coveredBy(JSON.stringify(older)).map(({ resourceType }) => resourceType)).toEqual(["organization", "repository", "site"]);
+    expect(JSON.parse((await ask(system.refresh({ blob: JSON.stringify(older) }))).blob).scopes).toEqual(["repo", "read:org"]);
+  });
+
+  test("a device sign-in asks GitHub for the scopes it is given", async () => {
+    await ask(system.startDevice({ scopes: ["read:org"] }));
+    expect(new URLSearchParams(github.seen.at(-1)?.body).get("scope")).toBe("read:org offline_access");
   });
 
   test("ends this one token, never the app's whole grant, and one already ended is fine", async () => {

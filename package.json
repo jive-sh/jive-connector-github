@@ -1,13 +1,13 @@
 {
   "$schema": "./package.schema.json",
-  "name": "jive-connector-git-host-github",
-  "description": "A Jive connector to GitHub: a Convex component that provisions and reads organizations and repositories through connected GitHub accounts, implementing jive-abstract-connector-git-host's contract.",
-  "version": "0.3.5",
+  "name": "jive-connector-github",
+  "description": "The Jive connector for a GitHub account: one Convex component, one GitHub sign-in, implementing the git-host provider (organizations and repositories) and the static-site-host provider (GitHub Pages sites).",
+  "version": "0.1.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
     "jive:cicd:get-config": "jive-connector-git-host cicd get-config",
-    "jive:cicd:build": "jive-connector-git-host cicd build",
+    "jive:cicd:build": "jive-connector-git-host cicd build && jive-connector-static-site-host cicd build",
     "jive:cicd:audit": "jive-connector-git-host cicd audit && bun test",
     "jive:cicd:deploy:plan": "jive-connector-git-host cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-connector-git-host cicd upload-artifacts",
@@ -17,8 +17,11 @@
   },
   "dependencies": {
     "effect": "4.1.7",
+    "fflate": "0.8.4",
     "jive-abstract-connector": "0.8.3",
-    "jive-abstract-connector-git-host": "0.1.9"
+    "jive-abstract-connector-git-host": "0.1.9",
+    "jive-abstract-connector-static-site-host": "0.1.4",
+    "modern-tar": "0.8.7"
   },
   "peerDependencies": {
     "convex": "^1.48.0"

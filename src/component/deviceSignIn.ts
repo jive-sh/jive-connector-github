@@ -1,6 +1,8 @@
+import { v } from "convex/values";
 import { Effect, Result } from "effect";
 import { defineDeviceSignIn, type DeviceSignInAttempt } from "jive-abstract-connector";
 import { api } from "./_generated/api";
+import { query } from "./_generated/server";
 import { github } from "./connector";
 import { deviceRefusals, verificationUrl } from "./github/signIn";
 
@@ -30,3 +32,15 @@ const deviceSignIn = defineDeviceSignIn({
 });
 
 export const { start, reserve, cancelStart, activate, poll, claim, finishPoll, present } = deviceSignIn;
+
+/** Recent states only. The organization can diagnose a sign-in without opening its code or credential. */
+export const diagnostics = query({
+  args: { organization: v.string() },
+  handler: async (ctx, { organization }) => (await ctx.db.query("deviceSignIns")
+    .filter((q) => q.eq(q.field("organization"), organization)).order("desc").take(20)).map(({ _creationTime, expiresAt, state }) => ({
+      createdAt: _creationTime, expiresAt, state: state.status,
+      result: state.status === "finished" ? state.result.status : null,
+      pollAt: state.status === "waiting" ? state.pollAt : null,
+      intervalMs: state.status === "waiting" ? state.intervalMs : null,
+    })),
+});

@@ -1,9 +1,11 @@
 import { Effect, Layer, pipe } from "effect";
 import { githubIdentity } from "../../identity";
+import { credentialFor, resourceTypesCoveredBy } from "./credential";
 import { GitHubFailure } from "./failure";
 import { gitHubHttpLayer, type GitHubAddresses } from "./http/impl";
 import type { GitHubHttp, GitHubToken } from "./http/interface";
 import * as organizations from "./organizations";
+import { githubPagesSites } from "./pages/sites";
 import * as repositories from "./repositories";
 import * as signIn from "./signIn";
 import { commitSource, dispatchLockPreparation, sourceWriteAccess, type SourceCommit } from "./sourceCommit";
@@ -25,12 +27,15 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
   return {
     system: githubIdentity.system,
     refusals: signIn.deviceRefusals,
-    startDevice: () => run(signIn.startDevice),
+    startDevice: (input?: { readonly scopes: ReadonlyArray<string> }) => run(() => signIn.startDevice(input)),
     exchange: (input: { readonly blob: string }) => run(() => signIn.exchange(input)),
     refresh: (input: { readonly blob: string }) => run(() => signIn.refresh(input)),
     end: (input: { readonly token: GitHubToken }) => run(() => signIn.endToken(input.token)),
     secretsOf: (token: GitHubToken): ReadonlyArray<string> => signIn.secretsOf(token),
     tokenOf: (blob: string): GitHubToken => signIn.tokenOf(blob),
+    credentialFor,
+    /** The resource types a sealed credential covers, from the scopes GitHub granted it. */
+    coveredBy: (blob: string) => resourceTypesCoveredBy(signIn.scopesOf(blob)),
     issue: () => Effect.succeed({ status: "refused" as const, reason: NO_NARROWER_CREDENTIAL }),
     resources: {
       organization: {
@@ -51,6 +56,7 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
         dispatchLockPreparation: (input: Parameters<typeof dispatchLockPreparation>[0]) => run(() => dispatchLockPreparation(input)),
         commitSource: (input: SourceCommit) => run(() => commitSource(input)),
       },
+      site: githubPagesSites(addresses),
     },
   };
 };

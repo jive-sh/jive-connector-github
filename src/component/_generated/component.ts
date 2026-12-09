@@ -167,6 +167,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       >;
     };
     deviceSignIn: {
+      diagnostics: FunctionReference<
+        "query",
+        "internal",
+        { organization: string },
+        any,
+        Name
+      >;
       poll: FunctionReference<
         "action",
         "internal",
@@ -493,6 +500,143 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               protected: boolean;
               url: string;
               visibility: "public" | "private";
+            };
+            status: "ready";
+          }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" }
+        | { status: "missing" },
+        Name
+      >;
+    };
+    sites: {
+      create: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          spec: {
+            domain?: string;
+            repository: { name: string; owner: string };
+          };
+        },
+        | {
+            resource: {
+              domain: string | null;
+              id: string;
+              revision: string | null;
+              url: string;
+            };
+            status: "ready";
+          }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      get: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | {
+            resource: {
+              domain: string | null;
+              id: string;
+              revision: string | null;
+              url: string;
+            };
+            status: "found";
+          }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      list: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          parent: { owner: string };
+        },
+        | {
+            resources: Array<{
+              domain: string | null;
+              id: string;
+              revision: string | null;
+              url: string;
+            }>;
+            status: "listed";
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      publication: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+          revision: string;
+        },
+        | { status: "building" }
+        | { status: "served" }
+        | { reason: string; status: "failed" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      publish: FunctionReference<
+        "action",
+        "internal",
+        {
+          archiveUrl: string;
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+          message: string;
+        },
+        | { revision: string; status: "published" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      remove: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | { status: "removed" }
+        | { status: "missing" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      update: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          changes: { domain?: string | null };
+          connection: string;
+          id: string;
+        },
+        | {
+            resource: {
+              domain: string | null;
+              id: string;
+              revision: string | null;
+              url: string;
             };
             status: "ready";
           }

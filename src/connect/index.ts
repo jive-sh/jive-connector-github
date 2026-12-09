@@ -1,6 +1,7 @@
 import { Effect } from "effect";
 import type { Connect, ConnectFailed, ConnectHost } from "jive-abstract-connector";
-import { EXPIRING_TOKEN_SCOPE, OAUTH_CLIENT_ID, SCOPES } from "../oauth-app";
+import { everyScope, scopeParameter } from "../component/github/credential";
+import { OAUTH_CLIENT_ID } from "../oauth-app";
 
 const AUTHORIZE = "https://github.com/login/oauth/authorize";
 /** RFC 7636's alphabet and lengths, which GitHub checks the verifier against. */
@@ -37,7 +38,7 @@ function* signIn(host: ConnectHost): Effect.fn.Return<string, ConnectFailed> {
   for (const [name, value] of Object.entries({
     client_id: OAUTH_CLIENT_ID,
     redirect_uri: REDIRECT_URI,
-    scope: [...SCOPES, EXPIRING_TOKEN_SCOPE].join(" "),
+    scope: scopeParameter(everyScope()),
     state,
     code_challenge: challenge,
     code_challenge_method: "S256",

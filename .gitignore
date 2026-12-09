@@ -8,3 +8,5 @@ package.schema.json
 example/convex/_generated
 # Commit messages, written to a file
 .messages
+# Commit messages and edit helpers, never committed
+.scratch
