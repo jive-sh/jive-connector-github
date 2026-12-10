@@ -45,6 +45,16 @@ const DEFAULT_THROTTLE_WAIT = Duration.seconds(60);
 const formatIssue = SchemaIssue.makeFormatterDefault();
 
 const Sha = Schema.Struct({ sha: Schema.String });
+const RepositoryIdentity = Schema.Struct({
+  id: Schema.Number,
+  name: Schema.String,
+  owner: Schema.Struct({ id: Schema.Number, login: Schema.String }),
+});
+
+export interface OwnedRepository extends Repository {
+  readonly repositoryId: string;
+  readonly ownerId: string;
+}
 
 const SiteResponse = Schema.Struct({
   build_type: Schema.OptionFromOptionalNullOr(Schema.Literals(["legacy", "workflow"])),
@@ -108,7 +118,7 @@ function throttleWait(response: HttpClientResponse.HttpClientResponse, answer: A
 export class GitHub {
   constructor(
     private readonly client: HttpClient.HttpClient,
-    private readonly input: { readonly apiUrl: string; readonly accessToken: string },
+    private readonly input: { readonly apiUrl: string; readonly accessToken: string; readonly ownedRepository?: OwnedRepository },
   ) {}
 
   /** The site, or none when the repository has no GitHub Pages site (or the account can't see the repository). */
@@ -241,8 +251,15 @@ export class GitHub {
     }
   }
 
+  /**
+   * A verified repository is addressed by its verified owner and name, never by its numeric ID. GitHub answers a moved
+   * repository's old owner and name with a redirect, which this client doesn't follow, while a numeric ID follows the
+   * repository to its new owner. So a transfer between `verifyOwner` and a write makes the write fail instead of landing
+   * outside the verified owner.
+   */
   private path({ owner, name }: Repository, rest: string): string {
-    return `repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${rest}`;
+    const target = this.input.ownedRepository ?? { owner, name };
+    return `repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.name)}/${rest}`;
   }
 
   private withBody(request: HttpClientRequest.HttpClientRequest, body: unknown): HttpClientRequest.HttpClientRequest {
@@ -252,20 +269,10 @@ export class GitHub {
   /** Sends one request, waiting out GitHub's throttling a few times. Any other answer is the caller's to read. */
   private *send(request: HttpClientRequest.HttpClientRequest): Effect.fn.Return<Answer, GitHubFailure> {
     const what = `${request.method} ${request.url}`;
-    const authorized = pipe(
-      request,
-      HttpClientRequest.prependUrl(`${this.input.apiUrl}/`),
-      HttpClientRequest.bearerToken(this.input.accessToken),
-      HttpClientRequest.setHeaders({ accept: "application/vnd.github+json", "x-github-api-version": GITHUB_API_VERSION, "user-agent": "jive-connector-static-site-host-github-pages" }),
-    );
     for (let retries = 0; ; retries += 1) {
-      const response = yield* pipe(
-        this.client.execute(authorized),
-        // Only the failure's kind: the HTTP client's own text quotes the request.
-        Effect.mapError((error) => new GitHubFailure({ message: `GitHub can't be reached (${what}): ${error.reason._tag}` })),
-      );
-      const text = yield* pipe(response.text, Effect.mapError(() => new GitHubFailure({ message: `GitHub's answer to ${what} ended early` })));
-      const answer = { status: response.status, text };
+      const owned = this.input.ownedRepository;
+      if (owned !== undefined) yield* this.verifyOwner(owned);
+      const { response, answer } = yield* this.request(request);
       const maybeWait = throttleWait(response, answer);
       if (Option.isNone(maybeWait)) return answer;
       if (retries >= THROTTLED_RETRIES || Duration.toMillis(maybeWait.value) > Duration.toMillis(LONGEST_THROTTLE_WAIT)) {
@@ -273,6 +280,34 @@ export class GitHub {
       }
       yield* Effect.sleep(maybeWait.value);
     }
+  }
+
+  /** Recheck the signed owner and repository before each Pages or Git Data request, including after throttling. */
+  private *verifyOwner(owned: OwnedRepository): Effect.fn.Return<void, GitHubFailure> {
+    const path = `repositories/${owned.repositoryId}`;
+    const { answer } = yield* this.request(HttpClientRequest.get(path));
+    const repository = yield* this.decode({ answer, path, schema: RepositoryIdentity });
+    if (String(repository.id) !== owned.repositoryId || String(repository.owner.id) !== owned.ownerId ||
+      repository.owner.login.toLowerCase() !== owned.owner || repository.name.toLowerCase() !== owned.name) {
+      return yield* new GitHubFailure({ message: "GitHub's repository or owner no longer matches the verified Pages deploy" });
+    }
+  }
+
+  private *request(request: HttpClientRequest.HttpClientRequest): Effect.fn.Return<{ readonly response: HttpClientResponse.HttpClientResponse; readonly answer: Answer }, GitHubFailure> {
+    const what = `${request.method} ${request.url}`;
+    const authorized = pipe(
+      request,
+      HttpClientRequest.prependUrl(`${this.input.apiUrl}/`),
+      HttpClientRequest.bearerToken(this.input.accessToken),
+      HttpClientRequest.setHeaders({ accept: "application/vnd.github+json", "x-github-api-version": GITHUB_API_VERSION, "user-agent": "jive-connector-static-site-host-github-pages" }),
+    );
+    const response = yield* pipe(
+      this.client.execute(authorized),
+      // Only the failure's kind: the HTTP client's own text quotes the request.
+      Effect.mapError((error) => new GitHubFailure({ message: `GitHub can't be reached (${what}): ${error.reason._tag}` })),
+    );
+    const text = yield* pipe(response.text, Effect.mapError(() => new GitHubFailure({ message: `GitHub's answer to ${what} ended early` })));
+    return { response, answer: { status: response.status, text } };
   }
 
   private *decode<S extends Schema.Top & { readonly DecodingServices: never }>(input: {

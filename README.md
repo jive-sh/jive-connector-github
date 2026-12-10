@@ -87,8 +87,13 @@ publication, its newer contents are preserved.
 
 **An id is `owner/name`, and GitHub ignores its case.** A renamed repository's old name is missing, although GitHub
 itself would redirect it. Each repository result includes GitHub's numeric repository ID as `immutableId`.
-The connector refuses resource calls that rely on a grant pinned to an immutable ID. Its GitHub operations use names,
-and a name can move to another resource between calls. A separate grant allowing the name still permits the operation.
+Operations using names require a name grant. The verified Pages deploy route uses a separate exact repository grant
+for `sites.publish` and `sites.publication`. Before each request, those calls check that GitHub's repository ID,
+owner ID and names still match the signed deploy. Each request then addresses Pages and Git Data by that owner and
+name, never by the numeric ID, and redirects aren't followed. A repository moved to another owner therefore makes the
+call fail, because GitHub answers its old address with a redirect, while a numeric ID would follow it to the new
+owner. The ordinary Pages administration
+and read operations still use name grants.
 
 ## Connecting an account
 

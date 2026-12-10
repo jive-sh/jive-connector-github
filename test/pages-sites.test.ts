@@ -64,6 +64,72 @@ test("refuses every operation with a pinned grant before reading GitHub's addres
   expect(archive.authorizations).toEqual([]);
 });
 
+describe("verified repository publishing", () => {
+  const scoped = { ...call, id, immutableIds: ["42"], caller: { ...call.caller, holder: "pages-deploy:1001:42" } };
+  const scopedArchive = async () => {
+    const archive = serveArchive(await archiveOf(filesOf(site)));
+    stops.push(archive.stop);
+    return archive;
+  };
+
+  test("publishes and reads back the verified repository, without touching Pages settings or another branch", async () => {
+    const main = github.push({ branch: "main", files: { "README.md": "source" } });
+    const archive = await scopedArchive();
+    const published = await Effect.runPromise(sites().publish({ ...scoped, archiveUrl: archive.url, message: "Deploy docs" }));
+    expect(published).toEqual({ status: "published", revision: github.refs.get("gh-pages")! });
+    const revision = github.refs.get("gh-pages")!;
+    github.builds[0]!.status = "built";
+    expect(await Effect.runPromise(sites().publication({ ...scoped, revision }))).toEqual({ status: "served" });
+    expect(github.filesOf("gh-pages")).toEqual(site);
+    expect(github.refs.get("main")).toBe(main);
+    expect(github.requests.every(({ path }) => path === "repositories/42" || path.startsWith("repos/jive-sh/docs/"))).toBe(true);
+    expect(writes().every(({ path }) => path.startsWith("repos/jive-sh/docs/git/"))).toBe(true);
+    expect(archive.authorizations).toEqual([null]);
+  });
+
+  test.each([
+    { name: "another owner ID", identity: { owner: { id: 2002, login: "jive-sh" } } },
+    { name: "a reused repository name", identity: { id: 43 } },
+    { name: "another repository name", identity: { name: "server" } },
+  ])("refuses $name before archive download or GitHub writes", async ({ identity }) => {
+    github.identity = { ...github.identity, ...identity };
+    const archive = await scopedArchive();
+    await expect(Effect.runPromise(sites().publish({ ...scoped, archiveUrl: archive.url, message: "Deploy docs" }))).rejects.toThrow("no longer matches");
+    expect(writes()).toEqual([]);
+    expect(archive.authorizations).toEqual([]);
+  });
+
+  test("a transfer before the branch move stops publication", async () => {
+    const head = github.push({ branch: "gh-pages", files: { "index.html": "old" } });
+    const archive = await scopedArchive();
+    github.onRequest = ({ path }) => {
+      if (path.endsWith("git/commits")) github.identity.owner.id = 2002;
+    };
+    await expect(Effect.runPromise(sites().publish({ ...scoped, archiveUrl: archive.url, message: "Deploy docs" }))).rejects.toThrow("no longer matches");
+    expect(github.refs.get("gh-pages")).toBe(head);
+    expect(branchMoves()).toEqual([]);
+  });
+
+  test("a transfer between the owner check and the branch move leaves gh-pages where it was", async () => {
+    const head = github.push({ branch: "gh-pages", files: { "index.html": "old" } });
+    const archive = await scopedArchive();
+    // GitHub answers a moved repository's old owner and name with a redirect; its numeric ID would still follow it.
+    github.intercept = ({ method, path }) => method === "PATCH" && path === "repos/jive-sh/docs/git/refs/heads/gh-pages"
+      ? Response.json({ message: "Moved Permanently" }, { status: 307, headers: { location: `${github.url}/repositories/42/git/refs/heads/gh-pages` } })
+      : null;
+    await expect(Effect.runPromise(sites().publish({ ...scoped, archiveUrl: archive.url, message: "Deploy docs" }))).rejects.toThrow("HTTP 307");
+    expect(github.refs.get("gh-pages")).toBe(head);
+    expect(github.requests.some(({ path }) => path.startsWith("repositories/42/git/"))).toBe(false);
+  });
+
+  test("refuses a mismatched or unpinned grant before any request", async () => {
+    for (const immutableIds of [null, ["43"], ["42", "43"]]) {
+      await expect(Effect.runPromise(sites().publication({ ...scoped, immutableIds, revision: "rev" }))).rejects.toThrow("immutable ID grant");
+    }
+    expect(github.requests).toEqual([]);
+  });
+});
+
 describe("publish", () => {
   test("makes the branch hold exactly the archive's files, in one commit on the head it read", async () => {
     const head = github.push({ branch: "gh-pages", files: { "index.html": "old", "gone.html": "gone", ".nojekyll": "" }, build: "built" });

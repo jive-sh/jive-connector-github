@@ -41,6 +41,7 @@ export class FakeGitHub {
   /** Answers given instead of the API's own, in order, to requests the test names. */
   intercept: (request: { readonly method: string; readonly path: string }) => Response | null = () => null;
   token = "gho_connection";
+  identity = { id: 42, name: "docs", owner: { id: 1001, login: "jive-sh" }, default_branch: "main" };
   private readonly server: ReturnType<typeof Bun.serve>;
 
   constructor() {
@@ -104,14 +105,19 @@ export class FakeGitHub {
     const json = (status: number, value: unknown) => Response.json(value, { status });
     if (request.headers.get("authorization") !== `Bearer ${this.token}`) return json(401, { message: "Bad credentials" });
     const at = (prefix: string): string | null => path.startsWith(prefix) ? path.slice(prefix.length) : null;
+    if (path === "repositories/42") return json(200, this.identity);
+    const numeric = at("repositories/42/");
+    if (numeric !== null) return this.handleSite({ method: request.method, rest: numeric, body, json });
     const repository = /^repos\/([^/]+)\/([^/]+)\//.exec(path);
     if (repository === null) {
       if (/^orgs\/jive-sh\/repos$/.test(path)) return json(200, [{ name: "docs", owner: { login: "jive-sh" }, has_pages: this.pages !== null }, { name: "jive", owner: { login: "jive-sh" }, has_pages: false }]);
       return json(404, { message: "Not Found" });
     }
     if (`${repository[1]}/${repository[2]}`.toLowerCase() !== "jive-sh/docs") return json(404, { message: "Not Found" });
-    const rest = at(repository[0])!;
-    const method = request.method;
+    return this.handleSite({ method: request.method, rest: at(repository[0])!, body, json });
+  }
+
+  private handleSite({ method, rest, body, json }: { method: string; rest: string; body: any; json: (status: number, value: unknown) => Response }): Response {
     if (rest === "pages") {
       if (method === "POST") {
         if (this.pages !== null) return json(409, { message: "GitHub Pages is already enabled." });
@@ -171,7 +177,7 @@ export class FakeGitHub {
       this.moved({ branch, commit: body.sha });
       return json(200, {});
     }
-    return json(404, { message: `the fake has no ${method} ${path}` });
+    return json(404, { message: `the fake has no ${method} ${rest}` });
   }
 
   private moved(input: { readonly branch: string; readonly commit: string }): void {
