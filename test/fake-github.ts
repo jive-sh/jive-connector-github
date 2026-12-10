@@ -1,7 +1,8 @@
 /**
  * GitHub as this connector sees it, served on this machine: every address it calls, answering in the shapes GitHub
- * answered on 2026-11-30 (GET /repos, /orgs, /rules/branches, /rulesets, /tarball, and the free plan's 403), and for
- * what nobody may call in a test (creating, protecting, the OAuth exchange) in the shapes its API documents.
+ * answered on 2026-11-30 (GET /repos, /orgs, /rules/branches, /rulesets, /tarball, and the free plan's 403) and on
+ * 2026-12-10 (GET .../commits/{ref}/check-runs, its 422 for a ref that names no commit, and a renamed repository's 301),
+ * and for what nobody may call in a test (creating, protecting, the OAuth exchange) in the shapes its API documents.
  */
 
 export const CODE = "one-time-code";
@@ -32,9 +33,22 @@ export interface FakeRepository {
   classic: { enforce_admins: { enabled: boolean }; allow_force_pushes: { enabled: boolean }; allow_deletions: { enabled: boolean } } | null;
 }
 
+/** A check run as a test sets it. Its commit is the ref it is listed under unless it names another. */
+export interface FakeCheckRun {
+  readonly id: number;
+  readonly name: string;
+  readonly status: string;
+  readonly conclusion: string | null;
+  readonly title?: string | null;
+  readonly summary?: string | null;
+  readonly head_sha?: string;
+}
+
 export interface Seen {
   readonly method: string;
   readonly path: string;
+  /** The query string, `?` included, or "" for none. */
+  readonly query: string;
   readonly authorization: string | null;
   readonly body: string;
 }
@@ -44,8 +58,12 @@ export class FakeGitHub {
   repositories: Array<FakeRepository> = [];
   /** Old name to the repository it became. */
   renamed = new Map<string, string>();
+  /** The redirect an old name answers: 301, as GitHub answered a renamed repository's old name; tests also try 307. */
+  renamedStatus: 301 | 307 = 301;
   /** A name GitHub answers with another repository, without a redirect. */
   answeredAs = new Map<string, FakeRepository>();
+  /** A number GitHub answers with another repository. */
+  numberedAs = new Map<string, FakeRepository>();
   /** Lists rules of rulesets that aren't enforced, which GitHub says it doesn't. */
   listsInactiveRules = false;
   plans = new Map<string, string | null>([["acme", "team"], ["freebies", "free"], ["quiet", null]]);
@@ -62,6 +80,10 @@ export class FakeGitHub {
   rulesetRefusal: { readonly status: number; readonly message: string } | null = null;
   rulesetIgnored = false;
   archiveLocation: ((owner: string, name: string, ref: string) => string) | null = null;
+  /** Each ref's check runs, newest first as GitHub lists them, by `owner/name@ref`. A ref with none names no commit. */
+  checkRuns = new Map<string, Array<FakeCheckRun>>();
+  /** Changes a listed ref's runs once a listing's first page is answered, as runs starting during CI do. */
+  afterFirstCheckRunPage: ((runs: Array<FakeCheckRun>) => void) | null = null;
   sourceHead = SOURCE_HEAD;
   changeSourceHeadBeforeWrite = false;
   sourceCommitForbidden = false;
@@ -116,7 +138,7 @@ export class FakeGitHub {
     const url = new URL(request.url);
     const body = await request.text();
     const authorization = request.headers.get("authorization");
-    this.seen.push({ method: request.method, path: url.pathname, authorization, body });
+    this.seen.push({ method: request.method, path: url.pathname, query: url.search, authorization, body });
     if (request.method === "POST" && url.pathname === "/login/oauth/access_token") return this.oauth(new URLSearchParams(body));
     if (request.method === "POST" && url.pathname === "/login/device/code") {
       const form = new URLSearchParams(body);
@@ -223,24 +245,25 @@ export class FakeGitHub {
       return Response.json(this.json(this.add({ owner: login, name: body.name, visibility: body.visibility, default_branch: this.organizationDefaultBranch })), { status: 201 });
     }
     if (parts[0] === "repositories") {
-      const repository = this.repositories.find(({ id }) => String(id) === parts[1]);
+      const repository = this.numberedAs.get(parts[1]!) ?? this.repositories.find(({ id }) => String(id) === parts[1]);
       if (repository === undefined) return notFound();
-      return this.repository(method, repository, parts.slice(2), body);
+      return this.repository(method, repository, parts.slice(2), body, query);
     }
     if (parts[0] !== "repos") return notFound();
     const moved = this.renamed.get(`${parts[1]}/${parts[2]}`);
-    if (moved !== undefined) return new Response(null, { status: 301, headers: { location: `${this.address}/repositories/7` } });
+    if (moved !== undefined) return new Response(null, { status: this.renamedStatus, headers: { location: `${this.address}/repositories/7` } });
     const repository = this.answeredAs.get(`${parts[1]}/${parts[2]}`) ?? this.find(parts[1]!, parts[2]!);
     if (repository === undefined) return notFound();
-    return this.repository(method, repository, parts.slice(3), body);
+    return this.repository(method, repository, parts.slice(3), body, query);
   }
 
-  private repository(method: string, repository: FakeRepository, rest: ReadonlyArray<string>, body: any): Response {
+  private repository(method: string, repository: FakeRepository, rest: ReadonlyArray<string>, body: any, query: URLSearchParams): Response {
     const free = repository.visibility !== "public" && (this.plans.get(repository.owner) ?? "free") === "free";
     if (rest.length === 0) {
       if (method === "PATCH") Object.assign(repository, body);
       return Response.json(this.json(repository));
     }
+    if (rest[0] === "commits" && rest[2] === "check-runs") return this.checkRunPage(repository, rest[1]!, query);
     if (rest[0] === "commits") {
       return rest[1] === this.sourceHead ? Response.json({ sha: this.sourceHead })
         : Response.json({ message: "Not Found" }, { status: 404 });
@@ -271,5 +294,31 @@ export class FakeGitHub {
       return Response.json({ name: body.new_name }, { status: 201 });
     }
     return Response.json({ message: "Not Found" }, { status: 404 });
+  }
+
+  /** One page of a ref's check runs, each in the shape of a run GitHub listed for jive-sh/jive-connector-github. */
+  private checkRunPage(repository: FakeRepository, ref: string, query: URLSearchParams): Response {
+    const runs = this.checkRuns.get(`${repository.owner}/${repository.name}@${ref}`);
+    if (runs === undefined) {
+      return Response.json({ message: `No commit found for SHA: ${ref}`, documentation_url: "https://docs.github.com/rest/checks/runs#list-check-runs-for-a-git-reference", status: "422" }, { status: 422 });
+    }
+    const size = Math.min(Number(query.get("per_page") ?? "30"), 100);
+    const page = Number(query.get("page") ?? "1");
+    const answer = Response.json({ total_count: runs.length, check_runs: runs.slice((page - 1) * size, page * size).map((run) => {
+      const address = `https://api.github.com/repos/${repository.owner}/${repository.name}/check-runs/${run.id}`;
+      const job = `https://github.com/${repository.owner}/${repository.name}/actions/runs/48449956435/job/${run.id}`;
+      return {
+        id: run.id, name: run.name, node_id: `CR_${run.id}`, head_sha: run.head_sha ?? ref, external_id: "12fbdbbb-84f4-5ead-a106-66d46d01d519",
+        url: address, html_url: job, details_url: job, status: run.status, conclusion: run.conclusion,
+        started_at: "2026-12-10T01:37:58Z", completed_at: run.status === "completed" ? "2026-12-10T01:38:58Z" : null,
+        output: { title: run.title ?? null, summary: run.summary ?? null, text: null, annotations_count: 0, annotations_url: `${address}/annotations` },
+        check_suite: { id: 130975699518 },
+        app: { id: 15368, slug: "github-actions", node_id: "MDM6QXBwMTUzNjg=", name: "GitHub Actions", owner: { login: "github", id: 9919, type: "Organization" } },
+        pull_requests: [],
+        deployment: null,
+      };
+    }) });
+    if (page === 1) this.afterFirstCheckRunPage?.(runs);
+    return answer;
   }
 }

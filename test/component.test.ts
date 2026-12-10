@@ -265,6 +265,28 @@ describe("a job", () => {
     expect(github.seen).toEqual([]);
   });
 
+  test("with a read grant gets the check runs of that repository, and no other", async () => {
+    github.add({ owner: "acme", name: "site" });
+    github.add({ owner: "acme", name: "other" });
+    github.checkRuns.set("acme/site@main", [{ id: 1, name: "build", status: "completed", conclusion: "success" }]);
+    await allow([{ instance: "acme/site", permission: "read" }]);
+    const runsOf = (id: string) => run("repositories:checkRuns", { connection, caller: JOB, id, ref: "main" });
+    expect(await runsOf("Acme/Site")).toEqual({ status: "found", runs: [{ name: "build", status: "completed", conclusion: "success", title: null, summary: null }] });
+    github.seen = [];
+    expect(await runsOf("acme/other")).toMatchObject({ status: "refused" });
+    expect(github.seen).toEqual([]);
+  });
+
+  test("with a grant of another permission reads no check runs, and GitHub isn't asked", async () => {
+    github.add({ owner: "acme", name: "site" });
+    for (const permission of ["provision", "administer", "write-source"]) {
+      await allow([{ instance: "acme/site", permission }]);
+      expect(await run("repositories:checkRuns", { connection, caller: JOB, id: "acme/site", ref: "main" }))
+        .toMatchObject({ status: "refused", reason: expect.stringContaining('no grant of "read"') });
+    }
+    expect(github.seen).toEqual([]);
+  });
+
   test("with no grant gets nothing from any function, and GitHub isn't asked", async () => {
     github.add({ owner: "acme", name: "site" });
     for (const [name, args] of [
@@ -274,6 +296,7 @@ describe("a job", () => {
       ["repositories:update", { id: "acme/site", changes: { name: "x" } }],
       ["repositories:remove", { id: "acme/site" }],
       ["repositories:archiveLink", { id: "acme/site", ref: "main" }],
+      ["repositories:checkRuns", { id: "acme/site", ref: "main" }],
       ["organizations:get", { id: "acme" }],
       ["organizations:list", { parent: {} }],
     ] as const) expect(await run(name, { connection, caller: JOB, ...args })).toMatchObject({ status: "refused" });
@@ -391,6 +414,28 @@ describe("immutable ID grants", () => {
       { instance: "acme/site", permission: "read" },
     ]);
     expect((await link()).status).toBe("issued");
+  });
+
+  test("read check runs only with the pin the grant names, at the repository's owner and name", async () => {
+    github.add({ owner: "acme", name: "site" });
+    github.checkRuns.set(`acme/site@${SOURCE_HEAD}`, [{ id: 1, name: "build", status: "completed", conclusion: "success" }]);
+    await grantRead("1000");
+    const runsOf = (pin?: { readonly repositoryImmutableId: string; readonly ownerImmutableId: string }) =>
+      run("repositories:checkRuns", { connection, caller: JOB, id: "acme/site", ref: SOURCE_HEAD, ...(pin === undefined ? {} : { pin }) });
+    expect(await runsOf()).toMatchObject({ status: "refused", reason: expect.stringContaining("immutable ID grant") });
+    expect(github.seen).toEqual([]);
+    expect(await runsOf({ repositoryImmutableId: "1000", ownerImmutableId: "84" })).toMatchObject({ status: "found", runs: [{ name: "build" }] });
+    expect(github.requests("GET")).toEqual(["/repositories/1000", `/repos/acme/site/commits/${SOURCE_HEAD}/check-runs`]);
+  });
+
+  test("a pinned repository now under another owner is missing, and no check runs are read at its old name", async () => {
+    github.add({ owner: "other", name: "site" });
+    github.add({ owner: "acme", name: "site" });
+    github.checkRuns.set(`acme/site@${SOURCE_HEAD}`, [{ id: 1, name: "build", status: "completed", conclusion: "success" }]);
+    await grantRead("1000");
+    const pin = { repositoryImmutableId: "1000", ownerImmutableId: "84" };
+    expect(await run("repositories:checkRuns", { connection, caller: JOB, id: "acme/site", ref: SOURCE_HEAD, pin })).toEqual({ status: "missing" });
+    expect(github.requests("GET")).toEqual(["/repositories/1000"]);
   });
 
   test("refuses a pinned organization read before querying GitHub", async () => {

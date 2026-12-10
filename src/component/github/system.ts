@@ -1,5 +1,6 @@
 import { Effect, Layer, pipe } from "effect";
 import { githubIdentity } from "../../identity";
+import { checkRuns } from "./checkRuns";
 import { credentialFor, EVERY_RESOURCE_TYPE, resourceTypesCoveredBy, type RequestedResource } from "./credential";
 import { GitHubFailure } from "./failure";
 import { gitHubHttpLayer, type GitHubAddresses } from "./http/impl";
@@ -63,6 +64,7 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
         update: byName(repositories.update),
         remove: byName(repositories.remove),
         archiveLink: (input: Parameters<typeof repositories.archiveLink>[0]) => run(() => repositories.archiveLink(input)),
+        checkRuns: (input: Parameters<typeof checkRuns>[0]) => run(() => checkRuns(input)),
         sourceWriteAccess: (input: Parameters<typeof sourceWriteAccess>[0]) => run(() => sourceWriteAccess(input)),
         dispatchLockPreparation: (input: Parameters<typeof dispatchLockPreparation>[0]) => run(() => dispatchLockPreparation(input)),
         commitSource: (input: SourceCommit) => run(() => commitSource(input)),

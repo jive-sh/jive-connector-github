@@ -8,6 +8,7 @@ const FULL_COMMIT = /^[0-9a-f]{40}$/;
 /** Git lets any prefix of a commit's hash name it, so a short one could name a commit only a fork has. */
 const SHORT_COMMIT = /^[0-9a-fA-F]{4,39}$/;
 const REF_CHARACTERS = /^[A-Za-z0-9._/+-]{1,200}$/;
+const NUMERIC_ID = /^[1-9][0-9]{0,15}$/;
 
 export interface RepositoryName {
   readonly owner: string;
@@ -17,6 +18,9 @@ export interface RepositoryName {
 export const isOrganizationName = (name: string): boolean => ORGANIZATION.test(name);
 
 export const isRepositoryName = (name: string): boolean => REPOSITORY.test(name) && name !== "." && name !== "..";
+
+/** GitHub's own lasting number for a repository or an account, which a grant pins. */
+export const isNumericId = (id: string): boolean => NUMERIC_ID.test(id);
 
 export const parseRepositoryId = (id: string): Option.Option<RepositoryName> => {
   const [owner, name, ...rest] = id.split("/");

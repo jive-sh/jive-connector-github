@@ -2,7 +2,7 @@ import { Effect, Option, Schema, pipe } from "effect";
 import { decoded, isMissing, reasonOf, succeeded, unexpected } from "./answers";
 import { GitHubFailure } from "./failure";
 import { GitHubHttp, type GitHubToken } from "./http/interface";
-import { isArchiveRef, isOrganizationName, isRepositoryName, parseRepositoryId, repositoryId, type RepositoryName } from "./names";
+import { isArchiveRef, isNumericId, isOrganizationName, isRepositoryName, parseRepositoryId, repositoryId, type RepositoryName } from "./names";
 import * as organizations from "./organizations";
 import { pages } from "./pages";
 import { isProtected, protect } from "./protection";
@@ -230,7 +230,6 @@ const ArchiveRepository = Schema.fromJsonString(Schema.Struct({
   private: Schema.Boolean,
 }));
 const ArchiveCommit = Schema.fromJsonString(Schema.Struct({ sha: Schema.String }));
-const providerId = /^[1-9][0-9]{0,15}$/;
 const commitSha = /^[0-9a-f]{40}$/;
 
 /**
@@ -257,7 +256,7 @@ export function* archiveLink({ token, id, ref, pin, immutableIds }: NamedReposit
   if (pin === undefined) {
     if (immutableIds !== null) return yield* new GitHubFailure({ message: "An immutable ID grant requires a repository and owner pin" });
   } else {
-    if (!providerId.test(pin.repositoryImmutableId) || !providerId.test(pin.ownerImmutableId) ||
+    if (!isNumericId(pin.repositoryImmutableId) || !isNumericId(pin.ownerImmutableId) ||
         !immutableIds?.includes(pin.repositoryImmutableId)) {
       return yield* new GitHubFailure({ message: "The archive pin requires an immutable ID grant on this repository" });
     }

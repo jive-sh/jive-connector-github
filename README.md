@@ -66,6 +66,7 @@ operations even though both use `repo`.
 | `repositories.create` | Creates the repository, names its default branch, and protects that branch | `provision` |
 | `repositories.get`, `list` | Reads it, and whether its default branch is protected | `read` |
 | `repositories.archiveLink` | Answers the address a ref's source downloads from, good for five minutes when the repository is private. For an immutable read grant, pass `pin: { repositoryImmutableId, ownerImmutableId }` and a full commit SHA in `ref`. | `read` |
+| `repositories.checkRuns` | Answers every check run GitHub [lists for a branch, tag or whole commit hash](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference), with GitHub's default filter, `latest`: each run's `name`, `status`, `conclusion`, and its output's `title` and `summary`. A ref GitHub has no commit for is missing. For an immutable read grant, pass `pin: { repositoryImmutableId, ownerImmutableId }`. | `read` |
 | `repositories.commitSource` | Appends one commit of whole files to the default branch, only while that branch's head is still `expectedHead` (`conflict` otherwise) and only for the repository and owner GitHub ids the grant pins | `write-source`, pinned |
 | `repositories.update` | Renames it, changes its visibility, protects its default branch | `administer` |
 | `repositories.remove` | Nothing: answers `personNeeded` with its settings page. Deleting needs a scope no connection asks for | `administer` |
@@ -94,6 +95,16 @@ name, never by the numeric ID, and redirects aren't followed. A repository moved
 call fail, because GitHub answers its old address with a redirect, while a numeric ID would follow it to the new
 owner. The ordinary Pages administration
 and read operations still use name grants.
+
+**Check runs are read page by page at the repository's owner and name.** GitHub answers at most 100 runs a page. Its
+`Link` header names the next page by the repository's numeric ID, so the connector asks for each page at the owner and
+name instead. GitHub counts the runs again for each page, so runs that start while the pages are read make them repeat
+or skip runs. The connector refuses such a listing rather than answer part of the runs, and refuses a ref with more
+than 5,000. Under a name grant, a renamed repository's old name is missing. Under a grant pinned to the
+repository's ID, the call first checks that GitHub's repository ID, owner ID, owner and name still match the pin and the
+id. When they don't, it answers missing, as `repositories.archiveLink` does. It also answers missing when the repository
+moves before its pages are read, because GitHub then answers the old owner and name with a redirect, which isn't
+followed.
 
 ## Connecting an account
 

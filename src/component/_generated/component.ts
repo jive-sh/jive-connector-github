@@ -425,6 +425,30 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      checkRuns: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+          pin?: { ownerImmutableId: string; repositoryImmutableId: string };
+          ref: string;
+        },
+        | {
+            runs: Array<{
+              conclusion: string | null;
+              name: string;
+              status: string;
+              summary: string | null;
+              title: string | null;
+            }>;
+            status: "found";
+          }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       commitSource: FunctionReference<
         "action",
         "internal",

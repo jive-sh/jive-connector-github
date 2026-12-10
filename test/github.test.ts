@@ -4,7 +4,7 @@ import { EVERY_RESOURCE_TYPE, resourceTypesCoveredBy } from "../src/component/gi
 import { mayReceiveToken } from "../src/component/github/http/impl";
 import { scopesOf } from "../src/component/github/signIn";
 import { gitHubSystem } from "../src/component/github/system";
-import { CODE, FakeGitHub, REDIRECT, VERIFIER } from "./fake-github";
+import { CODE, FakeGitHub, REDIRECT, VERIFIER, type FakeCheckRun } from "./fake-github";
 
 let github: FakeGitHub;
 let system: ReturnType<typeof gitHubSystem>;
@@ -401,6 +401,144 @@ describe("repositories.archiveLink", () => {
   });
 });
 
+describe("repositories.checkRuns", () => {
+  const commit = "c".repeat(40);
+  const pin = { repositoryImmutableId: "1000", ownerImmutableId: "84" };
+  const runsOf = (input: { readonly ref?: string; readonly pin?: typeof pin; readonly immutableIds?: ReadonlyArray<string> | null } = {}) =>
+    system.resources.repository.checkRuns({ token, id: "acme/site", ref: input.ref ?? commit, immutableIds: input.immutableIds ?? null, ...(input.pin === undefined ? {} : { pin: input.pin }) });
+  const runs = (count: number) => Array.from({ length: count }, (_, index) => ({ id: 5000 - index, name: `job ${index}`, status: "completed", conclusion: "success" }));
+  const listings = () => github.seen.map(({ method, path, query }) => `${method} ${path}${query}`);
+
+  test("answers every run of a ref, read a page of 100 at a time at the repository's owner and name", async () => {
+    github.add({ owner: "acme", name: "site" });
+    github.checkRuns.set(`acme/site@${commit}`, [
+      { id: 9000, name: "Deploy to latest", status: "completed", conclusion: "failure", title: "2 tests failed", summary: "build.ts:12" },
+      ...runs(204),
+    ]);
+    const answer = await ask(runsOf());
+    if (answer.status !== "found") throw new Error(JSON.stringify(answer));
+    expect(answer.runs).toHaveLength(205);
+    expect(answer.runs[0]).toEqual({ name: "Deploy to latest", status: "completed", conclusion: "failure", title: "2 tests failed", summary: "build.ts:12" });
+    expect(answer.runs[204]).toEqual({ name: "job 203", status: "completed", conclusion: "success", title: null, summary: null });
+    expect(listings()).toEqual([1, 2, 3].map((page) => `GET /repos/acme/site/commits/${commit}/check-runs?per_page=100&page=${page}`));
+  });
+
+  test("a commit with no runs yet is found with none", async () => {
+    github.add({ owner: "acme", name: "site" });
+    github.checkRuns.set(`acme/site@${commit}`, []);
+    expect(await ask(runsOf())).toEqual({ status: "found", runs: [] });
+  });
+
+  test("a ref GitHub has no commit for, a repository that isn't there and a renamed one's old name are missing", async () => {
+    github.add({ owner: "acme", name: "site" });
+    expect(await ask(runsOf())).toEqual({ status: "missing" });
+    github.repositories = [];
+    expect(await ask(runsOf())).toEqual({ status: "missing" });
+    github.add({ owner: "acme", name: "new" });
+    github.checkRuns.set(`acme/new@${commit}`, runs(1));
+    github.renamed.set("acme/site", "acme/new");
+    expect(await ask(runsOf())).toEqual({ status: "missing" });
+    expect(github.requests("GET").every((path) => path === `/repos/acme/site/commits/${commit}/check-runs`)).toBe(true);
+  });
+
+  test.each([
+    { name: "another repository's path", ref: "../../other/commits/main" },
+    { name: "a pull request", ref: "refs/pull/1/head" },
+    { name: "a short commit hash", ref: "deadbee" },
+    { name: "nothing", ref: "" },
+  ])("refuses a ref that is $name, and GitHub isn't asked", async ({ ref }) => {
+    github.add({ owner: "acme", name: "site" });
+    expect(await failure(runsOf({ ref }))).toContain("branch, tag or whole commit hash");
+    expect(github.seen).toEqual([]);
+  });
+
+  test.each([
+    { name: "a run started", change: (listed: Array<FakeCheckRun>) => {
+      listed.unshift({ id: 9001, name: "started", status: "queued", conclusion: null });
+    } },
+    { name: "a run replaced by a newer one, the count unchanged,", change: (listed: Array<FakeCheckRun>) => {
+      listed.pop();
+      listed.unshift({ id: 9001, name: "job 149", status: "queued", conclusion: null });
+    } },
+    { name: "a run removed", change: (listed: Array<FakeCheckRun>) => {
+      listed.pop();
+    } },
+  ])("$name while the pages were read refuses the read rather than answer part of the runs", async ({ change }) => {
+    github.add({ owner: "acme", name: "site" });
+    github.checkRuns.set(`acme/site@${commit}`, runs(150));
+    github.afterFirstCheckRunPage = change;
+    expect(await failure(runsOf())).toContain("changed while they were read");
+    expect(github.seen).toHaveLength(2);
+  });
+
+  test("runs of two commits, as when a branch moves between pages, refuse the read", async () => {
+    github.add({ owner: "acme", name: "site" });
+    github.checkRuns.set("acme/site@main", [...runs(100), { id: 1, name: "after the move", status: "queued", conclusion: null, head_sha: "d".repeat(40) }]);
+    expect(await failure(runsOf({ ref: "main" }))).toContain("changed while they were read");
+  });
+
+  test("a ref with more runs than 50 pages fails after the first, rather than answer part of them", async () => {
+    github.add({ owner: "acme", name: "site" });
+    github.checkRuns.set(`acme/site@${commit}`, runs(5001));
+    expect(await failure(runsOf())).toContain("more than 5000");
+    expect(github.seen).toHaveLength(1);
+  });
+
+  test("a pinned read checks GitHub's numbers, owner and name, then reads at that owner and name, never at the number", async () => {
+    github.add({ owner: "acme", name: "site" });
+    github.checkRuns.set(`acme/site@${commit}`, runs(1));
+    expect(await ask(runsOf({ pin, immutableIds: ["1000"] }))).toMatchObject({ status: "found", runs: [{ name: "job 0" }] });
+    expect(listings()).toEqual(["GET /repositories/1000", `GET /repos/acme/site/commits/${commit}/check-runs?per_page=100&page=1`]);
+  });
+
+  // Each case has check runs at the id's owner and name, so a read that skipped a check would answer them.
+  test.each([
+    { name: "another owner, its old name another repository's", pinned: pin, setUp: () => {
+      github.add({ owner: "other", name: "site" });
+      github.add({ owner: "acme", name: "site" });
+    } },
+    { name: "another name, its old name another repository's", pinned: pin, setUp: () => {
+      github.add({ owner: "acme", name: "renamed" });
+      github.add({ owner: "acme", name: "site" });
+    } },
+    { name: "another owner ID", pinned: { ...pin, ownerImmutableId: "85" }, setUp: () => {
+      github.add({ owner: "acme", name: "site" });
+    } },
+    { name: "another repository ID", pinned: pin, setUp: () => {
+      github.numberedAs.set("1000", github.add({ owner: "acme", name: "site", id: 1001 }));
+    } },
+  ])("a pinned repository now with $name is missing, and no check runs are read", async ({ setUp, pinned }) => {
+    setUp();
+    github.checkRuns.set(`acme/site@${commit}`, runs(1));
+    expect(await ask(runsOf({ pin: pinned, immutableIds: ["1000"] }))).toEqual({ status: "missing" });
+    expect(listings()).toEqual(["GET /repositories/1000"]);
+  });
+
+  test("a pin under a name grant, a pin its grant doesn't name and a pin that isn't GitHub's numbers are refused before GitHub is asked", async () => {
+    github.add({ owner: "acme", name: "site" });
+    for (const asked of [
+      { pin, immutableIds: null },
+      { pin, immutableIds: ["1001"] },
+      { pin: { ...pin, ownerImmutableId: "eighty-four" }, immutableIds: ["1000"] },
+    ]) expect(await failure(runsOf(asked))).toContain("requires an immutable ID grant");
+    expect(github.seen).toEqual([]);
+  });
+
+  test.each([{ status: 301 as const }, { status: 307 as const }])("a pinned repository moved after it was checked answers $status, which isn't followed, and is missing", async ({ status }) => {
+    github.add({ owner: "acme", name: "site" });
+    github.checkRuns.set(`acme/site@${commit}`, runs(1));
+    github.renamed.set("acme/site", "acme/new");
+    github.renamedStatus = status;
+    expect(await ask(runsOf({ pin, immutableIds: ["1000"] }))).toEqual({ status: "missing" });
+    expect(github.requests("GET")).toEqual(["/repositories/1000", `/repos/acme/site/commits/${commit}/check-runs`]);
+  });
+
+  test("a pinned repository GitHub no longer has is missing", async () => {
+    expect(await ask(runsOf({ pin, immutableIds: ["1000"] }))).toEqual({ status: "missing" });
+    expect(github.requests("GET")).toEqual(["/repositories/1000"]);
+  });
+});
+
 test("resource operations refuse a pin even when it matches the repository now", async () => {
   const { id } = github.add({ owner: "acme", name: "site" });
   const pinned = { token, immutableIds: [String(id)] };
@@ -419,6 +557,7 @@ test("resource operations refuse a pin even when it matches the repository now",
     repository.update({ ...repo, changes: { protected: true, visibility: "private", name: "new-name" } }),
     repository.remove(repo),
     repository.archiveLink({ ...repo, ref: "main" }),
+    repository.checkRuns({ ...repo, ref: "main" }),
   ]) {
     expect(await failure(operation)).toContain("immutable ID grant");
   }

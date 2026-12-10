@@ -19,8 +19,8 @@ export type RequestedResource = ResourceTypeRef;
 /**
  * The narrowest scopes under which every function of the type works:
  * - organization: listing the account's organizations needs `read:org`; reading one needs no scope.
- * - repository: creating a private repository, its rulesets, a private archive, a commit and a workflow dispatch need
- *   `repo`, and `public_repo` would refuse every private one.
+ * - repository: creating a private repository, its rulesets, a private archive, its check runs, a commit and a workflow
+ *   dispatch need `repo`, and `public_repo` would refuse every private one.
  * - site: GitHub Pages and the Git Data calls that publish need `repo`.
  */
 const SCOPES_OF_TYPE: ReadonlyArray<{ readonly provider: string; readonly resourceType: string; readonly scopes: ReadonlyArray<Scope> }> = [

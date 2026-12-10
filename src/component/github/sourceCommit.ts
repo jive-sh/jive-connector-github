@@ -2,7 +2,7 @@ import { Option, Schema, type Effect } from "effect";
 import { decoded, isMissing, succeeded } from "./answers";
 import { GitHubFailure } from "./failure";
 import { GitHubHttp, type GitHubToken } from "./http/interface";
-import { parseRepositoryId } from "./names";
+import { isNumericId, parseRepositoryId } from "./names";
 
 const repository = Schema.fromJsonString(Schema.Struct({
   id: Schema.Number,
@@ -51,7 +51,6 @@ const makeCommit = `mutation JiveSourceCommit($input: CreateCommitOnBranchInput!
   createCommitOnBranch(input: $input) { commit { oid } }
 }`;
 const oid = /^[0-9a-f]{40}$/;
-const providerId = /^[1-9][0-9]{0,15}$/;
 const validBase64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 interface FileAddition {
@@ -98,7 +97,7 @@ export function* sourceWriteAccess(input: Pick<SourceCommit, "token" | "id" | "i
 }, GitHubFailure, GitHubHttp> {
   const { token, id, immutableIds, repositoryImmutableId, ownerImmutableId } = input;
   const named = parseRepositoryId(id);
-  if (Option.isNone(named) || !providerId.test(repositoryImmutableId) || !providerId.test(ownerImmutableId) ||
+  if (Option.isNone(named) || !isNumericId(repositoryImmutableId) || !isNumericId(ownerImmutableId) ||
       !immutableIds?.includes(repositoryImmutableId)) return { writable: false };
   const http = yield* GitHubHttp;
   const answer = yield* http.api({ token, method: "GET", path: ["repos", named.value.owner, named.value.name] });
@@ -117,7 +116,7 @@ export function* dispatchLockPreparation(input: Omit<SourceCommit, "title" | "fi
   { readonly status: "conflict" } | { readonly status: "missing" }, GitHubFailure, GitHubHttp> {
   const { token, id, immutableIds, repositoryImmutableId, ownerImmutableId, expectedHead, branch } = input;
   const named = parseRepositoryId(id);
-  if (Option.isNone(named) || !providerId.test(repositoryImmutableId) || !providerId.test(ownerImmutableId) ||
+  if (Option.isNone(named) || !isNumericId(repositoryImmutableId) || !isNumericId(ownerImmutableId) ||
       !immutableIds?.includes(repositoryImmutableId) || !oid.test(expectedHead) || branch !== "main" ||
       !/^jive-(?:connector|agentic-workflow)-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(input.package) || input.package.length > 214 ||
       !/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$/.test(input.version) || input.version.length > 128) {
@@ -153,7 +152,7 @@ export function* dispatchLockPreparation(input: Omit<SourceCommit, "title" | "fi
 export function* commitSource(input: SourceCommit): Effect.fn.Return<Answer, GitHubFailure, GitHubHttp> {
   const { token, id, immutableIds, repositoryImmutableId, ownerImmutableId, expectedHead, title, files } = input;
   const named = parseRepositoryId(id);
-  if (Option.isNone(named) || !providerId.test(repositoryImmutableId) || !providerId.test(ownerImmutableId) ||
+  if (Option.isNone(named) || !isNumericId(repositoryImmutableId) || !isNumericId(ownerImmutableId) ||
       !immutableIds?.includes(repositoryImmutableId)) {
     return yield* new GitHubFailure({ message: "Writing source requires a grant pinned to this GitHub repository" });
   }

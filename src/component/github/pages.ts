@@ -3,8 +3,10 @@ import { decoded, succeeded, unexpected } from "./answers";
 import { GitHubFailure } from "./failure";
 import { GitHubHttp, type GitHubToken } from "./http/interface";
 
-const PER_PAGE = 100;
-const MOST_PAGES = 50;
+/** GitHub's largest page of a listing. */
+export const PER_PAGE = 100;
+/** The most pages of one listing read before it fails as too long. */
+export const MOST_PAGES = 50;
 
 /** Every item of a listing. One longer than the limit fails rather than answering part of it as if it were all. */
 export function* pages<Item, S extends Schema.ConstraintDecoder<unknown> & { readonly Type: ReadonlyArray<Item> }>({ token, path, schema, doing }: {
