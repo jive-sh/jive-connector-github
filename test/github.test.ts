@@ -160,7 +160,7 @@ describe("the sign-in", () => {
 describe("repositories.create", () => {
   test("creates one with force pushes to its default branch and its deletion refused to everyone", async () => {
     const answer = await ask(system.resources.repository.create({ token, immutableIds, spec }));
-    expect(answer).toEqual({ status: "ready", resource: { id: "acme/site", immutableId: "1000", organization: "acme", name: "site", visibility: "public", defaultBranch: "main", protected: true, url: "https://github.com/acme/site" } });
+    expect(answer).toEqual({ status: "ready", resource: { id: "acme/site", immutableId: "1000", ownerImmutableId: "84", organization: "acme", name: "site", visibility: "public", defaultBranch: "main", protected: true, url: "https://github.com/acme/site" } });
     const [ruleset] = github.repositories[0]!.rulesets as ReadonlyArray<any>;
     expect(ruleset.bypass_actors).toEqual([]);
     expect(ruleset.conditions).toEqual({ ref_name: { include: ["~DEFAULT_BRANCH"], exclude: [] } });

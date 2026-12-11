@@ -2,7 +2,7 @@
   "$schema": "./package.schema.json",
   "name": "jive-connector-github",
   "description": "The Jive connector for a GitHub account: one Convex component, one GitHub sign-in, implementing the git-host provider (organizations and repositories) and the static-site-host provider (GitHub Pages sites).",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -19,7 +19,7 @@
     "effect": "4.1.7",
     "fflate": "0.8.4",
     "jive-abstract-connector": "0.10.2",
-    "jive-abstract-resource-provider-git-host": "0.2.0",
+    "jive-abstract-resource-provider-git-host": "0.3.0",
     "jive-abstract-resource-provider-static-site-host": "0.1.0",
     "modern-tar": "0.8.7"
   },

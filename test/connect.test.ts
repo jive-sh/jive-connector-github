@@ -36,9 +36,28 @@ const answered = (opened: URL, parameters: Readonly<Record<string, string>>) => 
 
 describe("the GitHub sign-in page", () => {
   test("declares the extension redirect flow and the app device flow", () => {
-    expect(githubIdentity).toEqual({
+    expect(githubIdentity).toMatchObject({
       system: "github", name: "GitHub", connectHosts: [...connect.hosts, "app"],
       connect: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
+    });
+  });
+
+  test("declares the GitHub Actions issuer and signed pipeline claims", () => {
+    expect(githubIdentity.pipelineIdentity).toEqual({
+      issuer: "https://token.actions.githubusercontent.com",
+      jwksUrl: "https://token.actions.githubusercontent.com/.well-known/jwks",
+      claims: {
+        repository: "repository",
+        repositoryId: "repository_id",
+        repositoryOwnerId: "repository_owner_id",
+        workflowRef: "workflow_ref",
+        jobWorkflowRef: "job_workflow_ref",
+        ref: "ref",
+        refProtected: "ref_protected",
+        eventName: "event_name",
+        runnerEnvironment: "runner_environment",
+        environment: "environment",
+      },
     });
   });
 

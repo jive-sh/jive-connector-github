@@ -334,6 +334,14 @@ describe("a job", () => {
     expect(await run("repositories:create", { connection, caller: JOB, spec: { organization: "acme", name: "new", visibility: "public", defaultBranch: "main" } }))
       .toMatchObject({ status: "ready", resource: { id: "acme/new", protected: true } });
   });
+
+  test("returns the repository and owner IDs through the read grant", async () => {
+    github.add({ owner: "acme", name: "site" });
+    await allow([{ instance: "acme/site", permission: "read" }]);
+
+    expect(await run("repositories:get", { connection, caller: JOB, id: "acme/site" }))
+      .toMatchObject({ status: "found", resource: { immutableId: "1000", ownerImmutableId: "84" } });
+  });
 });
 
 describe("immutable ID grants", () => {

@@ -16,13 +16,15 @@ const ARCHIVE_LINK_MS = 5 * 60 * 1000;
 const LISTED_AT_ONCE = 4;
 const RETRY_SECONDS = 5;
 
+const GitHubId = Schema.Int.check(Schema.isGreaterThan(0));
+
 /** A repository as GitHub sends it. `internal` is an enterprise's own visibility, which no spec can ask for. */
 const GitHubRepository = Schema.Struct({
   /** GitHub's own, and the repository's for good: a rename keeps it, and no later repository gets it. */
-  id: Schema.Number,
+  id: GitHubId,
   full_name: Schema.String,
   name: Schema.String,
-  owner: Schema.Struct({ login: Schema.String }),
+  owner: Schema.Struct({ login: Schema.String, id: GitHubId }),
   visibility: Schema.String,
   default_branch: Schema.String,
   html_url: Schema.String,
@@ -47,6 +49,7 @@ export interface Changes {
 export interface Repository {
   readonly id: string;
   readonly immutableId: string;
+  readonly ownerImmutableId: string;
   readonly organization: string;
   readonly name: string;
   readonly visibility: "public" | "private";
@@ -83,6 +86,7 @@ function* resourceOf(token: GitHubToken, repository: GitHubRepository): Effect.f
   return {
     id: repositoryId({ owner: repository.owner.login, name: repository.name }),
     immutableId: immutableIdOf(repository),
+    ownerImmutableId: String(repository.owner.id),
     organization: repository.owner.login,
     name: repository.name,
     visibility: visibilityOf(repository),

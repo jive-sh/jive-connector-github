@@ -26,6 +26,10 @@ credentials and checks each call's grant.
 
 Import `githubIdentity` from the package root for the system, display name, and available connect hosts. The browser extension uses the OAuth redirect. The app uses device authorization.
 
+`githubIdentity.pipelineIdentity` declares the GitHub Actions OIDC issuer, public signing-key URL and signed claim
+names. A repository read returns the repository's GitHub ID as `immutableId` and its current owner's GitHub ID as
+`ownerImmutableId`. An organization can bind both IDs when selecting its infrastructure repository.
+
 ```ts
 // convex/convex.config.ts
 import { defineApp } from "convex/server";

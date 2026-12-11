@@ -489,6 +489,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               immutableId: string;
               name: string;
               organization: string;
+              ownerImmutableId: string;
               protected: boolean;
               url: string;
               visibility: "public" | "private";
@@ -542,6 +543,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               immutableId: string;
               name: string;
               organization: string;
+              ownerImmutableId: string;
               protected: boolean;
               url: string;
               visibility: "public" | "private";
@@ -567,6 +569,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               immutableId: string;
               name: string;
               organization: string;
+              ownerImmutableId: string;
               protected: boolean;
               url: string;
               visibility: "public" | "private";
@@ -623,6 +626,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               immutableId: string;
               name: string;
               organization: string;
+              ownerImmutableId: string;
               protected: boolean;
               url: string;
               visibility: "public" | "private";
