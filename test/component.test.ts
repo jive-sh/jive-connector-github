@@ -120,6 +120,46 @@ describe("GitHub device authorization", () => {
     expect(await t.run(({ db }) => db.query("deviceSignIns").unique())).toBeNull();
   });
 
+  test("connects a fresh organization with wildcard reach and only its requested resources", async () => {
+    t = convexTest(schema, modules);
+    const begun = await start("fresh", [SITE]);
+    expect(begun.status).toBe("started");
+    expect(new URLSearchParams(github.seen[0]?.body).get("scope")).toBe("repo offline_access");
+    await permitPoll();
+    const freshUse = [{ organization: "fresh", reach: ["*"] }];
+    expect(await poll(begun.requestId, "owner", freshUse)).toEqual({ status: "pending", pollAfterMs: 5000 });
+
+    await permitPoll();
+    github.deviceResult = "approved";
+    github.grantedScope = "repo";
+    const result = await poll(begun.requestId, "owner", freshUse);
+    expect(result).toEqual({ status: "connected", account: "Person", connectionId: expect.any(String) });
+    const list = makeFunctionReference<"query">("connection:forOrganization");
+    expect(await t.query(list, { organization: "fresh" })).toEqual([
+      expect.objectContaining({ connection: result.connectionId, resources: [SITE] }),
+    ]);
+    for (const organization of ["other", "account:owner"]) {
+      expect(await t.query(list, { organization })).toEqual([]);
+    }
+    await t.run(async ({ db }) => {
+      expect(await db.query("connections").unique()).toMatchObject({ organization: "fresh", reach: ["*"] });
+      expect(await db.query("connectionUses").collect()).toEqual([]);
+    });
+  });
+
+  test.each([
+    { name: "a different organization", available: [{ organization: "other", reach: ["*"] }] },
+    { name: "multiple organizations", available: [{ organization: "org", reach: ["*"] }, { organization: "org2", reach: ["freebies"] }] },
+    { name: "wildcard mixed with a name", available: [{ organization: "org", reach: ["*", "acme"] }] },
+  ])("refuses wildcard device sign-in for $name before exchanging the code", async ({ available }) => {
+    const begun = await start();
+    await permitPoll();
+    github.deviceResult = "approved";
+    expect(await poll(begun.requestId, "owner", available)).toMatchObject({ status: "refused" });
+    expect(github.requests("POST")).toEqual(["/login/device/code"]);
+    expect(github.ended).toEqual([]);
+  });
+
   test("requests repo for Pages and enables only Pages even though repo covers repositories", async () => {
     const begun = await start("org", [SITE]);
     expect(begun.status).toBe("started");

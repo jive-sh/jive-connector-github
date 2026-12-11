@@ -18,8 +18,13 @@ const deviceSignIn = defineDeviceSignIn({
     const answer = await Effect.runPromise(Effect.result(github.startDevice({ scopes: asked.scopes })));
     return Result.isSuccess(answer) ? answer.success : null;
   },
-  approve: async (ctx, { owner, uses, deviceCode, requested }): Promise<DeviceSignInAttempt> => {
-    const answer = await ctx.runAction(api.connection.connectShared, { owner, uses, requested, blob: JSON.stringify({ deviceCode }) });
+  approve: async (ctx, { owner, organization, uses, deviceCode, requested }): Promise<DeviceSignInAttempt> => {
+    const blob = JSON.stringify({ deviceCode });
+    const [use] = uses;
+    // An unconfigured reach belongs only to the organization that started the sign-in.
+    const answer = uses.length === 1 && use?.organization === organization && use.reach.length === 1 && use.reach[0] === "*"
+      ? await ctx.runAction(api.connection.connect, { organization, reach: use.reach, requested, blob })
+      : await ctx.runAction(api.connection.connectShared, { owner, uses, requested, blob });
     if (answer.status === "connected") return {
       status: "connected", account: answer.account.name, connectionId: answer.connection,
       ...("previousNotEnded" in answer && typeof answer.previousNotEnded === "string" ? { previousNotEnded: answer.previousNotEnded } : {}),
