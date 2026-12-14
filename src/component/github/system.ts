@@ -1,11 +1,12 @@
 import { Effect, Layer, pipe } from "effect";
 import { githubIdentity } from "../../identity";
 import { checkRuns } from "./checkRuns";
-import { credentialFor, EVERY_RESOURCE_TYPE, resourceTypesCoveredBy, type RequestedResource } from "./credential";
+import { credentialFor, LEGACY_RESOURCE_TYPES, resourceTypesCoveredBy, type RequestedResource } from "./credential";
 import { GitHubFailure } from "./failure";
 import { gitHubHttpLayer, type GitHubAddresses } from "./http/impl";
 import type { GitHubHttp, GitHubToken } from "./http/interface";
 import * as organizations from "./organizations";
+import * as pullRequests from "./pullRequests";
 import { githubPagesSites } from "./pages/sites";
 import * as repositories from "./repositories";
 import * as signIn from "./signIn";
@@ -47,7 +48,7 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
       if (asked.status === "refused") throw new Error(asked.reason);
       return { request: { scopes: [...asked.scopes], parameters: {} }, warning: asked.warning };
     },
-    legacyResources: EVERY_RESOURCE_TYPE,
+    legacyResources: LEGACY_RESOURCE_TYPES,
     issue: () => Effect.succeed({ status: "refused" as const, reason: NO_NARROWER_CREDENTIAL }),
     resources: {
       organization: {
@@ -68,6 +69,13 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
         sourceWriteAccess: (input: Parameters<typeof sourceWriteAccess>[0]) => run(() => sourceWriteAccess(input)),
         dispatchLockPreparation: (input: Parameters<typeof dispatchLockPreparation>[0]) => run(() => dispatchLockPreparation(input)),
         commitSource: (input: SourceCommit) => run(() => commitSource(input)),
+      },
+      pullRequest: {
+        create: byName(pullRequests.create),
+        get: byName(pullRequests.get),
+        list: byName(pullRequests.list),
+        update: byName(pullRequests.update),
+        remove: byName(pullRequests.remove),
       },
       site: githubPagesSites(addresses),
     },

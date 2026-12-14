@@ -25,11 +25,13 @@ import type * as github_pages_client from "../github/pages/client.js";
 import type * as github_pages_publishing from "../github/pages/publishing.js";
 import type * as github_pages_sites from "../github/pages/sites.js";
 import type * as github_protection from "../github/protection.js";
+import type * as github_pullRequests from "../github/pullRequests.js";
 import type * as github_repositories from "../github/repositories.js";
 import type * as github_signIn from "../github/signIn.js";
 import type * as github_sourceCommit from "../github/sourceCommit.js";
 import type * as github_system from "../github/system.js";
 import type * as organizations from "../organizations.js";
+import type * as pullRequests from "../pullRequests.js";
 import type * as repositories from "../repositories.js";
 import type * as sites from "../sites.js";
 
@@ -58,11 +60,13 @@ const fullApi: ApiFromModules<{
   "github/pages/publishing": typeof github_pages_publishing;
   "github/pages/sites": typeof github_pages_sites;
   "github/protection": typeof github_protection;
+  "github/pullRequests": typeof github_pullRequests;
   "github/repositories": typeof github_repositories;
   "github/signIn": typeof github_signIn;
   "github/sourceCommit": typeof github_sourceCommit;
   "github/system": typeof github_system;
   organizations: typeof organizations;
+  pullRequests: typeof pullRequests;
   repositories: typeof repositories;
   sites: typeof sites;
 }> = anyApi as any;
