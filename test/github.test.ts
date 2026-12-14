@@ -4,7 +4,7 @@ import { EVERY_RESOURCE_TYPE, resourceTypesCoveredBy } from "../src/component/gi
 import { mayReceiveToken } from "../src/component/github/http/impl";
 import { scopesOf } from "../src/component/github/signIn";
 import { gitHubSystem } from "../src/component/github/system";
-import { CODE, FakeGitHub, REDIRECT, VERIFIER, type FakeCheckRun } from "./fake-github";
+import { CODE, FakeGitHub, REDIRECT, VERIFIER, type FakeCheckRun, type FakePullRequest } from "./fake-github";
 
 let github: FakeGitHub;
 let system: ReturnType<typeof gitHubSystem>;
@@ -592,5 +592,114 @@ describe("organizations", () => {
   test("deleting one is a person's", async () => {
     expect(await ask(system.resources.organization.remove({ token, immutableIds, id: "acme" }))).toMatchObject({ status: "personNeeded", url: "https://github.com/organizations/acme/settings/profile" });
     expect(github.requests("DELETE")).toEqual([]);
+  });
+});
+
+describe("pullRequests", () => {
+  const pullRequests = () => system.resources.pullRequest;
+  const opening = { organization: "acme", repository: "site", head: "fix-links", base: "main", title: "Fix links", body: "They were broken.", draft: true };
+  const open = (fields: Partial<Omit<FakePullRequest, "number" | "owner" | "name">> = {}) => {
+    const added: FakePullRequest = {
+      number: github.pullRequests.length + 1, owner: "acme", name: "site", state: "open", merged: false, title: "Fix links", body: null, draft: false, head: "fix-links", base: "main", ...fields,
+    };
+    github.pullRequests.push(added);
+    return added;
+  };
+  beforeEach(() => {
+    github.add({ owner: "acme", name: "site" });
+  });
+
+  test("create opens one from head into base, as asked, and answers its id, state and head commit", async () => {
+    expect(await ask(pullRequests().create({ token, immutableIds, spec: opening }))).toEqual({
+      status: "ready",
+      resource: {
+        id: "acme/site/1", organization: "acme", repository: "site", number: 1, title: "Fix links", body: "They were broken.", state: "open",
+        draft: true, head: "fix-links", headCommit: "e".repeat(40), base: "main", url: "https://github.com/acme/site/pull/1",
+      },
+    });
+    const posted = github.seen.find((one) => one.method === "POST");
+    expect(posted?.path).toBe("/repos/acme/site/pulls");
+    expect(JSON.parse(posted!.body)).toEqual({ title: "Fix links", body: "They were broken.", head: "fix-links", base: "main", draft: true });
+  });
+
+  test("create answers one already open from head into base as it is, and opens nothing", async () => {
+    open({ title: "Earlier title" });
+    expect(await ask(pullRequests().create({ token, immutableIds, spec: opening }))).toMatchObject({ status: "ready", resource: { id: "acme/site/1", title: "Earlier title" } });
+    expect(github.requests("POST")).toEqual([]);
+    expect(github.seen.map((one) => Object.fromEntries(new URLSearchParams(one.query)))).toEqual([{ state: "open", head: "acme:fix-links", base: "main", per_page: "100", page: "1" }]);
+  });
+
+  test("create answers the one another call opened meanwhile", async () => {
+    github.pullRequestRace = true;
+    expect(await ask(pullRequests().create({ token, immutableIds, spec: opening }))).toMatchObject({ status: "ready", resource: { id: "acme/site/1" } });
+    expect(github.pullRequests).toHaveLength(1);
+  });
+
+  test("create refuses with GitHub's reason when GitHub won't open it", async () => {
+    expect(await ask(pullRequests().create({ token, immutableIds, spec: { ...opening, head: "no-such-branch" } }))).toEqual({ status: "refused", reason: "GitHub refused to open the pull request: Validation Failed" });
+  });
+
+  test.each([
+    { name: "a fork's branch", spec: { head: "someone:fix-links" } },
+    { name: "a pull request's ref", spec: { head: "pull/1/head" } },
+    { name: "a path out of the branches", spec: { base: "../main" } },
+    { name: "an empty title", spec: { title: " " } },
+    { name: "a repository name GitHub doesn't give", spec: { repository: "a/b" } },
+  ])("create refuses $name before GitHub is asked", async ({ spec }) => {
+    expect(await ask(pullRequests().create({ token, immutableIds, spec: { ...opening, ...spec } }))).toMatchObject({ status: "refused" });
+    expect(github.seen).toEqual([]);
+  });
+
+  test("get reads one, open or not, and names a merged one merged and a fork's head with its owner", async () => {
+    open({ state: "closed", merged: true });
+    open({ head: "fix-links", headOwner: "someone", body: "From a fork" });
+    expect(await ask(pullRequests().get({ token, immutableIds, id: "Acme/Site/1" }))).toMatchObject({ status: "found", resource: { id: "acme/site/1", state: "merged", body: null } });
+    expect(await ask(pullRequests().get({ token, immutableIds, id: "acme/site/2" }))).toMatchObject({ status: "found", resource: { state: "open", head: "someone:fix-links" } });
+  });
+
+  test("get answers missing for one that isn't there, a renamed repository's old name, and an id that isn't owner/name/number", async () => {
+    open();
+    github.renamed.set("acme/old-site", "acme/site");
+    expect(await ask(pullRequests().get({ token, immutableIds, id: "acme/site/9" }))).toEqual({ status: "missing" });
+    expect(await ask(pullRequests().get({ token, immutableIds, id: "acme/old-site/1" }))).toEqual({ status: "missing" });
+    expect(github.requests("GET")).toEqual(["/repos/acme/site/pulls/9", "/repos/acme/old-site/pulls/1"]);
+    github.seen = [];
+    for (const id of ["acme/site", "acme/site/0", "acme/site/1/2", "acme/site/x"]) expect(await ask(pullRequests().get({ token, immutableIds, id }))).toEqual({ status: "missing" });
+    expect(github.seen).toEqual([]);
+  });
+
+  test("list reads every page of the open ones, only those from head when it is given", async () => {
+    for (let number = 1; number <= 101; number += 1) open({ head: number === 101 ? "fix-links" : "main" });
+    open({ head: "fix-links", state: "closed" });
+    expect(await ask(pullRequests().list({ token, immutableIds, parent: { organization: "acme", repository: "site" } }))).toHaveLength(101);
+    expect((await ask(pullRequests().list({ token, immutableIds, parent: { organization: "acme", repository: "site", head: "fix-links" } }))).map(({ id }) => id)).toEqual(["acme/site/101"]);
+  });
+
+  test("update changes the title and description, and closes and reopens", async () => {
+    open();
+    expect(await ask(pullRequests().update({ token, immutableIds, id: "acme/site/1", changes: { title: "Fix every link", body: "All of them." } }))).toMatchObject({ status: "ready", resource: { title: "Fix every link", body: "All of them.", state: "open" } });
+    expect(await ask(pullRequests().update({ token, immutableIds, id: "acme/site/1", changes: { state: "closed" } }))).toMatchObject({ status: "ready", resource: { state: "closed" } });
+    expect(await ask(pullRequests().update({ token, immutableIds, id: "acme/site/1", changes: { state: "open" } }))).toMatchObject({ status: "ready", resource: { state: "open" } });
+    expect(github.seen.filter((one) => one.method === "PATCH").map((one) => JSON.parse(one.body))).toEqual([{ title: "Fix every link", body: "All of them." }, { state: "closed" }, { state: "open" }]);
+  });
+
+  test("update refuses to reopen a merged one with GitHub's reason, sends nothing for no change, and a missing one is missing", async () => {
+    open({ state: "closed", merged: true });
+    expect(await ask(pullRequests().update({ token, immutableIds, id: "acme/site/1", changes: { state: "open" } }))).toEqual({ status: "refused", reason: "GitHub refused to change the pull request: Validation Failed" });
+    expect(await ask(pullRequests().update({ token, immutableIds, id: "acme/site/1", changes: {} }))).toMatchObject({ status: "ready", resource: { state: "merged" } });
+    expect(await ask(pullRequests().update({ token, immutableIds, id: "acme/site/2", changes: { state: "closed" } }))).toEqual({ status: "missing" });
+    expect(github.requests("PATCH")).toEqual(["/repos/acme/site/pulls/1"]);
+  });
+
+  test("remove refuses, since GitHub deletes no pull request, and sends nothing that changes one", async () => {
+    open();
+    expect(await ask(pullRequests().remove({ token, immutableIds, id: "acme/site/1" }))).toMatchObject({ status: "refused", reason: expect.stringContaining("never deletes a pull request") });
+    expect(await ask(pullRequests().remove({ token, immutableIds, id: "acme/site/2" }))).toEqual({ status: "missing" });
+    expect(github.seen.every((one) => one.method === "GET")).toBe(true);
+  });
+
+  test("a pinned grant is refused before GitHub is asked", async () => {
+    expect(await failure(pullRequests().get({ token, immutableIds: ["1000"], id: "acme/site/1" }))).toContain("immutable ID grant");
+    expect(github.seen).toEqual([]);
   });
 });

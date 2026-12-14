@@ -14,6 +14,7 @@ const modules = {
   "/convex/connection.ts": () => import("../src/component/connection"),
   "/convex/deviceSignIn.ts": () => import("../src/component/deviceSignIn"),
   "/convex/organizations.ts": () => import("../src/component/organizations"),
+  "/convex/pullRequests.ts": () => import("../src/component/pullRequests"),
   "/convex/repositories.ts": () => import("../src/component/repositories"),
 };
 const ENVIRONMENT = ["CONNECTION_KEY", "GITHUB_API_URL", "GITHUB_WEB_URL"] as const;
@@ -381,6 +382,58 @@ describe("a job", () => {
 
     expect(await run("repositories:get", { connection, caller: JOB, id: "acme/site" }))
       .toMatchObject({ status: "found", resource: { immutableId: "1000", ownerImmutableId: "84" } });
+  });
+});
+
+describe("pull requests", () => {
+  const opening = { organization: "acme", repository: "site", head: "fix-links", base: "main", title: "Fix links", body: "", draft: false };
+  const pullRequestGrant = (instance: string, permission: string) => ({ resourceType: "pullRequest", instance, permission });
+
+  test("a write-source grant on the repository's id opens one there, and in no other repository", async () => {
+    github.add({ owner: "acme", name: "site" });
+    github.add({ owner: "acme", name: "other" });
+    await allow([pullRequestGrant("acme/site", "write-source")]);
+    expect(await run("pullRequests:create", { connection, caller: JOB, spec: opening })).toMatchObject({ status: "ready", resource: { id: "acme/site/1", state: "open" } });
+    github.seen = [];
+    expect(await run("pullRequests:create", { connection, caller: JOB, spec: { ...opening, repository: "other" } }))
+      .toMatchObject({ status: "refused", reason: expect.stringContaining('no grant of "write-source" on the pullRequest "acme/other"') });
+    expect(github.seen).toEqual([]);
+  });
+
+  test("a grant on the repository opens none, and opening one grants nothing on it", async () => {
+    github.add({ owner: "acme", name: "site" });
+    await allow([{ instance: "acme/site", permission: "write-source" }, { instance: "acme/site", permission: "read" }]);
+    expect(await run("pullRequests:create", { connection, caller: JOB, spec: opening })).toMatchObject({ status: "refused" });
+    await allow([pullRequestGrant("acme/site", "write-source")]);
+    expect(await run("pullRequests:create", { connection, caller: JOB, spec: opening })).toMatchObject({ status: "ready" });
+    github.seen = [];
+    expect(await run("pullRequests:get", { connection, caller: JOB, id: "acme/site/1" })).toMatchObject({ status: "refused" });
+    expect(await run("pullRequests:update", { connection, caller: JOB, id: "acme/site/1", changes: { state: "closed" } })).toMatchObject({ status: "refused" });
+    expect(github.seen).toEqual([]);
+  });
+
+  test("reads, lists and closes with the grants each needs", async () => {
+    github.add({ owner: "acme", name: "site" });
+    github.pullRequests.push({ number: 7, owner: "acme", name: "site", state: "open", merged: false, title: "Fix links", body: null, draft: false, head: "fix-links", base: "main" });
+    await allow([pullRequestGrant("acme/site/7", "read"), pullRequestGrant("acme/site/7", "write-source")]);
+    expect(await run("pullRequests:get", { connection, caller: JOB, id: "Acme/Site/7" })).toMatchObject({ status: "found", resource: { id: "acme/site/7" } });
+    expect(await run("pullRequests:list", { connection, caller: JOB, parent: { organization: "acme", repository: "site" } })).toMatchObject({ status: "refused" });
+    expect(await run("pullRequests:update", { connection, caller: JOB, id: "acme/site/7", changes: { state: "closed" } })).toMatchObject({ status: "ready", resource: { state: "closed" } });
+    await allow([pullRequestGrant("*", "read")]);
+    expect(await run("pullRequests:list", { connection, caller: JOB, parent: { organization: "acme", repository: "site", head: "fix-links" } })).toEqual({ status: "listed", resources: [] });
+  });
+
+  test("a connection whose sign-in didn't enable pull requests serves none", async () => {
+    t = convexTest(schema, modules);
+    github.add({ owner: "acme", name: "site" });
+    github.grantedScope = "repo";
+    const answer = await run("connection:connectShared", { owner: "owner", uses: [{ organization: "org", reach: ["acme"] }], blob: BROUGHT, requested: [REPOSITORY] });
+    if (answer.status !== "connected") throw new Error(JSON.stringify(answer));
+    await t.mutation(makeFunctionReference<"mutation">("connection:allow"), { connection: answer.connection, organization: "org", holder: JOB.holder, grants: [pullRequestGrant("acme/site", "write-source")] });
+    github.seen = [];
+    expect(await run("pullRequests:create", { connection: answer.connection, caller: JOB, spec: opening }))
+      .toMatchObject({ status: "refused", reason: expect.stringContaining("isn't enabled on this connection") });
+    expect(github.seen).toEqual([]);
   });
 });
 

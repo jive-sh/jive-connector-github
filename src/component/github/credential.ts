@@ -21,11 +21,13 @@ export type RequestedResource = ResourceTypeRef;
  * - organization: listing the account's organizations needs `read:org`; reading one needs no scope.
  * - repository: creating a private repository, its rulesets, a private archive, its check runs, a commit and a workflow
  *   dispatch need `repo`, and `public_repo` would refuse every private one.
+ * - pullRequest: opening, reading and closing a private repository's pull requests needs `repo`, as for repositories.
  * - site: GitHub Pages and the Git Data calls that publish need `repo`.
  */
 const SCOPES_OF_TYPE: ReadonlyArray<{ readonly provider: string; readonly resourceType: string; readonly scopes: ReadonlyArray<Scope> }> = [
   { provider: gitHost.kind, resourceType: "organization", scopes: ["read:org"] },
   { provider: gitHost.kind, resourceType: "repository", scopes: ["repo"] },
+  { provider: gitHost.kind, resourceType: "pullRequest", scopes: ["repo"] },
   { provider: staticSiteHost.kind, resourceType: "site", scopes: ["repo"] },
 ];
 
@@ -35,8 +37,18 @@ const CAN_DO: Readonly<Record<Scope, string>> = {
   "read:org": "see which organizations and teams your GitHub account belongs to and read organization projects",
 };
 
-/** Every resource type this connector offers, which a sign-in made before resources could be checked covered. */
+/** Every resource type this connector offers. */
 export const EVERY_RESOURCE_TYPE: ReadonlyArray<RequestedResource> = SCOPES_OF_TYPE.map(({ provider, resourceType }) => ({ provider, resourceType }));
+
+/**
+ * What a sign-in made before resources could be checked serves: the types offered then. Pull requests came later, so
+ * such a connection serves them only once someone signs in again with them checked.
+ */
+export const LEGACY_RESOURCE_TYPES: ReadonlyArray<RequestedResource> = [
+  { provider: gitHost.kind, resourceType: "organization" },
+  { provider: gitHost.kind, resourceType: "repository" },
+  { provider: staticSiteHost.kind, resourceType: "site" },
+];
 
 const ordered = (scopes: ReadonlySet<Scope>): ReadonlyArray<Scope> => SCOPE_ORDER.filter((scope) => scopes.has(scope));
 

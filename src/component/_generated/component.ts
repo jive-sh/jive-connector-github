@@ -409,6 +409,163 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         Name
       >;
     };
+    pullRequests: {
+      create: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          spec: {
+            base: string;
+            body: string;
+            draft: boolean;
+            head: string;
+            organization: string;
+            repository: string;
+            title: string;
+          };
+        },
+        | {
+            resource: {
+              base: string;
+              body: string | null;
+              draft: boolean;
+              head: string;
+              headCommit: string;
+              id: string;
+              number: number;
+              organization: string;
+              repository: string;
+              state: "open" | "closed" | "merged";
+              title: string;
+              url: string;
+            };
+            status: "ready";
+          }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      get: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | {
+            resource: {
+              base: string;
+              body: string | null;
+              draft: boolean;
+              head: string;
+              headCommit: string;
+              id: string;
+              number: number;
+              organization: string;
+              repository: string;
+              state: "open" | "closed" | "merged";
+              title: string;
+              url: string;
+            };
+            status: "found";
+          }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      list: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          parent: { head?: string; organization: string; repository: string };
+        },
+        | {
+            resources: Array<{
+              base: string;
+              body: string | null;
+              draft: boolean;
+              head: string;
+              headCommit: string;
+              id: string;
+              number: number;
+              organization: string;
+              repository: string;
+              state: "open" | "closed" | "merged";
+              title: string;
+              url: string;
+            }>;
+            status: "listed";
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      remove: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | { status: "removed" }
+        | { status: "missing" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      update: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          changes: { body?: string; state?: "open" | "closed"; title?: string };
+          connection: string;
+          id: string;
+        },
+        | {
+            resource: {
+              base: string;
+              body: string | null;
+              draft: boolean;
+              head: string;
+              headCommit: string;
+              id: string;
+              number: number;
+              organization: string;
+              repository: string;
+              state: "open" | "closed" | "merged";
+              title: string;
+              url: string;
+            };
+            status: "ready";
+          }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
+        | { reason: string; status: "refused" }
+        | { status: "missing" },
+        Name
+      >;
+    };
     repositories: {
       archiveLink: FunctionReference<
         "action",

@@ -2,7 +2,8 @@
  * GitHub as this connector sees it, served on this machine: every address it calls, answering in the shapes GitHub
  * answered on 2026-11-30 (GET /repos, /orgs, /rules/branches, /rulesets, /tarball, and the free plan's 403) and on
  * 2026-12-10 (GET .../commits/{ref}/check-runs, its 422 for a ref that names no commit, and a renamed repository's 301),
- * and for what nobody may call in a test (creating, protecting, the OAuth exchange) in the shapes its API documents.
+ * and for what nobody may call in a test (creating, protecting, the OAuth exchange, pull requests) in the shapes its API
+ * documents.
  */
 
 export const CODE = "one-time-code";
@@ -42,6 +43,21 @@ export interface FakeCheckRun {
   readonly title?: string | null;
   readonly summary?: string | null;
   readonly head_sha?: string;
+}
+
+/** A pull request as a test sets it. Its head branch is in the same repository unless `headOwner` names a fork's owner. */
+export interface FakePullRequest {
+  readonly number: number;
+  readonly owner: string;
+  readonly name: string;
+  state: "open" | "closed";
+  merged: boolean;
+  title: string;
+  body: string | null;
+  readonly draft: boolean;
+  readonly head: string;
+  readonly headOwner?: string;
+  readonly base: string;
 }
 
 export interface Seen {
@@ -88,6 +104,11 @@ export class FakeGitHub {
   changeSourceHeadBeforeWrite = false;
   sourceCommitForbidden = false;
   createRace = false;
+  pullRequests: Array<FakePullRequest> = [];
+  /** The branches a pull request may be opened from, in every repository. */
+  branches = new Set<string>(["main", "fix-links"]);
+  /** Opens the asked pull request, then answers 422 as GitHub does to the second of two calls opening it at once. */
+  pullRequestRace = false;
   private next = 1;
   private readonly server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => this.answer(request) });
 
@@ -263,6 +284,7 @@ export class FakeGitHub {
       if (method === "PATCH") Object.assign(repository, body);
       return Response.json(this.json(repository));
     }
+    if (rest[0] === "pulls") return this.pulls(method, repository, rest.slice(1), body, query);
     if (rest[0] === "commits" && rest[2] === "check-runs") return this.checkRunPage(repository, rest[1]!, query);
     if (rest[0] === "commits") {
       return rest[1] === this.sourceHead ? Response.json({ sha: this.sourceHead })
@@ -294,6 +316,59 @@ export class FakeGitHub {
       return Response.json({ name: body.new_name }, { status: 201 });
     }
     return Response.json({ message: "Not Found" }, { status: 404 });
+  }
+
+  private pullJson(pullRequest: FakePullRequest): Record<string, unknown> {
+    const repository = this.find(pullRequest.owner, pullRequest.name)!;
+    const headOwner = pullRequest.headOwner ?? repository.owner;
+    return {
+      id: 9000 + pullRequest.number, number: pullRequest.number, state: pullRequest.state, title: pullRequest.title, body: pullRequest.body,
+      draft: pullRequest.draft, merged_at: pullRequest.merged ? "2026-12-14T10:00:00Z" : null, locked: false,
+      html_url: `https://github.com/${repository.owner}/${repository.name}/pull/${pullRequest.number}`,
+      user: { login: "Person", id: 42 },
+      head: { label: `${headOwner}:${pullRequest.head}`, ref: pullRequest.head, sha: "e".repeat(40), repo: { full_name: `${headOwner}/${repository.name}` } },
+      base: { label: `${repository.owner}:${pullRequest.base}`, ref: pullRequest.base, sha: "f".repeat(40), repo: this.json(repository) },
+    };
+  }
+
+  /** GitHub's pulls endpoints: list with `state`, `head` (`owner:branch`) and `base`, open, read and change one. */
+  private pulls(method: string, repository: FakeRepository, rest: ReadonlyArray<string>, body: any, query: URLSearchParams): Response {
+    const own = this.pullRequests.filter((one) => one.owner === repository.owner && one.name === repository.name);
+    const invalid = (message: string) => Response.json({ message: "Validation Failed", errors: [{ resource: "PullRequest", code: "custom", message }], status: "422" }, { status: 422 });
+    if (rest.length === 0 && method === "GET") {
+      const state = query.get("state") ?? "open";
+      const head = query.get("head");
+      const base = query.get("base");
+      const size = Number(query.get("per_page") ?? "30");
+      const from = (Number(query.get("page") ?? "1") - 1) * size;
+      const listed = own.filter((one) => (state === "all" || one.state === state)
+        && (head === null || `${one.headOwner ?? one.owner}:${one.head}`.toLowerCase() === head.toLowerCase())
+        && (base === null || one.base === base));
+      return Response.json(listed.slice(from, from + size).map((one) => this.pullJson(one)));
+    }
+    if (rest.length === 0 && method === "POST") {
+      if (!this.branches.has(body.head) || !this.branches.has(body.base)) return invalid(`Field head or base is invalid`);
+      const opened = (): FakePullRequest => {
+        const added: FakePullRequest = { number: own.length + 1, owner: repository.owner, name: repository.name, state: "open", merged: false, title: body.title, body: body.body === "" ? null : body.body, draft: body.draft, head: body.head, base: body.base };
+        this.pullRequests.push(added);
+        return added;
+      };
+      if (own.some((one) => one.state === "open" && one.head === body.head && one.base === body.base)) return invalid(`A pull request already exists for ${repository.owner}:${body.head}.`);
+      if (this.pullRequestRace) {
+        opened();
+        return invalid(`A pull request already exists for ${repository.owner}:${body.head}.`);
+      }
+      return Response.json(this.pullJson(opened()), { status: 201 });
+    }
+    const pullRequest = own.find((one) => String(one.number) === rest[0]);
+    if (pullRequest === undefined || rest.length !== 1) return Response.json({ message: "Not Found", status: "404" }, { status: 404 });
+    if (method === "PATCH") {
+      if (body.state === "open" && pullRequest.merged) return invalid("state cannot be changed. The pull request cannot be reopened.");
+      if (body.title !== undefined) pullRequest.title = body.title;
+      if (body.body !== undefined) pullRequest.body = body.body;
+      if (body.state !== undefined) pullRequest.state = body.state;
+    }
+    return Response.json(this.pullJson(pullRequest));
   }
 
   /** One page of a ref's check runs, each in the shape of a run GitHub listed for jive-sh/jive-connector-github. */

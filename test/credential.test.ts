@@ -1,16 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import { gitHost } from "jive-abstract-resource-provider-git-host";
 import { staticSiteHost } from "jive-abstract-resource-provider-static-site-host";
-import { credentialFor, EVERY_RESOURCE_TYPE, resourceTypesCoveredBy } from "../src/component/github/credential";
+import { credentialFor, EVERY_RESOURCE_TYPE, LEGACY_RESOURCE_TYPES, resourceTypesCoveredBy } from "../src/component/github/credential";
 
 const organization = { provider: "git-host", resourceType: "organization" };
 const repository = { provider: "git-host", resourceType: "repository" };
+const pullRequest = { provider: "git-host", resourceType: "pullRequest" };
 const site = { provider: "static-site-host", resourceType: "site" };
 
 describe("credentialFor", () => {
   test.each([
     { name: "organizations", requested: [organization], scopes: ["read:org"] },
     { name: "repositories", requested: [repository], scopes: ["repo"] },
+    { name: "pull requests", requested: [pullRequest], scopes: ["repo"] },
     { name: "sites", requested: [site], scopes: ["repo"] },
     { name: "repositories and sites", requested: [repository, site], scopes: ["repo"] },
     { name: "everything", requested: [site, organization, repository], scopes: ["repo", "read:org"] },
@@ -41,8 +43,8 @@ describe("credentialFor", () => {
 
 describe("resourceTypesCoveredBy", () => {
   test.each([
-    { name: "both scopes", scopes: ["repo", "read:org"], covered: [organization, repository, site] },
-    { name: "repo alone", scopes: ["repo"], covered: [repository, site] },
+    { name: "both scopes", scopes: ["repo", "read:org"], covered: [organization, repository, pullRequest, site] },
+    { name: "repo alone", scopes: ["repo"], covered: [repository, pullRequest, site] },
     { name: "read:org alone", scopes: ["read:org"], covered: [organization] },
     { name: "no scope", scopes: [], covered: [] },
   ])("a credential with $name covers what each type needs", ({ scopes, covered }) => {
@@ -59,4 +61,8 @@ describe("resourceTypesCoveredBy", () => {
 test("every resource type of both providers has its scopes, and nothing else does", () => {
   const offered = [gitHost, staticSiteHost].flatMap((provider) => Object.keys(provider.resourceTypes).map((resourceType) => ({ provider: provider.kind, resourceType })));
   expect([...EVERY_RESOURCE_TYPE].sort((a, b) => a.resourceType.localeCompare(b.resourceType))).toEqual(offered.sort((a, b) => a.resourceType.localeCompare(b.resourceType)));
+});
+
+test("a sign-in from before resources could be checked serves the types offered then, never pull requests", () => {
+  expect(LEGACY_RESOURCE_TYPES).toEqual([organization, repository, site]);
 });

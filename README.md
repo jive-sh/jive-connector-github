@@ -1,6 +1,7 @@
 # jive-connector-github
 
-Connect one GitHub account to [Jive](https://jive.sh) to use its organizations, repositories, and GitHub Pages sites.
+Connect one GitHub account to [Jive](https://jive.sh) to use its organizations, repositories, pull requests, and GitHub
+Pages sites.
 The [Convex component](https://docs.convex.dev/components) seals the account's authorization and checks each job's
 grant before calling GitHub. A job can fetch repository source or publish site files through the same connection,
 with no GitHub token to distribute to the job.
@@ -17,8 +18,8 @@ const link = await ctx.runAction(components.github.repositories.archiveLink, {
 // { status: "refused", reason: "repository:1234 has no grant of \"read\" on the repository \"acme/site\"" }
 ```
 
-The [git-host provider](https://github.com/jive-sh/jive-abstract-resource-provider-git-host) defines the organization
-and repository functions. The [static-site-host provider](https://github.com/jive-sh/jive-abstract-resource-provider-static-site-host)
+The [git-host provider](https://github.com/jive-sh/jive-abstract-resource-provider-git-host) defines the organization,
+repository and pull request functions. The [static-site-host provider](https://github.com/jive-sh/jive-abstract-resource-provider-static-site-host)
 defines the site functions. [jive-abstract-connector](https://github.com/jive-sh/jive-abstract-connector) seals
 credentials and checks each call's grant.
 
@@ -58,6 +59,7 @@ any token whose granted scopes differ from the request.
 | --- | --- | --- |
 | `git-host` | `organization` | `read:org` reads organization and team memberships and organization projects. |
 | `git-host` | `repository` | `repo` covers reading, provisioning and modifying public and private repositories. |
+| `git-host` | `pullRequest` | `repo` covers opening, reading and closing pull requests in public and private repositories. |
 | `static-site-host` | `site` | `repo` covers managing Pages settings and writing to the repository's publishing branch. |
 
 Use `connection.request({ requested, replacing })` to preview the warning. Each entry in `requested` names a
@@ -72,6 +74,11 @@ operations even though both use `repo`.
 | `repositories.archiveLink` | Answers the address a ref's source downloads from, good for five minutes when the repository is private. For an immutable read grant, pass `pin: { repositoryImmutableId, ownerImmutableId }` and a full commit SHA in `ref`. | `read` |
 | `repositories.checkRuns` | Answers every check run GitHub [lists for a branch, tag or whole commit hash](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference), with GitHub's default filter, `latest`: each run's `name`, `status`, `conclusion`, and its output's `title` and `summary`. A ref GitHub has no commit for is missing. For an immutable read grant, pass `pin: { repositoryImmutableId, ownerImmutableId }`. | `read` |
 | `repositories.commitSource` | Appends one commit of whole files to the default branch, only while that branch's head is still `expectedHead` (`conflict` otherwise) and only for the repository and owner GitHub ids the grant pins | `write-source`, pinned |
+| `pullRequests.create` | Opens a pull request from a branch of the repository into another of its branches, or answers the one already open between them, unchanged. A fork's branch is refused. | `write-source` on the repository's id (`acme/site`) |
+| `pullRequests.get` | Reads one by its id, `owner/name/number`, open, closed or merged | `read` |
+| `pullRequests.list` | Reads the repository's open pull requests, only those from `head` when given | `read` on `*` |
+| `pullRequests.update` | Changes its title or description, closes it or reopens it. It never merges. GitHub refuses to reopen a merged one. | `write-source` |
+| `pullRequests.remove` | Nothing: answers `refused`. GitHub deletes no pull request; close it with `update` | `write-source` |
 | `repositories.update` | Renames it, changes its visibility, protects its default branch | `administer` |
 | `repositories.remove` | Nothing: answers `personNeeded` with its settings page. Deleting needs a scope no connection asks for | `administer` |
 | `organizations.get`, `list` | Reads the organizations the account belongs to | `read` |
@@ -99,6 +106,10 @@ name, never by the numeric ID, and redirects aren't followed. A repository moved
 call fail, because GitHub answers its old address with a redirect, while a numeric ID would follow it to the new
 owner. The ordinary Pages administration
 and read operations still use name grants.
+
+**A pull request's checks** are the check runs of its `headCommit`, read with `repositories.checkRuns`. A connection
+signed in before pull requests were offered doesn't serve them, even though its `repo` scope would cover them: they
+are served once someone signs in again with pull requests checked.
 
 **Check runs are read page by page at the repository's owner and name.** GitHub answers at most 100 runs a page. Its
 `Link` header names the next page by the repository's numeric ID, so the connector asks for each page at the owner and
