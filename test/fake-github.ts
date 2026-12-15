@@ -273,7 +273,7 @@ export class FakeGitHub {
   }
 
   private repository(method: string, repository: FakeRepository, rest: ReadonlyArray<string>, body: any, query: URLSearchParams): Response {
-    const free = repository.visibility !== "public" && (this.plans.get(repository.owner) ?? "free") === "free";
+    const free = repository.visibility !== "public" && (this.plans.get(repository.owner.toLowerCase()) ?? "free") === "free";
     if (rest.length === 0) {
       if (method === "PATCH") Object.assign(repository, body);
       return Response.json(this.json(repository));
