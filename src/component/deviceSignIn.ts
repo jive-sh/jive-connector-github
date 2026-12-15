@@ -7,6 +7,7 @@ import { api } from "./_generated/api";
 import { action, query } from "./_generated/server";
 import { github } from "./connector";
 import { credentialFor } from "./github/credential";
+import { isNumericId } from "./github/names";
 import { deviceRefusals, verificationUrl } from "./github/signIn";
 
 const deviceSignIn = defineDeviceSignIn({
@@ -65,11 +66,13 @@ export const start = action({
   handler: async (ctx, { requested, organizationSshKeyBinding, replacing, ...args }): Promise<FunctionReturnType<Begin>> => {
     if (requested.some(isApproval)) return { status: "refused", reason: "Invalid sign-in selection." };
     if (replacing !== undefined) {
-      if (!organizationSshKeyBinding || !replacing.connection.trim() || !replacing.accountId.trim()) {
+      if (!organizationSshKeyBinding || !replacing.connection.trim() || !isNumericId(replacing.accountId) ||
+          !Number.isSafeInteger(Number(replacing.accountId))) {
         return { status: "refused", reason: "Invalid sign-in selection." };
       }
       const current = await ctx.runQuery(api.connection.status, { organization: args.organization, connection: replacing.connection });
-      if (current.status !== "connected" || current.account.id !== replacing.accountId) {
+      if (current.status !== "connected" || current.account.id !== replacing.accountId ||
+          (current.expiresAt !== null && !(current.expiresAt > Date.now()))) {
         return { status: "refused", reason: "The selected connector account did not match." };
       }
     }

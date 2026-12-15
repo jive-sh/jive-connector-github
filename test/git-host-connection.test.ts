@@ -5,6 +5,7 @@ import { v } from "convex/values";
 import { gitHost, type GitHostKeyAuthority } from "jive-abstract-resource-provider-git-host";
 import schema from "../src/component/schema";
 import { githubGitHost, gitHubConnectionHooks } from "../src/client/index";
+import { isApproval } from "../src/git-host/registration";
 import { checkoutTreeCases } from "./checkout-tree";
 import { CODE, FakeGitHub, REDIRECT, VERIFIER } from "./fake-github";
 
@@ -425,6 +426,38 @@ test("a reconnect target requires consent and a current attachment to this organ
     expect(await run("deviceSignIn:start", args)).toMatchObject({ status: "refused" });
   }
   expect(github.seen).toEqual([]);
+});
+
+test.each(["expired credential", "unsafe ID"])("a selected account with an %s cannot start device consent", async (scenario) => {
+  const accountId = scenario === "expired credential" ? approved.accountId : "9007199254740992";
+  await t.run(async ({ db }) => {
+    const row = await db.query("connections").unique();
+    if (!row) throw new Error("Expected an attached account");
+    await db.patch(row._id, {
+      account: { ...row.account, id: accountId }, expiresAt: scenario === "expired credential" ? Date.now() - 1 : null,
+    });
+  });
+  expect(await run("deviceSignIn:start", { ...optIn, replacing: { connection, accountId } })).toMatchObject({ status: "refused" });
+  expect(github.seen).toHaveLength(0);
+});
+
+test.each(["account", "connection"])("the provider rechecks the saved %s before key access", async (change) => {
+  const replacing = { connection, accountId: approved.accountId };
+  github.accountRequest = () => account(writeScopes);
+  const { result, requestId } = await approveDevice({ grantedScope: writeScopes, replacing });
+  expect(result).toMatchObject({ status: "connected", connectionId: connection });
+  const { attempt, binding } = await registration(requestId);
+  expect(attempt).toBeDefined();
+  const altered = change === "account" ? { ...replacing, accountId: "43" } : { ...replacing, connection: "other" };
+  await t.run(async ({ db }) => {
+    const row = await db.query("deviceSignIns").unique();
+    if (!row?.requested) throw new Error("Expected saved consent");
+    const resourceType = JSON.stringify({ attempt, binding, replacing: altered });
+    await db.patch(row._id, { requested: row.requested.map((one) => isApproval(one) ? { ...one, resourceType } : one) });
+  });
+  github.seen = [];
+  expect(await run("fixture:finish", { connection, caller, requestId, attempt })).toEqual(denied);
+  expect(github.seen).toHaveLength(0);
 });
 
 test("the same login with a different immutable account cannot replace a credential or reach either key endpoint", async () => {
