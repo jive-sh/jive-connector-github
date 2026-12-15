@@ -51,8 +51,9 @@ accounts with `connection.activateAdditionalAccounts`, pin existing bindings to 
 ## What a connection can do
 
 Select the resource types to enable for a new sign-in. The connector requests the union of their
-[GitHub OAuth scopes](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps) and ends
-any token whose granted scopes differ from the request.
+[GitHub OAuth scopes](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps).
+An owner can separately opt in to [organization SSH keys](#organization-ssh-keys) during device sign-in.
+The connector ends any token whose granted scopes differ from the request.
 
 | Provider | Resource type | GitHub scope |
 | --- | --- | --- |
@@ -142,15 +143,27 @@ works once and ends after six months without use.
 
 ### Organization SSH keys
 
-Automatic key registration is not enabled in the current sign-in flow. It requires approval from the Jive
-organization and GitHub permissions that the current sign-in does not request.
+In an app with the proposed Git host integration, a current Jive organization owner can select **Repositories**
+and **Allow Jive to read and add SSH authentication and signing keys on my GitHub account**. Check which account
+GitHub shows before approving the device code. GitHub calls the OAuth app **GitHub CLI**. This choice adds
+`write:public_key` and `write:ssh_signing_key` to the request. Leaving the choice unchecked, selecting every
+resource, or importing an existing connection never asks for those permissions on its own.
 
-The proposed connection hook checks the same organization public key separately for
+When the owner opts in, the connector checks the same Jive organization public key separately for
 [SSH authentication and commit signing](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/adding-a-new-ssh-key-to-your-github-account#adding-a-new-ssh-key-to-your-account).
 Each new entry uses the title `Jive - <org>`, where `<org>` is the Jive organization name on the authorized
-connection. For example, both entries for `acme` are titled `Jive - acme`. Reconnecting skips each matching key
-and preserves its existing title. If GitHub reports that the key is already in use elsewhere, the hook reports
-the conflict and leaves the existing key in place.
+connection. For example, both entries for `acme` are titled `Jive - acme`, whatever the GitHub login or repository
+owner. The connector adds only missing entries and keeps existing titles. It never moves a key between accounts.
+
+An account can connect even if GitHub refuses a key. A conflict or incomplete registration leaves that connection
+unavailable for Git over SSH and Git signing. Check the account and reconnect with consent to retry. Jive checks
+both key lists on the selected account at each use. Registration grants no repository or signing permission.
+
+For installers, the package root exports `githubGitHost` for the consent choice and `gitHubConnectionHooks` for
+the provider implementation. Use the mounted component's protected `connection.commitIdentity` to get the connected
+account's public GitHub name and email under a current repository read grant. If either is unavailable, the
+connector withholds the author. The organization supplies the authenticated caller, repository and owner IDs,
+and its own key lookup. Keep these hooks outside public resource dispatch.
 
 ## Migrate an existing connection
 
