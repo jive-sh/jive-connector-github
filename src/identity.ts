@@ -5,6 +5,7 @@ import type { GitHostPipelineIdentity } from "jive-abstract-resource-provider-gi
 export const githubIdentity = {
   system: "github",
   name: "GitHub",
+  sourceWriteAccessVersion: 1,
   connectHosts: ["extension", "app"],
   connect: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
   pipelineIdentity: {
@@ -26,4 +27,5 @@ export const githubIdentity = {
 } as const satisfies ConnectorIdentity & {
   readonly connectHosts: ReadonlyArray<string>;
   readonly pipelineIdentity: GitHostPipelineIdentity;
+  readonly sourceWriteAccessVersion: 1;
 };

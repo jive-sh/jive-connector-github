@@ -382,6 +382,37 @@ describe("a job", () => {
     expect(await run("repositories:get", { connection, caller: JOB, id: "acme/site" }))
       .toMatchObject({ status: "found", resource: { immutableId: "1000", ownerImmutableId: "84" } });
   });
+
+  test("a missing repository and a permanent move both leave the requested name missing", async () => {
+    await allow([{ instance: "acme/site", permission: "read" }]);
+    const get = () => run("repositories:get", { connection, caller: JOB, id: "acme/site" });
+    expect(await get()).toEqual({ status: "missing" });
+    github.renamed.set("acme/site", "acme/new");
+    expect(await get()).toEqual({ status: "missing" });
+    expect(github.requests("GET")).toEqual(["/repos/acme/site", "/repos/acme/site"]);
+  });
+
+  test.each([
+    { name: "a temporary move", status: 302, path: "/repositories/7" },
+    { name: "see other", status: 303, path: "/repositories/7" },
+    { name: "a not-modified response", status: 304, path: null },
+    { name: "a temporary redirect", status: 307, path: "/repositories/7" },
+    { name: "an undocumented permanent redirect", status: 308, path: "/repositories/7" },
+    { name: "a move with no location", status: 301, path: null },
+    { name: "a move to sign-in", status: 301, path: "/login" },
+    { name: "a move with an invalid ID", status: 301, path: "/repositories/0" },
+    { name: "a move to a different endpoint", status: 301, path: "/repositories/7/commits" },
+    { name: "a move with a query", status: 301, path: "/repositories/7?token=private-location" },
+  ])("returns an uncoded refusal for $name without following it", async ({ status, path }) => {
+    await allow([{ instance: "acme/site", permission: "read" }]);
+    github.repositoryLookup = () => new Response(status === 304 ? null : JSON.stringify({ message: "private-body", code: "accessDenied" }), {
+      status, headers: path === null ? {} : { location: github.address + path },
+    });
+    const answer = await run("repositories:get", { connection, caller: JOB, id: "acme/site" });
+    expect(answer).toEqual({ status: "refused", reason: expect.stringContaining(`HTTP ${status}`) });
+    expect(answer.reason).not.toContain("private-");
+    expect(github.requests("GET")).toEqual(["/repos/acme/site"]);
+  });
 });
 
 describe("immutable ID grants", () => {
@@ -405,6 +436,166 @@ describe("immutable ID grants", () => {
   const pinnedLink = (ref = SOURCE_HEAD, pin = { repositoryImmutableId: "1000", ownerImmutableId: "84" }) =>
     run("repositories:archiveLink", { connection, caller: JOB, id: "acme/site", ref, pin });
   const grantRead = (immutableId: string) => allow([{ instance: "acme/site", permission: "read", immutableId }]);
+  const get = () => run("repositories:get", { connection, caller: JOB, id: "ACME/Site" });
+  const numbered = "/repositories/1000";
+  const rules = numbered + "/rules/branches/main";
+  const protection = numbered + "/branches/main/protection";
+  const requests = () => github.seen.map(({ method, path }) => `${method} ${path}`);
+
+  test("an exact read grant returns the normal repository projection using only its number for repository and protection reads", async () => {
+    github.add({
+      owner: "Acme", name: "Site", visibility: "private",
+      rulesets: [{ id: 7, enforcement: "active", bypass_actors: [], rules: [{ type: "deletion" }, { type: "non_fast_forward" }] }],
+    });
+    github.sourceWritable = false;
+    await allow([
+      { instance: "Acme/site", permission: "read", immutableId: "1000" },
+      { instance: "acme/other", permission: "read", immutableId: "1001" },
+      { instance: "acme/site", permission: "administer", immutableId: "1002" },
+    ]);
+    expect(await get()).toEqual({ status: "found", resource: {
+      id: "acme/site", organization: "Acme", name: "Site", immutableId: "1000", ownerImmutableId: "84",
+      visibility: "private", defaultBranch: "main", protected: true, url: "https://github.com/Acme/Site",
+    } });
+    expect(requests()).toEqual(["GET /user", "GET " + numbered, "GET " + rules, "GET " + numbered + "/rulesets/7", "GET " + numbered]);
+  });
+
+  test("a pinned grant applies only to this holder, organization, reach, name and read permission", async () => {
+    const grant = { instance: "acme/site", permission: "read", immutableId: "1000" };
+    const denied = { status: "refused", code: "accessDenied" };
+    await allow([grant]);
+    expect(await run("repositories:list", { connection, caller: JOB, parent: { organization: "acme" } }))
+      .toMatchObject({ status: "refused" });
+    for (const caller of [{ ...JOB, holder: "repository:2" }, { ...JOB, organization: "org2" }]) {
+      expect(await run("repositories:get", { connection, caller, id: grant.instance })).toMatchObject(denied);
+    }
+    expect(await run("repositories:get", { connection, caller: JOB, id: "acme/other" })).toMatchObject(denied);
+    await allow([{ ...grant, instance: "freebies/site" }]);
+    expect(await run("repositories:get", { connection, caller: JOB, id: "freebies/site" })).toMatchObject(denied);
+    for (const permission of ["administer", "provision", "write-source"]) {
+      await allow([{ ...grant, permission }]);
+      expect(await get()).toMatchObject(denied);
+    }
+    await allow([]);
+    expect(await get()).toMatchObject(denied);
+    expect(github.seen).toEqual([]);
+  });
+
+  test("ambiguous read grants never cause probes of candidate repositories", async () => {
+    await allow(["1000", "1001"].map(immutableId => ({ instance: "acme/site", permission: "read", immutableId })));
+    expect(await get()).toEqual({ status: "refused", reason: expect.stringContaining("immutable ID grant") });
+    expect(github.seen).toEqual([]);
+  });
+
+  test.each([
+    { name: "a changed connected account", accountId: 43, scope: "repo" },
+    { name: "a lost repository scope", accountId: 42, scope: "read:org" },
+  ])("a pinned read stops before querying the repository after $name", async ({ accountId, scope }) => {
+    await grantRead("1000");
+    github.accountRequest = () => Response.json({ id: accountId }, { headers: { "X-OAuth-Scopes": scope } });
+    expect(await get()).toEqual({ status: "refused", reason: expect.any(String) });
+    expect(requests()).toEqual(["GET /user"]);
+  });
+
+  test.each([
+    { name: "rename", owner: "acme", repo: "moved" },
+    { name: "transfer", owner: "elsewhere", repo: "site" },
+  ])("a $name followed by reuse of the original name never reads the replacement", async ({ owner, repo }) => {
+    github.add({ owner, name: repo });
+    github.add({ owner: "acme", name: "site" });
+    await grantRead("1000");
+    expect(await get()).toEqual({ status: "missing" });
+    expect(requests()).toEqual(["GET /user", "GET " + numbered]);
+  });
+
+  test.each([
+    { name: "another repository ID", change: { id: 1001 }, status: "missing" },
+    { name: "another full name", change: { full_name: "acme/other" }, status: "missing" },
+    { name: "another owner", change: { owner: { id: 84, login: "other" } }, status: "missing" },
+    { name: "another short name", change: { name: "other" }, status: "missing" },
+    { name: "another URL", change: { html_url: "https://github.com/other/site" }, status: "missing" },
+    { name: "no read permission", change: { permissions: { pull: false, push: true } }, status: "refused" },
+    { name: "no permission evidence", change: { permissions: {} }, status: "refused" },
+    { name: "an invalid owner ID", change: { owner: { id: 0, login: "acme" } }, status: "refused" },
+  ])("a numbered response with $name cannot authorize any branch request", async ({ change, status }) => {
+    github.add({ owner: "acme", name: "site" });
+    await grantRead("1000");
+    github.numberedRequest = async ({ response }) => Response.json({ ...await response.json(), ...change });
+    expect(await get()).toEqual(status === "missing" ? { status } : { status, reason: expect.any(String) });
+    expect(requests()).toEqual(["GET /user", "GET " + numbered]);
+  });
+
+  test.each([{ status: 301 }, { status: 307 }, { status: 403 }, { status: 500 }])(
+    "a numbered lookup with HTTP $status is inconclusive and cannot redirect the caller", async ({ status }) => {
+      await grantRead("1000");
+      github.numberedRequest = () => Response.json({ message: "private-body", code: "accessDenied" }, {
+        status, headers: { location: github.address + "/repositories/1001" },
+      });
+      expect(await get()).toEqual({ status: "refused", reason: `GitHub could not confirm the pinned repository (HTTP ${status})` });
+      expect(requests()).toEqual(["GET /user", "GET " + numbered]);
+    },
+  );
+
+  test("a deleted repository is missing even if another repository has the granted name", async () => {
+    github.add({ id: 1001, owner: "acme", name: "site" });
+    await grantRead("1000");
+    expect(await get()).toEqual({ status: "missing" });
+    expect(requests()).toEqual(["GET /user", "GET " + numbered]);
+  });
+
+  test("a redirect during protection checks never supplies a branch result or a new destination", async () => {
+    github.add({ owner: "acme", name: "site" });
+    await grantRead("1000");
+    github.numberedRequest = ({ url, response }) => url.pathname === rules
+      ? Response.json({ message: "private-body" }, { status: 301, headers: { location: github.address + "/repos/acme/site" } })
+      : response;
+    expect(await get()).toEqual({ status: "refused", reason: "GitHub could not confirm branch protection (HTTP 301)" });
+    expect(requests()).toEqual(["GET /user", "GET " + numbered, "GET " + rules]);
+  });
+
+  test.each([
+    { name: "first repository lookup", paths: [numbered] },
+    { name: "rules lookup", paths: [numbered, rules] },
+    { name: "final repository lookup", paths: [numbered, rules, protection, numbered] },
+  ])("revocation during the $name withholds the result and stops further requests", async ({ paths }) => {
+    github.add({ owner: "acme", name: "site" });
+    await grantRead("1000");
+    let reads = 0;
+    github.numberedRequest = async ({ response }) => {
+      if (++reads === paths.length) await allow([]);
+      return response;
+    };
+    expect(await get()).toEqual({ status: "refused", reason: expect.any(String) });
+    expect(requests()).toEqual(["GET /user", ...paths.map(path => "GET " + path)]);
+  });
+
+  test.each([
+    { name: "a different pin", grant: { immutableId: "1001" } },
+    { name: "a name grant", grant: {} },
+  ])("replacing the pin with $name during the account check cannot authorize the in-flight read", async ({ grant }) => {
+    await grantRead("1000");
+    github.accountRequest = async () => {
+      await allow([{ instance: "acme/site", permission: "read", ...grant }]);
+      return Response.json({ id: 42 }, { headers: { "X-OAuth-Scopes": "repo" } });
+    };
+    expect(await get()).toEqual({ status: "refused", reason: expect.any(String) });
+    expect(requests()).toEqual(["GET /user"]);
+  });
+
+  test.each([
+    { name: "owner ID", change: { owner: { login: "acme", id: 85 } }, status: "missing" },
+    { name: "repository ID", change: { id: 1001 }, status: "missing" },
+    { name: "default branch", change: { default_branch: "next" }, status: "refused" },
+    { name: "permission", change: { permissions: { pull: false } }, status: "refused" },
+  ])("a changed $name during protection reads invalidates the pinned result", async ({ change, status }) => {
+    github.add({ owner: "acme", name: "site" });
+    await grantRead("1000");
+    let lookups = 0;
+    github.numberedRequest = async ({ url, response }) => url.pathname === numbered && ++lookups === 2
+      ? Response.json({ ...await response.json(), ...change }) : response;
+    expect(await get()).toEqual(status === "missing" ? { status } : { status, reason: expect.any(String) });
+    expect(requests()).toEqual(["GET /user", "GET " + numbered, "GET " + rules, "GET " + protection, "GET " + numbered]);
+  });
 
   test("issues only a five-minute private archive for the verified pin and commit", async () => {
     github.add({ owner: "acme", name: "site", visibility: "private" });
@@ -455,12 +646,14 @@ describe("immutable ID grants", () => {
     expect(JSON.stringify(answer)).not.toContain("issued-token");
   });
 
-  test("an unpinned grant permits the name even alongside a stale pin", async () => {
+  test.each([{ instance: "acme/site" }, { instance: "*" }])("an unpinned grant on $instance permits the name even alongside a stale pin", async ({ instance }) => {
     github.add({ owner: "acme", name: "site" });
     await allow([
       { instance: "acme/site", permission: "read", immutableId: "999" },
-      { instance: "acme/site", permission: "read" },
+      { instance, permission: "read" },
     ]);
+    expect(await get()).toMatchObject({ status: "found", resource: { id: "acme/site", immutableId: "1000" } });
+    expect(requests()).toEqual(["GET /repos/acme/site", "GET /repos/acme/site/rules/branches/main", "GET /repos/acme/site/branches/main/protection"]);
     expect((await link()).status).toBe("issued");
   });
 

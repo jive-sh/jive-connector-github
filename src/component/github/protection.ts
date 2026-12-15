@@ -1,6 +1,6 @@
 import { Schema, type Effect } from "effect";
 import { decoded, reasonOf, succeeded, unexpected } from "./answers";
-import type { GitHubFailure } from "./failure";
+import { GitHubFailure } from "./failure";
 import { GitHubHttp, type GitHubAnswer, type GitHubToken } from "./http/interface";
 import type { RepositoryName } from "./names";
 
@@ -28,9 +28,30 @@ export interface ProtectedBranch {
   readonly branch: string;
 }
 
-function* ask(input: { readonly token: GitHubToken; readonly path: ReadonlyArray<string>; readonly query?: Readonly<Record<string, string>> }): Effect.fn.Return<GitHubAnswer, GitHubFailure, GitHubHttp> {
+type BranchRead = ProtectedBranch | {
+  readonly token: GitHubToken;
+  readonly immutableId: string;
+  readonly branch: string;
+  readonly authorize: Effect.Effect<void, GitHubFailure>;
+};
+
+function* ask({ target, path, query }: {
+  readonly target: BranchRead;
+  readonly path: ReadonlyArray<string>;
+  readonly query?: Readonly<Record<string, string>>;
+}): Effect.fn.Return<GitHubAnswer, GitHubFailure, GitHubHttp> {
   const http = yield* GitHubHttp;
-  return yield* http.api({ ...input, method: "GET" });
+  if ("repository" in target) {
+    const { owner, name } = target.repository;
+    return yield* http.api({ token: target.token, method: "GET", path: ["repos", owner, name, ...path], query });
+  }
+  yield* target.authorize;
+  const answer = yield* http.api({ token: target.token, method: "GET", path: ["repositories", target.immutableId, ...path], query });
+  yield* target.authorize;
+  if (answer.status !== 200 && !protectsNothing(answer)) {
+    return yield* new GitHubFailure({ message: `GitHub could not confirm branch protection (HTTP ${answer.status})` });
+  }
+  return answer;
 }
 
 /** A plan without the feature ("Upgrade to GitHub Pro or make this repository public"), not any other 403. */
@@ -39,16 +60,16 @@ export const isPlanRefusal = (answer: GitHubAnswer): boolean => answer.status ==
 /** Such a plan, or a branch with no protection, protects nothing. Any other refusal says nothing either way. */
 const protectsNothing = (answer: GitHubAnswer): boolean => answer.status === 404 || isPlanRefusal(answer);
 
-function* rulesetsProtect({ token, repository: { owner, name }, branch }: ProtectedBranch): Effect.fn.Return<boolean, GitHubFailure, GitHubHttp> {
+function* rulesetsProtect(target: BranchRead): Effect.fn.Return<boolean, GitHubFailure, GitHubHttp> {
   const doing = "reading the branch's rules";
-  const answer = yield* ask({ token, path: ["repos", owner, name, "rules", "branches", branch], query: { per_page: "100" } });
+  const answer = yield* ask({ target, path: ["rules", "branches", target.branch], query: { per_page: "100" } });
   if (protectsNothing(answer)) return false;
   if (!succeeded(answer)) return yield* unexpected({ answer, doing });
   const rules = yield* decoded({ schema: BranchRules, answer, doing });
   const candidates = new Set(rules.flatMap((rule) => RULES.some((type) => type === rule.type) && rule.ruleset_id !== undefined ? [rule.ruleset_id] : []));
   const withoutBypass = new Set<number>();
   for (const id of candidates) {
-    const ruleset = yield* ask({ token, path: ["repos", owner, name, "rulesets", String(id)] });
+    const ruleset = yield* ask({ target, path: ["rulesets", String(id)] });
     if (protectsNothing(ruleset)) continue;
     if (!succeeded(ruleset)) return yield* unexpected({ answer: ruleset, doing });
     const { enforcement, bypass_actors } = yield* decoded({ schema: Ruleset, answer: ruleset, doing });
@@ -57,9 +78,9 @@ function* rulesetsProtect({ token, repository: { owner, name }, branch }: Protec
   return RULES.every((type) => rules.some((rule) => rule.type === type && rule.ruleset_id !== undefined && withoutBypass.has(rule.ruleset_id)));
 }
 
-function* branchProtectionProtects({ token, repository: { owner, name }, branch }: ProtectedBranch): Effect.fn.Return<boolean, GitHubFailure, GitHubHttp> {
+function* branchProtectionProtects(target: BranchRead): Effect.fn.Return<boolean, GitHubFailure, GitHubHttp> {
   const doing = "reading the branch's protection";
-  const answer = yield* ask({ token, path: ["repos", owner, name, "branches", branch, "protection"] });
+  const answer = yield* ask({ target, path: ["branches", target.branch, "protection"] });
   if (protectsNothing(answer)) return false;
   if (!succeeded(answer)) return yield* unexpected({ answer, doing });
   const protection = yield* decoded({ schema: BranchProtection, answer, doing });
@@ -67,7 +88,7 @@ function* branchProtectionProtects({ token, repository: { owner, name }, branch 
 }
 
 /** Whether GitHub refuses a force push to the branch and its deletion, to administrators too. */
-export function* isProtected(target: ProtectedBranch): Effect.fn.Return<boolean, GitHubFailure, GitHubHttp> {
+export function* isProtected(target: BranchRead): Effect.fn.Return<boolean, GitHubFailure, GitHubHttp> {
   if (yield* rulesetsProtect(target)) return true;
   return yield* branchProtectionProtects(target);
 }

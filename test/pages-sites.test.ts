@@ -20,7 +20,7 @@ const sites = () => githubPagesSites(() => ({ api: github.url, web: github.url }
 const token = { accessToken: "gho_connection", refreshToken: null };
 /** The site's code needs nothing of Convex and decides nothing from who calls, so any use of `ctx` fails the test. */
 const unused = () => { throw new Error("the site's code used Convex"); };
-const call = { token, immutableIds: null, parts: { owner: "jive-sh", name: "docs" }, caller: { holder: "repository:test", organization: "test" }, ctx: { runQuery: unused, runMutation: unused, runAction: unused } };
+const call = { token, connection: "pages-test", immutableIds: null, parts: { owner: "jive-sh", name: "docs" }, caller: { holder: "repository:test", organization: "test" }, ctx: { runQuery: unused, runMutation: unused, runAction: unused } };
 
 type Entry = { readonly header: Partial<TarHeader> & { name: string }; readonly body?: string | Uint8Array };
 async function archiveOf(entries: ReadonlyArray<Entry>): Promise<Uint8Array<ArrayBuffer>> {

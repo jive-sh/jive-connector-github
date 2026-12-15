@@ -55,6 +55,44 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
+      checkoutTree: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          commit?: string;
+          connection: string;
+          id: string;
+          pin: { ownerImmutableId: string; repositoryImmutableId: string };
+        },
+        | {
+            commit: string;
+            gitlinks: Array<{ commit: string; id: string }>;
+            status: "complete";
+          }
+        | { status: "missing" }
+        | { status: "accountMismatch" }
+        | { status: "authorizationRequired" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      commitIdentity: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+          pin: { ownerImmutableId: string; repositoryImmutableId: string };
+        },
+        | { gitIdentity: { email: string; name: string }; status: "found" }
+        | { status: "identityUnavailable" }
+        | { status: "missing" }
+        | { status: "accountMismatch" }
+        | { status: "authorizationRequired" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       connect: FunctionReference<
         "action",
         "internal",
@@ -79,6 +117,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           blob: string;
           owner: string;
+          replacing?: {
+            accountId: string;
+            connection: string;
+            organization: string;
+          };
           requested: Array<{ provider: string; resourceType: string }>;
           uses: Array<{ organization: string; reach: Array<string> }>;
         },
@@ -101,6 +144,29 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         },
         | { notEnded?: string; status: "disconnected" }
         | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      ensureOrganizationSshKey: FunctionReference<
+        "action",
+        "internal",
+        {
+          attempt: string;
+          authority: string;
+          caller: { holder: string; organization: string };
+          connection: string;
+          proof: { keyVersion: number; sealed: string };
+          requestId: string;
+        },
+        | { status: "ready" }
+        | { purpose: "authentication" | "signing"; status: "conflict" }
+        | {
+            purpose?: "authentication" | "signing";
+            status: "authorizationRequired";
+          }
+        | { status: "invalidPublicKey" }
+        | { purpose: "authentication" | "signing"; status: "unconfirmed" }
+        | { status: "accountMismatch" }
         | { reason: string; status: "refused" },
         Name
       >;
@@ -208,6 +274,49 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      organizationSshRegistration: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+          lookup: string;
+          pin: { ownerImmutableId: string; repositoryImmutableId: string };
+        },
+        | {
+            accountId: string;
+            organizationId: string;
+            publicKey: string;
+            status: "registered";
+          }
+        | { status: "authorizationRequired" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      reconnect: FunctionReference<
+        "action",
+        "internal",
+        {
+          blob: string;
+          organization: string;
+          reach: Array<string>;
+          replacing: {
+            accountId: string;
+            connection: string;
+            organization: string;
+          };
+          requested: Array<{ provider: string; resourceType: string }>;
+        },
+        | {
+            account: { id: string; name: string };
+            connection: string;
+            previousNotEnded?: string;
+            status: "connected";
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       request: FunctionReference<
         "query",
         "internal",
@@ -247,6 +356,27 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       >;
     };
     deviceSignIn: {
+      begin: FunctionReference<
+        "action",
+        "internal",
+        {
+          inputs?: Record<string, string>;
+          organization: string;
+          owner: string;
+          requested: Array<{ provider: string; resourceType: string }>;
+        },
+        | {
+            expiresAt: number;
+            pollAfterMs: number;
+            requestId: string;
+            status: "started";
+            userCode: string;
+            verificationUrl: string;
+            verificationUrlComplete?: string;
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       diagnostics: FunctionReference<
         "query",
         "internal",
@@ -290,13 +420,35 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         } | null,
         Name
       >;
+      registration: FunctionReference<
+        "query",
+        "internal",
+        {
+          connection?: string;
+          organization: string;
+          owner: string;
+          requestId: string;
+        },
+        | { status: "ordinary" }
+        | { status: "denied" }
+        | {
+            attempt: string;
+            binding: string;
+            expiresAt: number;
+            replacing?: { accountId: string; connection: string };
+            status: "requested";
+          },
+        Name
+      >;
       start: FunctionReference<
         "action",
         "internal",
         {
           inputs?: Record<string, string>;
           organization: string;
+          organizationSshKeyBinding?: string;
           owner: string;
+          replacing?: { accountId: string; connection: string };
           requested: Array<{ provider: string; resourceType: string }>;
         },
         | {
@@ -350,7 +502,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             status: "found";
           }
         | { status: "missing" }
-        | { reason: string; status: "refused" },
+        | { code?: "accessDenied"; reason: string; status: "refused" },
         Name
       >;
       list: FunctionReference<
@@ -551,7 +703,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             status: "found";
           }
         | { status: "missing" }
-        | { reason: string; status: "refused" },
+        | { code?: "accessDenied"; reason: string; status: "refused" },
         Name
       >;
       list: FunctionReference<
@@ -602,8 +754,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           id: string;
           ownerImmutableId: string;
           repositoryImmutableId: string;
+          verify?: { branch: string; providerAccountId: string };
         },
-        { writable: boolean } | { reason: string; status: "refused" },
+        | { head?: string; writable: boolean }
+        | { reason: string; status: "refused" },
         Name
       >;
       update: FunctionReference<
@@ -698,7 +852,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             status: "found";
           }
         | { status: "missing" }
-        | { reason: string; status: "refused" },
+        | { code?: "accessDenied"; reason: string; status: "refused" },
         Name
       >;
       list: FunctionReference<

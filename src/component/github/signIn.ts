@@ -1,7 +1,8 @@
 import { Effect, Option, Schema, pipe } from "effect";
 import { EXPIRING_TOKEN_SCOPE } from "../../oauth-app";
+import { Registration } from "../../git-host/registration";
 import { decoded, succeeded, unexpected } from "./answers";
-import { sameScopes, scopeParameter } from "./credential";
+import { credentialFor, sameScopes, scopeParameter, type RequestedResource } from "./credential";
 import { GitHubFailure } from "./failure";
 import { GitHubHttp, type GitHubToken } from "./http/interface";
 
@@ -15,7 +16,7 @@ export interface Credential {
 
 const ConnectBlob = Schema.fromJsonString(Schema.Union([
   Schema.Struct({ code: Schema.String, codeVerifier: Schema.String, redirectUri: Schema.String }),
-  Schema.Struct({ deviceCode: Schema.String }),
+  Schema.Struct({ deviceCode: Schema.String, registration: Schema.optionalKey(Registration) }),
 ]));
 
 /**
@@ -74,6 +75,7 @@ const StoredToken = Schema.fromJsonString(Schema.Struct({
   accessToken: Schema.String,
   refreshToken: Schema.NullOr(Schema.String),
   scopes: Schema.optionalKey(Schema.Array(Schema.String)),
+  registrationAttempt: Schema.optionalKey(Schema.String),
 }));
 
 /** GitHub answers 200 for a refused exchange too, with `error` in the body. */
@@ -99,7 +101,8 @@ export const scopesOf = (blob: string): ReadonlyArray<string> => pipe(
 /** The token GitHub's own calls carry, out of a sealed blob. A blob this connector didn't write holds none. */
 export const tokenOf = (blob: string): GitHubToken => pipe(
   Schema.decodeUnknownOption(StoredToken)(blob),
-  Option.match({ onNone: (): GitHubToken => ({ accessToken: "", refreshToken: null }), onSome: ({ accessToken, refreshToken }) => ({ accessToken, refreshToken }) }),
+  Option.match({ onNone: (): GitHubToken => ({ accessToken: "", refreshToken: null }), onSome: ({ accessToken, refreshToken, registrationAttempt }) =>
+    ({ accessToken, refreshToken, ...(registrationAttempt === undefined ? {} : { registrationAttempt }) }) }),
 );
 
 /** Every secret in the token. Never an empty text, which every answer would hold. */
@@ -146,7 +149,7 @@ function* askForToken(input: { readonly doing: string; readonly scopes: Readonly
   };
 }
 
-export function* exchange({ blob, scopes }: { readonly blob: string; readonly scopes: ReadonlyArray<string> }): Effect.fn.Return<
+export function* exchange({ blob, requested }: { readonly blob: string; readonly requested: ReadonlyArray<RequestedResource> }): Effect.fn.Return<
   { readonly credential: Credential; readonly account: { readonly id: string; readonly name: string } },
   GitHubFailure,
   GitHubHttp
@@ -155,6 +158,10 @@ export function* exchange({ blob, scopes }: { readonly blob: string; readonly sc
   const maybeBrought = Schema.decodeUnknownOption(ConnectBlob)(blob);
   if (Option.isNone(maybeBrought)) return yield* new GitHubFailure({ message: `${doing}: what the connect code brought isn't a GitHub sign-in` });
   const brought = maybeBrought.value;
+  const registration = "deviceCode" in brought ? brought.registration : undefined;
+  const asked = credentialFor({ requested, registerOrganizationSshKey: registration !== undefined });
+  if (asked.status === "refused") return yield* new GitHubFailure({ message: asked.reason });
+  const { scopes } = asked;
   const { token, credential } = yield* askForToken("deviceCode" in brought
     ? { deviceCode: brought.deviceCode, doing, scopes }
     : { form: { code: brought.code, code_verifier: brought.codeVerifier, redirect_uri: brought.redirectUri }, doing, scopes });
@@ -168,7 +175,10 @@ export function* exchange({ blob, scopes }: { readonly blob: string; readonly sc
     // A connection is stored only with its account, so a token whose account can't be read isn't left behind.
     Effect.tapError(() => Effect.ignore(Effect.gen(() => endToken(token)))),
   );
-  return { credential, account: { id: String(account.id), name: account.login } };
+  const stored = registration === undefined ? credential : {
+    ...credential, blob: JSON.stringify({ ...token, scopes, registrationAttempt: registration.attempt }),
+  };
+  return { credential: stored, account: { id: String(account.id), name: account.login } };
 }
 
 export function* refresh({ blob }: { readonly blob: string }): Effect.fn.Return<Credential, GitHubFailure, GitHubHttp> {

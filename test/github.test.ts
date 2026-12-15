@@ -226,6 +226,14 @@ describe("repositories.create", () => {
     expect((await ask(system.resources.repository.create({ token, immutableIds, spec }))).status).toBe("inProgress");
   });
 
+  test("a redirect during creation still checks for a competing create at the original name", async () => {
+    github.createRace = true;
+    github.repositoryLookup = () => new Response(null, { status: 307, headers: { location: `${github.address}/repositories/7` } });
+    expect((await ask(system.resources.repository.create({ token, immutableIds, spec }))).status).toBe("refused");
+    expect(github.requests("POST")).toEqual(["/orgs/acme/repos"]);
+    expect(github.requests("GET")).toEqual(["/repos/acme/site", "/orgs/acme", "/repos/acme/site"]);
+  });
+
   test("refuses an organization the account can't see, and names GitHub doesn't give", async () => {
     for (const bad of [{ organization: "nobody" }, { organization: "../orgs" }, { name: ".." }, { name: "a/b" }, { defaultBranch: "../x" }]) {
       expect((await ask(system.resources.repository.create({ token, immutableIds, spec: { ...spec, ...bad } }))).status).toBe("refused");
@@ -278,6 +286,27 @@ describe("repositories.get, list, update and remove", () => {
     github.renamed.set("acme/site", "acme/new");
     expect(await ask(system.resources.repository.get({ token, immutableIds, id: "acme/site" }))).toEqual({ status: "missing" });
     expect(github.requests("GET")).toEqual(["/repos/acme/site"]);
+  });
+
+  test("a permanent move to another server is inconclusive and sends it no request", async () => {
+    const other = new FakeGitHub();
+    try {
+      github.repositoryLookup = () => new Response(null, { status: 301, headers: { location: `${other.address}/repositories/7` } });
+      await failure(system.resources.repository.get({ token, immutableIds, id: "acme/site" }));
+      expect(github.requests("GET")).toEqual(["/repos/acme/site"]);
+      expect(other.seen).toHaveLength(0);
+    } finally {
+      other.stop();
+    }
+  });
+
+  test("a temporary redirect still leaves the old name missing for update and remove", async () => {
+    github.renamed.set("acme/site", "acme/new");
+    github.renamedStatus = 307;
+    const named = { token, immutableIds, id: "acme/site" };
+    expect(await ask(system.resources.repository.update({ ...named, changes: { name: "x" } }))).toEqual({ status: "missing" });
+    expect(await ask(system.resources.repository.remove(named))).toEqual({ status: "missing" });
+    expect(github.seen.map(({ method, path }) => `${method} ${path}`)).toEqual(["GET /repos/acme/site", "GET /repos/acme/site"]);
   });
 
   test("a name GitHub answers with another repository is missing, and that one isn't changed", async () => {
@@ -539,7 +568,7 @@ describe("repositories.checkRuns", () => {
   });
 });
 
-test("resource operations refuse a pin even when it matches the repository now", async () => {
+test("name-only operations refuse a pin even when it matches the repository now", async () => {
   const { id } = github.add({ owner: "acme", name: "site" });
   const pinned = { token, immutableIds: [String(id)] };
   const repo = { ...pinned, id: "acme/site" };
@@ -552,7 +581,6 @@ test("resource operations refuse a pin even when it matches the repository now",
     organization.update(org),
     organization.remove(org),
     repository.create({ ...pinned, spec }),
-    repository.get(repo),
     repository.list({ ...pinned, parent: { organization: "acme" } }),
     repository.update({ ...repo, changes: { protected: true, visibility: "private", name: "new-name" } }),
     repository.remove(repo),
@@ -564,9 +592,33 @@ test("resource operations refuse a pin even when it matches the repository now",
   expect(github.seen).toEqual([]);
 });
 
-test("an empty pin set grants no resource access", async () => {
-  expect(await failure(system.resources.repository.get({ token, id: "acme/site", immutableIds: [] }))).toContain("immutable ID grant");
+test.each([
+  { name: "no ID", ids: [] },
+  { name: "two IDs", ids: ["1000", "1001"] },
+  { name: "a repeated ID", ids: ["1000", "1000"] },
+  { name: "zero", ids: ["0"] },
+  { name: "leading zeros", ids: ["01000"] },
+  { name: "a path", ids: ["../1000"] },
+  { name: "an unsafe integer", ids: ["9007199254740992"] },
+])("a repository read with $name cannot probe GitHub", async ({ ids }) => {
+  const input = { token, id: "acme/site", immutableIds: ids, currentPins: async () => true };
+  expect(await failure(system.resources.repository.get(input))).toContain("immutable ID grant");
   expect(github.seen).toEqual([]);
+});
+
+test("a pinned read requires a live grant check and refuses an untrusted API before sending anything", async () => {
+  const input = { token, id: "acme/site", immutableIds: ["1000"] };
+  expect(await failure(system.resources.repository.get(input))).toContain("immutable ID grant");
+  const other = gitHubSystem(() => ({ api: github.address + "/other", web: github.address }));
+  expect(await failure(other.resources.repository.get({ ...input, currentPins: async () => true }))).toContain("authorized");
+  expect(github.seen).toEqual([]);
+});
+
+test("an unavailable grant check withholds the repository without exposing the error", async () => {
+  const currentPins = async () => { throw new Error("private detail"); };
+  const input = { token, id: "acme/site", immutableIds: ["1000"], currentPins };
+  expect(await failure(system.resources.repository.get(input))).toBe("The pinned repository read could not be authorized");
+  expect(github.requests("GET")).toEqual(["/user"]);
 });
 
 test("the secrets are the access token and the refresh token, and never an empty text", () => {

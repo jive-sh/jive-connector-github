@@ -51,8 +51,9 @@ accounts with `connection.activateAdditionalAccounts`, pin existing bindings to 
 ## What a connection can do
 
 Select the resource types to enable for a new sign-in. The connector requests the union of their
-[GitHub OAuth scopes](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps) and ends
-any token whose granted scopes differ from the request.
+[GitHub OAuth scopes](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps).
+An owner can separately opt in to [organization SSH keys](#organization-ssh-keys) during device sign-in.
+The connector ends any token whose granted scopes differ from the request.
 
 | Provider | Resource type | GitHub scope |
 | --- | --- | --- |
@@ -73,7 +74,8 @@ verifies the calling job and checks what its repository may do on the target res
 | | What it does at GitHub | Permission |
 | --- | --- | --- |
 | `repositories.create` | Creates the repository, names its default branch, and protects that branch | `provision` |
-| `repositories.get`, `list` | Reads it, and whether its default branch is protected | `read` |
+| `repositories.get` | Reads one repository and its default branch protection under a name grant or an exact [pinned read grant](#pinned-repository-reads) | `read` |
+| `repositories.list` | Lists repositories and their default branch protection within the connection's reach | `read` on every repository |
 | `repositories.archiveLink` | Answers the address a ref's source downloads from, good for five minutes when the repository is private. For an immutable read grant, pass `pin: { repositoryImmutableId, ownerImmutableId }` and a full commit SHA in `ref`. | `read` |
 | `repositories.checkRuns` | Answers every check run GitHub [lists for a branch, tag or whole commit hash](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference), with GitHub's default filter, `latest`: each run's `name`, `status`, `conclusion`, and its output's `title` and `summary`. A ref GitHub has no commit for is missing. For an immutable read grant, pass `pin: { repositoryImmutableId, ownerImmutableId }`. | `read` |
 | `repositories.commitSource` | Appends one commit of whole files to the default branch, only while that branch's head is still `expectedHead` (`conflict` otherwise) and only for the repository and owner GitHub ids the grant pins | `write-source`, pinned |
@@ -95,9 +97,14 @@ organization plan doesn't protect a private repository, so creating one there is
 accepts at most 20 MiB compressed, 100 MiB unpacked, 8 MiB per file, and 5,000 files. If the branch moves during
 publication, its newer contents are preserved.
 
-**An id is `owner/name`, and GitHub ignores its case.** A renamed repository's old name is missing, although GitHub
-itself would redirect it. Each repository result includes GitHub's numeric repository ID as `immutableId`.
-Operations using names require a name grant. The verified Pages deploy route uses a separate exact repository grant
+**An id is `owner/name`, and GitHub ignores its case.** Each repository result includes GitHub's numeric repository
+ID as `immutableId`. `repositories.get` returns `missing` for a 404, which can mean the [connected account can't see a
+private repository](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api#404-not-found-for-an-existing-resource).
+For a lookup by name, it also returns `missing` for an old name when GitHub sends a 301 to the exact
+`/repositories/{numeric_id}` URL on the configured GitHub API. It never follows redirects. Any other 3xx response produces `refused` without a code.
+When choosing among connections, treat that result as an incomplete lookup.
+
+Operations that rely on a name alone require a name grant. The verified Pages deploy route uses a separate exact repository grant
 for `sites.publish` and `sites.publication`. Before each request, those calls check that GitHub's repository ID,
 owner ID and names still match the signed deploy. Each request then addresses Pages and Git Data by that owner and
 name, never by the numeric ID, and redirects aren't followed. A repository moved to another owner therefore makes the
@@ -114,6 +121,19 @@ repository's ID, the call first checks that GitHub's repository ID, owner ID, ow
 id. When they don't, it answers missing, as `repositories.archiveLink` does. It also answers missing when the repository
 moves before its pages are read, because GitHub then answers the old owner and name with a redirect, which isn't
 followed.
+
+### Pinned repository reads
+
+Call `repositories.get` with the usual `connection`, `caller` and `id: "acme/site"`. If the caller's only matching
+`read` grant pins `acme/site` to GitHub repository ID `1000`, the connector reads `/repositories/1000` and checks
+branch protection under that same ID. It checks the connected account, grant and reach, and verifies GitHub's
+read permission, repository ID, owner and name before and after reading protection. A successful call returns
+the usual `found` result, including `immutableId`, `ownerImmutableId` and `protected`.
+
+If another repository takes the name, the old grant returns `missing`. The connector returns `refused` for a
+redirect from the numbered lookup, ambiguous pins or an unavailable live grant check. It never tries the name as a
+fallback. A separate matching unpinned grant still permits lookup by name. A pin alone cannot list repositories
+or authorize changes by name.
 
 ## Connecting an account
 
@@ -139,6 +159,30 @@ Connect with it only an account whose owner knows it is Jive signing in.
 
 Where GitHub gives an expiring token, it lasts eight hours, and the component renews it with a refresh token that
 works once and ends after six months without use.
+
+### Organization SSH keys
+
+In an app with the proposed Git host integration, a current Jive organization owner can select **Repositories**
+and **Allow Jive to read and add SSH authentication and signing keys on my GitHub account**. Check which account
+GitHub shows before approving the device code. GitHub calls the OAuth app **GitHub CLI**. This choice adds
+`write:public_key` and `write:ssh_signing_key` to the request. Leaving the choice unchecked, selecting every
+resource, or importing an existing connection never asks for those permissions on its own.
+
+When the owner opts in, the connector checks the same Jive organization public key separately for
+[SSH authentication and commit signing](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/adding-a-new-ssh-key-to-your-github-account#adding-a-new-ssh-key-to-your-account).
+Each new entry uses the title `Jive - <org>`, where `<org>` is the Jive organization name on the authorized
+connection. For example, both entries for `acme` are titled `Jive - acme`, whatever the GitHub login or repository
+owner. The connector adds only missing entries and keeps existing titles. It never moves a key between accounts.
+
+An account can connect even if GitHub refuses a key. A conflict or incomplete registration leaves that connection
+unavailable for Git over SSH and Git signing. Check the account and reconnect with consent to retry. Jive checks
+both key lists on the selected account at each use. Registration grants no repository or signing permission.
+
+For installers, the package root exports `githubGitHost` for the consent choice and `gitHubConnectionHooks` for
+the provider implementation. Use the mounted component's protected `connection.commitIdentity` to get the connected
+account's public GitHub name and email under a current repository read grant. If either is unavailable, the
+connector withholds the author. The organization supplies the authenticated caller, repository and owner IDs,
+and its own key lookup. Keep these hooks outside public resource dispatch.
 
 ## Migrate an existing connection
 

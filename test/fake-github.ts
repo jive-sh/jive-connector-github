@@ -60,10 +60,14 @@ export class FakeGitHub {
   renamed = new Map<string, string>();
   /** The redirect an old name answers: 301, as GitHub answered a renamed repository's old name; tests also try 307. */
   renamedStatus: 301 | 307 = 301;
+  /** Override just GET /repos/{owner}/{repo}, without changing archive or check-run responses. */
+  repositoryLookup: (() => Response) | null = null;
+  gitDataRequest?: (url: URL) => Response | Promise<Response>;
   /** A name GitHub answers with another repository, without a redirect. */
   answeredAs = new Map<string, FakeRepository>();
   /** A number GitHub answers with another repository. */
   numberedAs = new Map<string, FakeRepository>();
+  numberedRequest?: (input: { url: URL; response: Response }) => Response | Promise<Response>;
   /** Lists rules of rulesets that aren't enforced, which GitHub says it doesn't. */
   listsInactiveRules = false;
   plans = new Map<string, string | null>([["acme", "team"], ["freebies", "free"], ["quiet", null]]);
@@ -74,6 +78,7 @@ export class FakeGitHub {
   refreshTokens = new Set<string>();
   ended: Array<string> = [];
   userBroken = false;
+  accountRequest?: (request: { method: string; url: URL; body: string }) => Response | Promise<Response>;
   deviceResult: "authorization_pending" | "slow_down" | "access_denied" | "expired_token" | "approved" = "authorization_pending";
   deviceVerificationUrl = "https://github.com/login/device";
   private deviceCodeIssued = false;
@@ -126,7 +131,7 @@ export class FakeGitHub {
   private json(repository: FakeRepository): Record<string, unknown> {
     return {
       id: repository.id, name: repository.name, full_name: `${repository.owner}/${repository.name}`, private: repository.visibility !== "public", visibility: repository.visibility,
-      node_id: "repo-" + repository.id, owner: { id: 84, login: repository.owner, type: "Organization" }, default_branch: repository.default_branch, html_url: `https://github.com/${repository.owner}/${repository.name}`, archived: false, permissions: { push: this.sourceWritable },
+      node_id: "repo-" + repository.id, owner: { id: 84, login: repository.owner, type: "Organization" }, default_branch: repository.default_branch, html_url: `https://github.com/${repository.owner}/${repository.name}`, archived: false, permissions: { pull: true, push: this.sourceWritable },
     };
   }
 
@@ -155,8 +160,12 @@ export class FakeGitHub {
       return new Response(null, { status: 204 });
     }
     if (authorization === null || !this.tokens.has(authorization.replace(/^Bearer /, ""))) return Response.json({ message: "Bad credentials", status: "401" }, { status: 401 });
+    if (this.accountRequest && parts[0] === "user") {
+      return this.accountRequest({ method: request.method, url, body });
+    }
     if (request.method === "POST" && url.pathname === "/graphql") return this.source(JSON.parse(body));
     if (parts[0] === "repos" && parts[1] && parts[2] && this.find(parts[1], parts[2])) {
+      if (request.method === "GET" && parts[3] === "git" && this.gitDataRequest) return this.gitDataRequest(url);
       if (request.method === "GET" && parts.slice(3).join("/") === "git/ref/heads/main") {
         return Response.json({ object: { sha: this.sourceHead } });
       }
@@ -165,7 +174,11 @@ export class FakeGitHub {
         return args.return_run_details === true ? Response.json({ workflow_run_id: 321 }) : new Response(null, { status: 204 });
       }
     }
-    return this.api(request.method, parts, body === "" ? {} : JSON.parse(body), url.searchParams);
+    const response = this.api(request.method, parts, body === "" ? {} : JSON.parse(body), url.searchParams);
+    if (request.method === "GET" && parts[0] === "repositories" && this.numberedRequest) {
+      return this.numberedRequest({ url, response });
+    }
+    return response;
   }
 
   private source(body: {
@@ -229,7 +242,8 @@ export class FakeGitHub {
     };
     if (parts[0] === "user") {
       if (parts[1] === "orgs") return page([...this.plans.keys()].map((login) => ({ login })));
-      return this.userBroken ? Response.json({ message: "Server Error" }, { status: 500 }) : Response.json({ id: 42, login: "Person" });
+      return this.userBroken ? Response.json({ message: "Server Error" }, { status: 500 })
+        : Response.json({ id: 42, login: "Person" }, { headers: { "X-OAuth-Scopes": this.grantedScope } });
     }
     if (parts[0] === "orgs") {
       const login = [...this.plans.keys()].find((name) => name.toLowerCase() === parts[1]!.toLowerCase());
@@ -250,6 +264,7 @@ export class FakeGitHub {
       return this.repository(method, repository, parts.slice(2), body, query);
     }
     if (parts[0] !== "repos") return notFound();
+    if (method === "GET" && parts.length === 3 && this.repositoryLookup !== null) return this.repositoryLookup();
     const moved = this.renamed.get(`${parts[1]}/${parts[2]}`);
     if (moved !== undefined) return new Response(null, { status: this.renamedStatus, headers: { location: `${this.address}/repositories/7` } });
     const repository = this.answeredAs.get(`${parts[1]}/${parts[2]}`) ?? this.find(parts[1]!, parts[2]!);
@@ -258,7 +273,7 @@ export class FakeGitHub {
   }
 
   private repository(method: string, repository: FakeRepository, rest: ReadonlyArray<string>, body: any, query: URLSearchParams): Response {
-    const free = repository.visibility !== "public" && (this.plans.get(repository.owner) ?? "free") === "free";
+    const free = repository.visibility !== "public" && (this.plans.get(repository.owner.toLowerCase()) ?? "free") === "free";
     if (rest.length === 0) {
       if (method === "PATCH") Object.assign(repository, body);
       return Response.json(this.json(repository));
