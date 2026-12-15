@@ -29,12 +29,14 @@ const deviceSignIn = defineDeviceSignIn({
     const { resources: requested, registration } = selection;
     const consent = Option.getOrUndefined(registration);
     const blob = JSON.stringify({ deviceCode, registration: consent });
-    const target = consent?.replacing === undefined ? {} : { replacing: { organization, ...consent.replacing } };
+    const replacing = consent?.replacing === undefined ? undefined : { organization, ...consent.replacing };
     const [use] = uses;
     // An unconfigured reach belongs only to the organization that started the sign-in.
     const answer = uses.length === 1 && use?.organization === organization && use.reach.length === 1 && use.reach[0] === "*"
-      ? await ctx.runAction(api.connection.connect, { organization, reach: use.reach, requested, blob, ...target })
-      : await ctx.runAction(api.connection.connectShared, { owner, uses, requested, blob, ...target });
+      ? replacing === undefined
+        ? await ctx.runAction(api.connection.connect, { organization, reach: use.reach, requested, blob })
+        : await ctx.runAction(api.connection.reconnect, { organization, reach: use.reach, requested, blob, replacing })
+      : await ctx.runAction(api.connection.connectShared, { owner, uses, requested, blob, ...(replacing ? { replacing } : {}) });
     if (answer.status === "connected") return {
       status: "connected", account: answer.account.name, connectionId: answer.connection,
       ...("previousNotEnded" in answer && typeof answer.previousNotEnded === "string" ? { previousNotEnded: answer.previousNotEnded } : {}),

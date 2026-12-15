@@ -14,6 +14,7 @@ export const ofOrganization: typeof connector.connection.ofOrganization = connec
 export const activateAdditionalAccounts: typeof connector.connection.activateAdditionalAccounts = connector.connection.activateAdditionalAccounts;
 export const additionalAccountsActive: typeof connector.connection.additionalAccountsActive = connector.connection.additionalAccountsActive;
 export const connect: typeof connector.connection.connect = connector.connection.connect;
+export const reconnect: typeof connector.connection.reconnect = connector.connection.reconnect;
 export const connectShared: typeof connector.connection.connectShared = connector.connection.connectShared;
 export const disconnect: typeof connector.connection.disconnect = connector.connection.disconnect;
 export const authorized: typeof connector.connection.authorized = connector.connection.authorized;
