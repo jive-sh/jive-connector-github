@@ -100,11 +100,6 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           blob: string;
           organization: string;
           reach: Array<string>;
-          replacing?: {
-            accountId: string;
-            connection: string;
-            organization: string;
-          };
           requested: Array<{ provider: string; resourceType: string }>;
         },
         | {
@@ -296,6 +291,29 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             status: "registered";
           }
         | { status: "authorizationRequired" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      reconnect: FunctionReference<
+        "action",
+        "internal",
+        {
+          blob: string;
+          organization: string;
+          reach: Array<string>;
+          replacing: {
+            accountId: string;
+            connection: string;
+            organization: string;
+          };
+          requested: Array<{ provider: string; resourceType: string }>;
+        },
+        | {
+            account: { id: string; name: string };
+            connection: string;
+            previousNotEnded?: string;
+            status: "connected";
+          }
         | { reason: string; status: "refused" },
         Name
       >;
