@@ -18,6 +18,8 @@ export interface ApiRequest {
 
 export interface GitHubAnswer {
   readonly status: number;
+  /** GitHub's current authorization for the token. Absence cannot authorize key management. */
+  readonly oauthScopes?: ReadonlyArray<string>;
   /** The `Location` header, whose address is never requested here. */
   readonly location: string | null;
   readonly text: string;

@@ -140,6 +140,18 @@ Connect with it only an account whose owner knows it is Jive signing in.
 Where GitHub gives an expiring token, it lasts eight hours, and the component renews it with a refresh token that
 works once and ends after six months without use.
 
+### Organization SSH keys
+
+Automatic key registration is not enabled in the current sign-in flow. It requires approval from the Jive
+organization and GitHub permissions that the current sign-in does not request.
+
+The proposed connection hook checks the same organization public key separately for
+[SSH authentication and commit signing](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/adding-a-new-ssh-key-to-your-github-account#adding-a-new-ssh-key-to-your-account).
+Each new entry uses the title `Jive - <org>`, where `<org>` is the Jive organization name on the authorized
+connection. For example, both entries for `acme` are titled `Jive - acme`. Reconnecting skips each matching key
+and preserves its existing title. If GitHub reports that the key is already in use elsewhere, the hook reports
+the conflict and leaves the existing key in place.
+
 ## Migrate an existing connection
 
 Both `jive-connector-git-host-github` and `jive-connector-static-site-host-github-pages` requested `repo` and

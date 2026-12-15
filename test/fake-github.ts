@@ -76,6 +76,7 @@ export class FakeGitHub {
   refreshTokens = new Set<string>();
   ended: Array<string> = [];
   userBroken = false;
+  accountRequest?: (request: { method: string; url: URL; body: string }) => Response;
   deviceResult: "authorization_pending" | "slow_down" | "access_denied" | "expired_token" | "approved" = "authorization_pending";
   deviceVerificationUrl = "https://github.com/login/device";
   private deviceCodeIssued = false;
@@ -157,6 +158,9 @@ export class FakeGitHub {
       return new Response(null, { status: 204 });
     }
     if (authorization === null || !this.tokens.has(authorization.replace(/^Bearer /, ""))) return Response.json({ message: "Bad credentials", status: "401" }, { status: 401 });
+    if (this.accountRequest && parts[0] === "user") {
+      return this.accountRequest({ method: request.method, url, body });
+    }
     if (request.method === "POST" && url.pathname === "/graphql") return this.source(JSON.parse(body));
     if (parts[0] === "repos" && parts[1] && parts[2] && this.find(parts[1], parts[2])) {
       if (request.method === "GET" && parts.slice(3).join("/") === "git/ref/heads/main") {

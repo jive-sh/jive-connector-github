@@ -94,7 +94,11 @@ class GitHubHttpImpl implements IGitHubHttp {
         request,
         HttpClientRequest.setHeaders({ accept: "application/json", "x-github-api-version": API_VERSION, "user-agent": "jive-connector" }),
       ));
-      return { status: response.status, location: response.headers["location"] ?? null, text: yield* response.text };
+      const scopes = response.headers["x-oauth-scopes"];
+      return {
+        status: response.status, location: response.headers["location"] ?? null, text: yield* response.text,
+        ...(scopes === undefined ? {} : { oauthScopes: scopes.split(",").map((name) => name.trim()) }),
+      };
     });
     return yield* pipe(
       exchange,

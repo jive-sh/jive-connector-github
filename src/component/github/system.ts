@@ -1,4 +1,6 @@
 import { Effect, Layer, pipe } from "effect";
+import { commitIdentity, type CommitIdentityRequest } from "../../git-host/commit-identity";
+import { ensureOrganizationSshKey, type KeyRequest } from "../../git-host/organization-ssh-key";
 import { githubIdentity } from "../../identity";
 import { checkRuns } from "./checkRuns";
 import { credentialFor, EVERY_RESOURCE_TYPE, resourceTypesCoveredBy, type RequestedResource } from "./credential";
@@ -27,6 +29,8 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
         : Effect.fail(new GitHubFailure({ message: PIN_UNSUPPORTED }));
   return {
     system: githubIdentity.system,
+    commitIdentity: (input: CommitIdentityRequest) => run(() => commitIdentity(input)),
+    ensureOrganizationSshKey: (input: KeyRequest) => run(() => ensureOrganizationSshKey(input)),
     refusals: signIn.deviceRefusals,
     startDevice: (input: { readonly scopes: ReadonlyArray<string> }) => run(() => signIn.startDevice(input)),
     exchange: ({ blob, requested }: {
