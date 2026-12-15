@@ -87,6 +87,8 @@ export const ensureOrganizationSshKey = action({
             owner, organization: caller.organization, requestId, connection,
           });
           if (consent.status !== "requested" || consent.attempt !== attempt || consent.expiresAt <= Date.now()) return denied;
+          if (consent.replacing !== undefined && (consent.replacing.connection !== connection ||
+              consent.replacing.accountId !== result.accountId)) return denied;
           const live = await ctx.runQuery(api.connection.exportSealed, target);
           return live?.sealed === initial.sealed && live.keyVersion === initial.keyVersion &&
             live.account.id === result.accountId && live.resources.some((one) => one.provider === gitHost.kind &&

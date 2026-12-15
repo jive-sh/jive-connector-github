@@ -17,6 +17,7 @@ export const githubGitHost = {
 
 export const Registration = Schema.Struct({
   binding: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
+  replacing: Schema.optionalKey(Schema.Struct({ connection: Schema.NonEmptyString, accountId: Schema.NonEmptyString })),
   attempt: Schema.String.check(Schema.isPattern(/^[a-f0-9-]{36}$/)),
 });
 export type Registration = typeof Registration.Type;
@@ -26,8 +27,8 @@ export type Registration = typeof Registration.Type;
 const approval = "git-host/ensureOrganizationSshKey";
 const decode = Schema.decodeUnknownOption(Schema.fromJsonString(Registration), { onExcessProperty: "error" });
 export const isApproval = (one: ResourceTypeRef) => one.provider === approval;
-export const approvalFor = (binding: string): ResourceTypeRef => ({
-  provider: approval, resourceType: JSON.stringify({ binding, attempt: crypto.randomUUID() }),
+export const approvalFor = (input: Omit<Registration, "attempt">): ResourceTypeRef => ({
+  provider: approval, resourceType: JSON.stringify({ ...input, attempt: crypto.randomUUID() }),
 });
 
 export function deviceSelection(requested: ReadonlyArray<ResourceTypeRef>) {

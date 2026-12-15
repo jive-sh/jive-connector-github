@@ -377,8 +377,9 @@ const registration = (requestId: string) => t.query(makeFunctionReference<"query
 });
 const uses = [{ organization: caller.organization, reach: ["acme"] }, { organization: "other", reach: ["elsewhere"] }];
 const optIn = { ...device, requested, organizationSshKeyBinding: "a".repeat(64) };
-async function approveDevice(grantedScope: string) {
-  const started = await run("deviceSignIn:start", optIn);
+async function approveDevice(input: { grantedScope: string; replacing?: { connection: string; accountId: string } }) {
+  const { grantedScope, replacing } = input;
+  const started = await run("deviceSignIn:start", { ...optIn, ...(replacing === undefined ? {} : { replacing }) });
   expect(started.status).toBe("started");
   expect(new URLSearchParams(github.seen[0]?.body).get("scope")).toBe("repo write:public_key write:ssh_signing_key offline_access");
   expect(await registration(started.requestId)).toEqual({ status: "denied" });
@@ -409,13 +410,38 @@ test("only explicit device consent adds the two key scopes, and a private approv
 });
 
 test.each(["repo", writeScopes + ", read:org"])("refuses an opted-in exchange with different scopes (%s)", async (granted) => {
-  const { result, requestId } = await approveDevice(granted);
+  const { result, requestId } = await approveDevice({ grantedScope: granted });
   expect(result).toMatchObject({ status: "refused" });
   expect(await registration(requestId)).toEqual({ status: "denied" });
   expect(github.requests("POST")).toEqual(["/login/device/code", "/login/oauth/access_token"]);
 });
 
-test("the mounted hook registers only the approved device connection and rejects replay after a same-account replacement", async () => {
+test("a reconnect target requires consent and a current attachment to this organization", async () => {
+  const replacing = { connection, accountId: approved.accountId };
+  for (const args of [
+    { ...device, requested, replacing }, { ...optIn, replacing: { ...replacing, accountId: "43" } },
+    { ...optIn, replacing: { ...replacing, connection: "missing" } }, { ...optIn, replacing, organization: "foreign" },
+  ]) {
+    expect(await run("deviceSignIn:start", args)).toMatchObject({ status: "refused" });
+  }
+  expect(github.seen).toEqual([]);
+});
+
+test("the same login with a different immutable account cannot replace a credential or reach either key endpoint", async () => {
+  const replacing = { connection, accountId: approved.accountId };
+  const before = await t.run(async ({ db }) => (await db.query("connections").unique())?.sealed);
+  expect(before).toBeDefined();
+  github.accountRequest = () => Response.json({ login: "Person", id: 43 }, { headers: { "X-OAuth-Scopes": writeScopes } });
+  const { result, requestId } = await approveDevice({ grantedScope: writeScopes, replacing });
+  expect(result).toEqual({ status: "refused", reason: "The selected connector account did not match." });
+  expect(await registration(requestId)).toEqual({ status: "denied" });
+  expect(await t.run(async ({ db }) => (await db.query("connections").unique())?.sealed === before)).toBe(true);
+  expect(github.ended).toHaveLength(1);
+  expect(github.requests("GET")).toEqual(["/user"]);
+  expect(github.requests("POST")).toEqual(["/login/device/code", "/login/oauth/access_token"]);
+});
+
+test.each(["unselected sign-in", "reconnect"])("the mounted hook honors the approved %s and refuses replay after replacement", async (scenario) => {
   const stored = new Map<string, { title: string; key: string }>();
   github.accountRequest = ({ method, url, body }) => {
     if (url.pathname === "/user") return account(writeScopes);
@@ -427,10 +453,11 @@ test("the mounted hook registers only the approved device connection and rejects
     }
     return Response.json(stored.has(url.pathname) ? [stored.get(url.pathname)] : []);
   };
-  const { result, requestId } = await approveDevice(writeScopes);
+  const selected = scenario === "reconnect" ? { replacing: { connection, accountId: approved.accountId } } : {};
+  const { result, requestId } = await approveDevice({ grantedScope: writeScopes, ...selected });
   expect(result).toMatchObject({ status: "connected", connectionId: connection });
   const consent = await registration(requestId);
-  expect(consent).toMatchObject({ status: "requested", binding: optIn.organizationSshKeyBinding });
+  expect(consent).toMatchObject({ status: "requested", binding: optIn.organizationSshKeyBinding, ...selected });
   const target = { connection, caller, requestId, attempt: consent.attempt };
   const finish = () => run("fixture:finish", target);
   github.seen = [];

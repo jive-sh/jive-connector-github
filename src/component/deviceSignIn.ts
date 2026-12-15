@@ -26,12 +26,14 @@ const deviceSignIn = defineDeviceSignIn({
     const selection = deviceSelection(selected);
     if (!selection) return { status: "refused", reason: "Invalid sign-in selection." };
     const { resources: requested, registration } = selection;
-    const blob = JSON.stringify({ deviceCode, registration: Option.getOrUndefined(registration) });
+    const consent = Option.getOrUndefined(registration);
+    const blob = JSON.stringify({ deviceCode, registration: consent });
+    const target = consent?.replacing === undefined ? {} : { replacing: { organization, ...consent.replacing } };
     const [use] = uses;
     // An unconfigured reach belongs only to the organization that started the sign-in.
     const answer = uses.length === 1 && use?.organization === organization && use.reach.length === 1 && use.reach[0] === "*"
-      ? await ctx.runAction(api.connection.connect, { organization, reach: use.reach, requested, blob })
-      : await ctx.runAction(api.connection.connectShared, { owner, uses, requested, blob });
+      ? await ctx.runAction(api.connection.connect, { organization, reach: use.reach, requested, blob, ...target })
+      : await ctx.runAction(api.connection.connectShared, { owner, uses, requested, blob, ...target });
     if (answer.status === "connected") return {
       status: "connected", account: answer.account.name, connectionId: answer.connection,
       ...("previousNotEnded" in answer && typeof answer.previousNotEnded === "string" ? { previousNotEnded: answer.previousNotEnded } : {}),
@@ -52,16 +54,28 @@ type Begin = ApiFromModules<{ deviceSignIn: { begin: typeof begin } }>["deviceSi
 const beginRequest = makeFunctionReference<"action", FunctionArgs<Begin>, FunctionReturnType<Begin>>("deviceSignIn:begin");
 const deviceOwner = { owner: v.string(), organization: v.string() };
 const resource = v.object({ provider: v.string(), resourceType: v.string() });
+const replacement = v.object({ connection: v.string(), accountId: v.string() });
 
 /** Only the installing organization can bind a registration to its verified organization and current key. */
 export const start = action({
   args: {
     ...deviceOwner, inputs: v.optional(v.record(v.string(), v.string())), requested: v.array(resource),
-    organizationSshKeyBinding: v.optional(v.string()),
+    organizationSshKeyBinding: v.optional(v.string()), replacing: v.optional(replacement),
   },
-  handler: async (ctx, { requested, organizationSshKeyBinding, ...args }): Promise<FunctionReturnType<Begin>> => {
+  handler: async (ctx, { requested, organizationSshKeyBinding, replacing, ...args }): Promise<FunctionReturnType<Begin>> => {
     if (requested.some(isApproval)) return { status: "refused", reason: "Invalid sign-in selection." };
-    if (organizationSshKeyBinding !== undefined) requested.push(approvalFor(organizationSshKeyBinding));
+    if (replacing !== undefined) {
+      if (!organizationSshKeyBinding || !replacing.connection.trim() || !replacing.accountId.trim()) {
+        return { status: "refused", reason: "Invalid sign-in selection." };
+      }
+      const current = await ctx.runQuery(api.connection.status, { organization: args.organization, connection: replacing.connection });
+      if (current.status !== "connected" || current.account.id !== replacing.accountId) {
+        return { status: "refused", reason: "The selected connector account did not match." };
+      }
+    }
+    if (organizationSshKeyBinding !== undefined) {
+      requested.push(approvalFor({ binding: organizationSshKeyBinding, ...(replacing === undefined ? {} : { replacing }) }));
+    }
     return await ctx.runAction(beginRequest, { ...args, requested });
   },
 });
@@ -72,7 +86,9 @@ export const registration = query({
   returns: v.union(
     v.object({ status: v.literal("ordinary") }),
     v.object({ status: v.literal("denied") }),
-    v.object({ status: v.literal("requested"), binding: v.string(), attempt: v.string(), expiresAt: v.number() }),
+    v.object({
+      status: v.literal("requested"), binding: v.string(), attempt: v.string(), expiresAt: v.number(), replacing: v.optional(replacement),
+    }),
   ),
   handler: async (ctx, { owner, organization, requestId, connection }) => {
     const denied = { status: "denied" } as const;
@@ -82,6 +98,8 @@ export const registration = query({
     if (!selection) return denied;
     if (Option.isNone(selection.registration)) return { status: "ordinary" as const };
     if (row.expiresAt <= Date.now()) return denied;
+    const { replacing } = selection.registration.value;
+    if (connection !== undefined && replacing !== undefined && connection !== replacing.connection) return denied;
     if (connection !== undefined && (row.state.status !== "finished" || row.state.result.status !== "connected" ||
         row.state.result.connectionId !== connection)) return denied;
     return { status: "requested" as const, ...selection.registration.value, expiresAt: row.expiresAt };
