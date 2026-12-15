@@ -100,6 +100,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           blob: string;
           organization: string;
           reach: Array<string>;
+          replacing?: {
+            accountId: string;
+            connection: string;
+            organization: string;
+          };
           requested: Array<{ provider: string; resourceType: string }>;
         },
         | {
@@ -117,6 +122,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           blob: string;
           owner: string;
+          replacing?: {
+            accountId: string;
+            connection: string;
+            organization: string;
+          };
           requested: Array<{ provider: string; resourceType: string }>;
           uses: Array<{ organization: string; reach: Array<string> }>;
         },
@@ -407,6 +417,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             attempt: string;
             binding: string;
             expiresAt: number;
+            replacing?: { accountId: string; connection: string };
             status: "requested";
           },
         Name
@@ -419,6 +430,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           organization: string;
           organizationSshKeyBinding?: string;
           owner: string;
+          replacing?: { accountId: string; connection: string };
           requested: Array<{ provider: string; resourceType: string }>;
         },
         any,
