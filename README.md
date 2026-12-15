@@ -65,6 +65,11 @@ Use `connection.request({ requested, replacing })` to preview the warning. Each 
 enabled resource types the replacement sign-in will drop. For example, selecting only sites drops repository
 operations even though both use `repo`.
 
+A workflow that reads a repository and publishes its Pages site declares two named resources, a `repository`
+with `read` and a `site` with `publish`. The workflow's Jive organization binds each name to the corresponding
+instance on its own GitHub connector. A member's grant controls what that person can do. For CI, the organization
+verifies the calling job and checks what its repository may do on the target resource.
+
 | | What it does at GitHub | Permission |
 | --- | --- | --- |
 | `repositories.create` | Creates the repository, names its default branch, and protects that branch | `provision` |
