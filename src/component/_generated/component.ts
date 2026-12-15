@@ -875,6 +875,26 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      provision: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | {
+            resource: {
+              domain: string | null;
+              id: string;
+              revision: string | null;
+              url: string;
+            };
+            status: "ready";
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       publication: FunctionReference<
         "action",
         "internal",

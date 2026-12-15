@@ -56,6 +56,7 @@ export interface Seen {
 export class FakeGitHub {
   seen: Array<Seen> = [];
   repositories: Array<FakeRepository> = [];
+  private readonly workflowSites = new Set<number>();
   /** Old name to the repository it became. */
   renamed = new Map<string, string>();
   /** The redirect an old name answers: 301, as GitHub answered a renamed repository's old name; tests also try 307. */
@@ -131,6 +132,7 @@ export class FakeGitHub {
   private json(repository: FakeRepository): Record<string, unknown> {
     return {
       id: repository.id, name: repository.name, full_name: `${repository.owner}/${repository.name}`, private: repository.visibility !== "public", visibility: repository.visibility,
+      has_pages: this.workflowSites.has(repository.id),
       node_id: "repo-" + repository.id, owner: { id: 84, login: repository.owner, type: "Organization" }, default_branch: repository.default_branch, html_url: `https://github.com/${repository.owner}/${repository.name}`, archived: false, permissions: { pull: true, push: this.sourceWritable },
     };
   }
@@ -277,6 +279,18 @@ export class FakeGitHub {
     if (rest.length === 0) {
       if (method === "PATCH") Object.assign(repository, body);
       return Response.json(this.json(repository));
+    }
+    if (rest.length === 1 && rest[0] === "pages") {
+      if (method === "POST") {
+        if (this.workflowSites.has(repository.id)) return Response.json({ message: "GitHub Pages is already enabled." }, { status: 409 });
+        if (body.build_type !== "workflow" || Object.keys(body).length !== 1) return Response.json({ message: "Invalid settings" }, { status: 422 });
+        this.workflowSites.add(repository.id);
+      } else if (method !== "GET" || !this.workflowSites.has(repository.id)) return notFound();
+      return Response.json({
+        url: `${this.address}/repos/${repository.owner}/${repository.name}/pages`,
+        html_url: `https://${repository.owner}.github.io/${repository.name}/`,
+        build_type: "workflow", cname: null, status: null, public: true,
+      }, { status: method === "POST" ? 201 : 200 });
     }
     if (rest[0] === "commits" && rest[2] === "check-runs") return this.checkRunPage(repository, rest[1]!, query);
     if (rest[0] === "commits") {

@@ -53,6 +53,7 @@ test("refuses every operation with a pinned grant before reading GitHub's addres
     pages.list({ ...pinned, parent: { owner: pinned.parts.owner } }),
     pages.update({ ...pinned, changes: { domain: null } }),
     pages.remove(pinned),
+    pages.provision(pinned),
     pages.publish({ ...pinned, archiveUrl: archive.url, message: "Deploy" }),
     pages.publication({ ...pinned, revision: "a".repeat(40) }),
   ];
@@ -383,6 +384,139 @@ describe("publication", () => {
   });
 });
 
+describe("provision", () => {
+  const provision = () => Effect.runPromise(sites().provision({ ...call, id }));
+  const path = `repos/${id}/pages`;
+  const ready = { status: "ready", resource: { id, url: "https://jive-sh.github.io/docs/", domain: null, revision: null } };
+  const created = { build_type: "workflow" as const, source: undefined, cname: null };
+  const onlyCreate = () => expect(writes()).toEqual([
+    { method: "POST", path, body: { build_type: "workflow" }, authorization: "Bearer gho_connection" },
+  ]);
+
+  test.each([
+    { name: "no publishing branch", branch: false },
+    { name: "unrelated files and a CNAME on gh-pages", branch: true },
+  ])("creates once with $name and never selects a branch", async ({ branch }) => {
+    github.pages = null;
+    github.push({ branch: "main", files: { "index.html": "source" } });
+    if (branch) github.push({ branch: "gh-pages", files: { "index.html": "private", CNAME: "other.example" } });
+    const refs = new Map(github.refs);
+    expect(await provision()).toEqual(ready);
+    expect(await provision()).toEqual(ready);
+    onlyCreate();
+    expect(github.pages).toEqual(created);
+    expect(github.refs).toEqual(refs);
+    expect(github.builds).toEqual([]);
+    expect(github.requests.map((request) => request.path)).toEqual([path, `repos/${id}`, path, path, path]);
+  });
+
+  test.each([
+    { name: "GitHub Actions", type: "workflow", branch: "main", root: "/" },
+    { name: "another publishing branch", type: "legacy", branch: "main", root: "/docs" },
+    { name: "the publishing branch", type: "legacy", branch: "gh-pages", root: "/" },
+  ] as const)("keeps $name and the site's domain", async ({ type, branch, root }) => {
+    const settings = { build_type: type, source: { branch, path: root }, cname: "docs.example.org" };
+    github.pages = structuredClone(settings);
+    const revision = github.push({ branch: "gh-pages", files: site });
+    const expected = { status: "ready", resource: {
+      id, url: "https://docs.example.org/", domain: "docs.example.org", revision: branch === "gh-pages" ? revision : null,
+    } };
+    expect(await provision()).toEqual(expected);
+    expect(await provision()).toEqual(expected);
+    expect(github.pages).toEqual(settings);
+    expect(writes()).toEqual([]);
+  });
+
+  test("a lost response after creation converges on retry without a second write", async () => {
+    github.pages = null;
+    github.intercept = ({ method }) => {
+      if (method !== "POST") return null;
+      github.pages = created;
+      return new Response("upstream unavailable", { status: 502 });
+    };
+    await expect(provision()).rejects.toThrow("HTTP 502");
+    expect(await provision()).toEqual(ready);
+    onlyCreate();
+  });
+
+  test("a concurrent creator must leave a confirmed workflow site", async () => {
+    github.pages = null;
+    github.onRequest = ({ method }) => { if (method === "POST") github.pages = created; };
+    expect(await provision()).toEqual(ready);
+    onlyCreate();
+    expect(github.requests.at(-1)).toMatchObject({ method: "GET", path });
+  });
+
+  test.each([
+    { name: "a conflict without a site", status: 409 },
+    { name: "missing write access", status: 403 },
+    { name: "an unsupported creation request", status: 422 },
+  ])("refuses $name without switching to branch publication", async ({ status }) => {
+    github.pages = null;
+    github.intercept = ({ method }) => method === "POST" ? Response.json({ message: "refused" }, { status }) : null;
+    await expect(provision()).rejects.toThrow();
+    onlyCreate();
+    expect(github.pages).toBeNull();
+  });
+
+  test("refuses a changed source on readback and leaves it untouched", async () => {
+    github.pages = null;
+    const other = { build_type: "legacy" as const, source: { branch: "main", path: "/" }, cname: "other.example" };
+    github.onRequest = ({ method, path: target }) => {
+      if (method === "GET" && target === path && github.pages !== null) github.pages = structuredClone(other);
+    };
+    await expect(provision()).rejects.toThrow("workflow site");
+    expect(github.pages).toEqual(other);
+    onlyCreate();
+  });
+
+  test.each([
+    { name: "site lookup", method: "GET", target: path },
+    { name: "repository lookup", method: "GET", target: `repos/${id}` },
+    { name: "site creation", method: "POST", target: path },
+    { name: "revision lookup", method: "GET", target: `repos/${id}/git/ref/heads/gh-pages` },
+  ])("never follows a same-host redirect during $name", async ({ method, target }) => {
+    if (!target.includes("/git/")) github.pages = null;
+    github.intercept = (request) => request.method === method && request.path === target
+      ? new Response(null, { status: 307, headers: { location: github.url + "/repos/other/private/pages" } })
+      : null;
+    await expect(provision()).rejects.toThrow("HTTP 307");
+    expect(github.requests.every((request) => request.path === `repos/${id}` || request.path.startsWith(`repos/${id}/`))).toBe(true);
+  });
+
+  test.each([
+    { name: "a missing publishing mode", change: { build_type: null } },
+    { name: "a legacy site without a source", change: { build_type: "legacy" } },
+    { name: "a missing API address", change: { url: undefined } },
+    { name: "an invalid public address", change: { html_url: "not a URL" } },
+  ])("refuses $name without writing", async ({ change }) => {
+    github.intercept = () => Response.json({
+      url: `${github.url}/${path}`, html_url: ready.resource.url, build_type: "workflow", cname: null, ...change,
+    });
+    await expect(provision()).rejects.toThrow();
+    expect(writes()).toEqual([]);
+  });
+
+  test("a rejected site lookup is never permission to create", async () => {
+    github.intercept = () => Response.json({ message: "Forbidden" }, { status: 403 });
+    await expect(provision()).rejects.toThrow("HTTP 403");
+    expect(github.requests.map(({ method, path }) => ({ method, path }))).toEqual([{ method: "GET", path }]);
+  });
+
+  test("a hidden site is not missing when its repository reports Pages enabled", async () => {
+    github.intercept = (request) => request.path === path ? Response.json({ message: "Not Found" }, { status: 404 }) : null;
+    await expect(provision()).rejects.toThrow();
+    expect(writes()).toEqual([]);
+  });
+
+  test.each([{ missing: true }, { missing: false }])("rejects a different repository (missing: $missing)", async ({ missing }) => {
+    if (missing) github.pages = null;
+    github.identity.name = "private";
+    await expect(provision()).rejects.toThrow();
+    expect(writes()).toEqual([]);
+  });
+});
+
 describe("create", () => {
   const create = (domain?: string) => Effect.runPromise(sites().create({ ...call, spec: { repository: { owner: "jive-sh", name: "docs" }, ...(domain === undefined ? {} : { domain }) } }));
   test("changes nothing on a site that is already right, its domain included", async () => {
@@ -436,6 +570,7 @@ describe("get, list, update and remove", () => {
     test(`the id ${JSON.stringify(bad)} names no repository, and GitHub is asked nothing`, async () => {
       const result = await Effect.runPromise(Effect.result(sites().get({ ...call, id: bad })));
       expect(Result.isFailure(result)).toBe(true);
+      await expect(Effect.runPromise(sites().provision({ ...call, id: bad }))).rejects.toThrow("owner/name");
       expect(github.requests).toEqual([]);
     });
   }

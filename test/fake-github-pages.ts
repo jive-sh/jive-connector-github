@@ -106,6 +106,9 @@ export class FakeGitHub {
     if (request.headers.get("authorization") !== `Bearer ${this.token}`) return json(401, { message: "Bad credentials" });
     const at = (prefix: string): string | null => path.startsWith(prefix) ? path.slice(prefix.length) : null;
     if (path === "repositories/42") return json(200, this.identity);
+    if (path.toLowerCase() === "repos/jive-sh/docs") return json(200, {
+      ...this.identity, full_name: `${this.identity.owner.login}/${this.identity.name}`, has_pages: this.pages !== null,
+    });
     const numeric = at("repositories/42/");
     if (numeric !== null) return this.handleSite({ method: request.method, rest: numeric, body, json });
     const repository = /^repos\/([^/]+)\/([^/]+)\//.exec(path);
@@ -121,7 +124,11 @@ export class FakeGitHub {
     if (rest === "pages") {
       if (method === "POST") {
         if (this.pages !== null) return json(409, { message: "GitHub Pages is already enabled." });
-        if (!this.refs.has(body.source.branch)) return json(422, { message: "The gh-pages branch must exist before GitHub Pages can be built." });
+        if (body.build_type === "workflow") {
+          if (body.source !== undefined) return json(422, { message: "Unexpected publishing source" });
+        } else if (body.build_type !== "legacy" || !this.refs.has(body.source?.branch)) {
+          return json(422, { message: "The gh-pages branch must exist before GitHub Pages can be built." });
+        }
         this.pages = { build_type: body.build_type, source: body.source, cname: null };
         return json(201, this.siteAnswer());
       }
@@ -186,7 +193,12 @@ export class FakeGitHub {
   }
 
   private siteAnswer(): unknown {
-    return { url: "", status: "built", cname: this.pages!.cname, html_url: this.pages!.cname === null ? "https://jive-sh.github.io/docs/" : `https://${this.pages!.cname}/`, build_type: this.pages!.build_type, source: this.pages!.source, public: true };
+    return {
+      url: `${this.url}/repos/${this.identity.owner.login}/${this.identity.name}/pages`,
+      status: this.pages!.build_type === "workflow" ? null : "built", cname: this.pages!.cname,
+      html_url: this.pages!.cname === null ? "https://jive-sh.github.io/docs/" : `https://${this.pages!.cname}/`,
+      build_type: this.pages!.build_type, source: this.pages!.source, public: true,
+    };
   }
 }
 

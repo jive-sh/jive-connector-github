@@ -148,7 +148,7 @@ export class GitHub {
   *provisionSite(repository: Repository): Effect.fn.Return<PagesSite, GitHubFailure> {
     const path = this.path(repository, "pages");
     const existing = yield* this.send(HttpClientRequest.get(path));
-    if (existing.status !== 404) return yield* this.confirmSite({ path, answer: existing, expected: 200, creating: false });
+    if (existing.status !== 404) return yield* this.confirmSite({ path, answer: existing, stage: "existing" });
 
     // A Pages 404 alone can also mean the account cannot see this repository or site.
     const repoPath = this.path(repository);
@@ -162,19 +162,22 @@ export class GitHub {
 
     // Retry the whole operation after a failed write so the next attempt starts by reading the site again.
     const { answer } = yield* this.request(this.withBody(HttpClientRequest.post(path), { build_type: "workflow" }));
-    if (answer.status !== 409) yield* this.confirmSite({ path, answer, expected: 201, creating: true });
-    return yield* this.confirmSite({ path, answer: yield* this.send(HttpClientRequest.get(path)), expected: 200, creating: true });
+    if (answer.status !== 409) yield* this.confirmSite({ path, answer, stage: "created" });
+    return yield* this.confirmSite({ path, answer: yield* this.send(HttpClientRequest.get(path)), stage: "readback" });
   }
 
-  private *confirmSite(input: {
-    readonly path: string; readonly answer: Answer; readonly expected: 200 | 201; readonly creating: boolean;
+  private *confirmSite({ path, answer, stage }: {
+    readonly path: string;
+    readonly answer: Answer;
+    readonly stage: "existing" | "created" | "readback";
   }): Effect.fn.Return<PagesSite, GitHubFailure> {
-    const site = yield* this.decode({ ...input, schema: NamedSite });
-    if (site.url.toLowerCase() !== `${this.input.apiUrl}/${input.path}`.toLowerCase() ||
-        !URL.canParse(site.html_url) || !/^https?:\/\//i.test(site.html_url) || Option.isNone(site.build_type)) {
+    const site = yield* this.decode({ path, answer, schema: NamedSite, expected: stage === "created" ? 201 : 200 });
+    if (site.url.toLowerCase() !== `${this.input.apiUrl}/${path}`.toLowerCase() ||
+        !URL.canParse(site.html_url) || !/^https?:\/\//i.test(site.html_url) || Option.isNone(site.build_type) ||
+        (site.build_type.value === "legacy" && !Option.exists(site.source, (source) => source.branch !== "" && source.path !== ""))) {
       return yield* new GitHubFailure({ message: "GitHub did not confirm the requested Pages site" });
     }
-    if (input.creating && (site.build_type.value !== "workflow" || Option.isSome(site.cname))) {
+    if (stage !== "existing" && (site.build_type.value !== "workflow" || Option.isSome(site.cname))) {
       return yield* new GitHubFailure({ message: "GitHub did not confirm a workflow site without a custom domain" });
     }
     return siteOf(site);

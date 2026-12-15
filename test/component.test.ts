@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import { gitHost } from "jive-abstract-resource-provider-git-host";
-import { staticSiteHost } from "jive-abstract-resource-provider-static-site-host";
+import { staticSiteHost, type StaticSiteHostComponentApi } from "jive-abstract-resource-provider-static-site-host";
 import { EVERY_RESOURCE_TYPE } from "../src/component/github/credential";
 import schema from "../src/component/schema";
 import { CODE, DEVICE_CODE, FakeGitHub, REDIRECT, SOURCE_COMMIT, SOURCE_HEAD, USER_CODE, VERIFIER } from "./fake-github";
@@ -15,6 +15,7 @@ const modules = {
   "/convex/deviceSignIn.ts": () => import("../src/component/deviceSignIn"),
   "/convex/organizations.ts": () => import("../src/component/organizations"),
   "/convex/repositories.ts": () => import("../src/component/repositories"),
+  "/convex/sites.ts": () => import("../src/component/sites"),
 };
 const ENVIRONMENT = ["CONNECTION_KEY", "GITHUB_API_URL", "GITHUB_WEB_URL"] as const;
 const before = new Map(ENVIRONMENT.map((name) => [name, process.env[name]]));
@@ -220,6 +221,57 @@ describe("the replacement warning", () => {
       warning: `${first.warning} If you replace this sign-in, you’ll lose access to ${staticSiteHost.resourceTypes.site.label}.`,
     });
   });
+});
+
+test("the mounted site provider provisions only the authorized ID and checks access again on retry", async () => {
+  const type = staticSiteHost.resourceTypes.site;
+  const operation = type.operations.provision;
+  expect(operation.args).toEqual({});
+  expect(operation.requires).toBe("administer");
+  expect(operation.idempotent).toBe(true);
+  expect(operation.returns.fields.resource).toBe(type.resource);
+
+  const mounted = t.registerComponent<StaticSiteHostComponentApi<"github">>("github", schema, modules);
+  github.grantedScope = "repo";
+  const caller = { organization: "org", holder: "account:person" };
+  const connected = await t.action(mounted.connection.connect, {
+    organization: caller.organization, reach: ["acme"], requested: [SITE], blob: BROUGHT,
+  });
+  if (connected.status !== "connected") throw new Error(connected.reason);
+  github.add({ owner: "acme", name: "docs" });
+  github.seen = [];
+  const id = "acme/docs";
+  const target = { connection: connected.connection, caller, id };
+  const provision = () => t.action(mounted.sites.provision, target);
+  const grant = { resourceType: "site", instance: id, permission: "administer" };
+  const replaceGrants = (grants: Array<typeof grant & { immutableId?: string }>) =>
+    t.mutation(mounted.connection.allow, { connection: target.connection, ...caller, grants });
+  const denied = { status: "refused" };
+  expect(await provision()).toMatchObject(denied);
+  await replaceGrants([{ ...grant, permission: "publish" }]);
+  expect(await provision()).toMatchObject(denied);
+  await replaceGrants([{ ...grant, immutableId: "1000" }]);
+  expect(await provision()).toMatchObject({ ...denied, reason: expect.stringContaining("immutable ID grant") });
+  await replaceGrants([grant, { ...grant, instance: "other/docs" }]);
+  expect(await t.action(mounted.sites.provision, { ...target, id: "other/docs" })).toMatchObject(denied);
+  expect(await t.action(mounted.sites.provision, { ...target, id: "acme/other" })).toMatchObject(denied);
+  expect(await t.action(mounted.sites.provision, { ...target, connection: "unknown" })).toMatchObject(denied);
+  for (const extra of [{ spec: { repository: { owner: "other", name: "docs" } } }, { connectionId: "other" }]) {
+    await expect(t.action(mounted.sites.provision, { ...target, ...extra })).rejects.toThrow("Unexpected field");
+  }
+  expect(github.seen).toEqual([]);
+
+  const ready = { status: "ready", resource: { id, url: "https://acme.github.io/docs/", domain: null, revision: null } };
+  expect(await provision()).toEqual(ready);
+  expect(await provision()).toEqual(ready);
+  expect(github.seen.map(({ method, path }) => `${method} ${path}`)).toEqual([
+    "GET /repos/acme/docs/pages", "GET /repos/acme/docs", "POST /repos/acme/docs/pages",
+    "GET /repos/acme/docs/pages", "GET /repos/acme/docs/pages",
+  ]);
+  await replaceGrants([]);
+  github.seen = [];
+  expect(await provision()).toMatchObject(denied);
+  expect(github.seen).toEqual([]);
 });
 
 describe("a job", () => {
