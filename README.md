@@ -69,7 +69,8 @@ operations even though both use `repo`.
 | | What it does at GitHub | Permission |
 | --- | --- | --- |
 | `repositories.create` | Creates the repository, names its default branch, and protects that branch | `provision` |
-| `repositories.get`, `list` | Reads it, and whether its default branch is protected | `read` |
+| `repositories.get` | Reads one repository and its default branch protection under a name grant or an exact [pinned read grant](#pinned-repository-reads) | `read` |
+| `repositories.list` | Lists repositories and their default branch protection within the connection's reach | `read` on every repository |
 | `repositories.archiveLink` | Answers the address a ref's source downloads from, good for five minutes when the repository is private. For an immutable read grant, pass `pin: { repositoryImmutableId, ownerImmutableId }` and a full commit SHA in `ref`. | `read` |
 | `repositories.checkRuns` | Answers every check run GitHub [lists for a branch, tag or whole commit hash](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference), with GitHub's default filter, `latest`: each run's `name`, `status`, `conclusion`, and its output's `title` and `summary`. A ref GitHub has no commit for is missing. For an immutable read grant, pass `pin: { repositoryImmutableId, ownerImmutableId }`. | `read` |
 | `repositories.commitSource` | Appends one commit of whole files to the default branch, only while that branch's head is still `expectedHead` (`conflict` otherwise) and only for the repository and owner GitHub ids the grant pins | `write-source`, pinned |
@@ -94,11 +95,11 @@ publication, its newer contents are preserved.
 **An id is `owner/name`, and GitHub ignores its case.** Each repository result includes GitHub's numeric repository
 ID as `immutableId`. `repositories.get` returns `missing` for a 404, which can mean the [connected account can't see a
 private repository](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api#404-not-found-for-an-existing-resource).
-It also returns `missing` for an old name when GitHub sends a 301 to the exact `/repositories/{numeric_id}` URL on
-the configured GitHub API. It never follows redirects. Any other 3xx response produces `refused` without a code.
+For a lookup by name, it also returns `missing` for an old name when GitHub sends a 301 to the exact
+`/repositories/{numeric_id}` URL on the configured GitHub API. It never follows redirects. Any other 3xx response produces `refused` without a code.
 When choosing among connections, treat that result as an incomplete lookup.
 
-Operations using names require a name grant. The verified Pages deploy route uses a separate exact repository grant
+Operations that rely on a name alone require a name grant. The verified Pages deploy route uses a separate exact repository grant
 for `sites.publish` and `sites.publication`. Before each request, those calls check that GitHub's repository ID,
 owner ID and names still match the signed deploy. Each request then addresses Pages and Git Data by that owner and
 name, never by the numeric ID, and redirects aren't followed. A repository moved to another owner therefore makes the
@@ -115,6 +116,19 @@ repository's ID, the call first checks that GitHub's repository ID, owner ID, ow
 id. When they don't, it answers missing, as `repositories.archiveLink` does. It also answers missing when the repository
 moves before its pages are read, because GitHub then answers the old owner and name with a redirect, which isn't
 followed.
+
+### Pinned repository reads
+
+Call `repositories.get` with the usual `connection`, `caller` and `id: "acme/site"`. If the caller's only matching
+`read` grant pins `acme/site` to GitHub repository ID `1000`, the connector reads `/repositories/1000` and checks
+branch protection under that same ID. It checks the connected account, grant and reach, and verifies GitHub's
+read permission, repository ID, owner and name before and after reading protection. A successful call returns
+the usual `found` result, including `immutableId`, `ownerImmutableId` and `protected`.
+
+If another repository takes the name, the old grant returns `missing`. The connector returns `refused` for a
+redirect from the numbered lookup, ambiguous pins or an unavailable live grant check. It never tries the name as a
+fallback. A separate matching unpinned grant still permits lookup by name. A pin alone cannot list repositories
+or authorize changes by name.
 
 ## Connecting an account
 

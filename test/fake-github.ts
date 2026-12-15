@@ -67,6 +67,7 @@ export class FakeGitHub {
   answeredAs = new Map<string, FakeRepository>();
   /** A number GitHub answers with another repository. */
   numberedAs = new Map<string, FakeRepository>();
+  numberedRequest?: (input: { url: URL; response: Response }) => Response | Promise<Response>;
   /** Lists rules of rulesets that aren't enforced, which GitHub says it doesn't. */
   listsInactiveRules = false;
   plans = new Map<string, string | null>([["acme", "team"], ["freebies", "free"], ["quiet", null]]);
@@ -130,7 +131,7 @@ export class FakeGitHub {
   private json(repository: FakeRepository): Record<string, unknown> {
     return {
       id: repository.id, name: repository.name, full_name: `${repository.owner}/${repository.name}`, private: repository.visibility !== "public", visibility: repository.visibility,
-      node_id: "repo-" + repository.id, owner: { id: 84, login: repository.owner, type: "Organization" }, default_branch: repository.default_branch, html_url: `https://github.com/${repository.owner}/${repository.name}`, archived: false, permissions: { push: this.sourceWritable },
+      node_id: "repo-" + repository.id, owner: { id: 84, login: repository.owner, type: "Organization" }, default_branch: repository.default_branch, html_url: `https://github.com/${repository.owner}/${repository.name}`, archived: false, permissions: { pull: true, push: this.sourceWritable },
     };
   }
 
@@ -173,7 +174,11 @@ export class FakeGitHub {
         return args.return_run_details === true ? Response.json({ workflow_run_id: 321 }) : new Response(null, { status: 204 });
       }
     }
-    return this.api(request.method, parts, body === "" ? {} : JSON.parse(body), url.searchParams);
+    const response = this.api(request.method, parts, body === "" ? {} : JSON.parse(body), url.searchParams);
+    if (request.method === "GET" && parts[0] === "repositories" && this.numberedRequest) {
+      return this.numberedRequest({ url, response });
+    }
+    return response;
   }
 
   private source(body: {
@@ -237,7 +242,8 @@ export class FakeGitHub {
     };
     if (parts[0] === "user") {
       if (parts[1] === "orgs") return page([...this.plans.keys()].map((login) => ({ login })));
-      return this.userBroken ? Response.json({ message: "Server Error" }, { status: 500 }) : Response.json({ id: 42, login: "Person" });
+      return this.userBroken ? Response.json({ message: "Server Error" }, { status: 500 })
+        : Response.json({ id: 42, login: "Person" }, { headers: { "X-OAuth-Scopes": this.grantedScope } });
     }
     if (parts[0] === "orgs") {
       const login = [...this.plans.keys()].find((name) => name.toLowerCase() === parts[1]!.toLowerCase());

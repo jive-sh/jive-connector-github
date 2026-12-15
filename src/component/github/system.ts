@@ -64,7 +64,7 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
       },
       repository: {
         create: byName(repositories.create),
-        get: byName(repositories.get),
+        get: (input: Parameters<typeof repositories.get>[0]) => run(() => repositories.get(input)),
         list: byName(repositories.list),
         update: byName(repositories.update),
         remove: byName(repositories.remove),

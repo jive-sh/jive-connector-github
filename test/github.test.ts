@@ -568,7 +568,7 @@ describe("repositories.checkRuns", () => {
   });
 });
 
-test("resource operations refuse a pin even when it matches the repository now", async () => {
+test("name-only operations refuse a pin even when it matches the repository now", async () => {
   const { id } = github.add({ owner: "acme", name: "site" });
   const pinned = { token, immutableIds: [String(id)] };
   const repo = { ...pinned, id: "acme/site" };
@@ -581,7 +581,6 @@ test("resource operations refuse a pin even when it matches the repository now",
     organization.update(org),
     organization.remove(org),
     repository.create({ ...pinned, spec }),
-    repository.get(repo),
     repository.list({ ...pinned, parent: { organization: "acme" } }),
     repository.update({ ...repo, changes: { protected: true, visibility: "private", name: "new-name" } }),
     repository.remove(repo),
@@ -593,9 +592,33 @@ test("resource operations refuse a pin even when it matches the repository now",
   expect(github.seen).toEqual([]);
 });
 
-test("an empty pin set grants no resource access", async () => {
-  expect(await failure(system.resources.repository.get({ token, id: "acme/site", immutableIds: [] }))).toContain("immutable ID grant");
+test.each([
+  { name: "no ID", ids: [] },
+  { name: "two IDs", ids: ["1000", "1001"] },
+  { name: "a repeated ID", ids: ["1000", "1000"] },
+  { name: "zero", ids: ["0"] },
+  { name: "leading zeros", ids: ["01000"] },
+  { name: "a path", ids: ["../1000"] },
+  { name: "an unsafe integer", ids: ["9007199254740992"] },
+])("a repository read with $name cannot probe GitHub", async ({ ids }) => {
+  const input = { token, id: "acme/site", immutableIds: ids, currentPins: async () => true };
+  expect(await failure(system.resources.repository.get(input))).toContain("immutable ID grant");
   expect(github.seen).toEqual([]);
+});
+
+test("a pinned read requires a live grant check and refuses an untrusted API before sending anything", async () => {
+  const input = { token, id: "acme/site", immutableIds: ["1000"] };
+  expect(await failure(system.resources.repository.get(input))).toContain("immutable ID grant");
+  const other = gitHubSystem(() => ({ api: github.address + "/other", web: github.address }));
+  expect(await failure(other.resources.repository.get({ ...input, currentPins: async () => true }))).toContain("authorized");
+  expect(github.seen).toEqual([]);
+});
+
+test("an unavailable grant check withholds the repository without exposing the error", async () => {
+  const currentPins = async () => { throw new Error("private detail"); };
+  const input = { token, id: "acme/site", immutableIds: ["1000"], currentPins };
+  expect(await failure(system.resources.repository.get(input))).toBe("The pinned repository read could not be authorized");
+  expect(github.requests("GET")).toEqual(["/user"]);
 });
 
 test("the secrets are the access token and the refresh token, and never an empty text", () => {
