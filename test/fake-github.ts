@@ -53,6 +53,8 @@ export interface Seen {
   readonly body: string;
 }
 
+const notFound = () => Response.json({ message: "Not Found", status: "404" }, { status: 404 });
+
 export class FakeGitHub {
   seen: Array<Seen> = [];
   repositories: Array<FakeRepository> = [];
@@ -236,7 +238,6 @@ export class FakeGitHub {
   }
 
   private api(method: string, parts: ReadonlyArray<string>, body: any, query: URLSearchParams): Response {
-    const notFound = () => Response.json({ message: "Not Found", status: "404" }, { status: 404 });
     const page = (items: ReadonlyArray<unknown>) => {
       const size = Number(query.get("per_page") ?? "30");
       const from = (Number(query.get("page") ?? "1") - 1) * size;
