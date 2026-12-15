@@ -25,6 +25,8 @@ export interface GitHubAnswer {
 
 /** GitHub over HTTPS. No redirect is followed, so a token reaches only the host a request names. */
 export interface IGitHubHttp {
+  /** Builds the same address as api() for comparing a Location header without sending a request. */
+  apiUrl(path: ReadonlyArray<string>): string;
   api(request: ApiRequest): Effect.fn.Return<GitHubAnswer, GitHubFailure>;
   /** GitHub's OAuth token endpoint, authenticated as the OAuth app. */
   oauthToken(form: Readonly<Record<string, string>>): Effect.fn.Return<GitHubAnswer, GitHubFailure>;

@@ -2,7 +2,7 @@ import { Effect, Option, Schema, pipe } from "effect";
 import { decoded, isMissing, reasonOf, succeeded, unexpected } from "./answers";
 import { GitHubFailure } from "./failure";
 import { GitHubHttp, type GitHubToken } from "./http/interface";
-import { isArchiveRef, isNumericId, isOrganizationName, isRepositoryName, parseRepositoryId, repositoryId, type RepositoryName } from "./names";
+import { isArchiveRef, isNumericId, isOrganizationName, isRepositoryName, parseRepositoryId, repositoryId } from "./names";
 import * as organizations from "./organizations";
 import { pages } from "./pages";
 import { isProtected, protect } from "./protection";
@@ -96,21 +96,28 @@ function* resourceOf(token: GitHubToken, repository: GitHubRepository): Effect.f
   };
 }
 
-/** The repository of exactly this name. GitHub answers an old name with the renamed repository, which isn't it. */
-function* read(token: GitHubToken, repository: RepositoryName): Effect.fn.Return<Option.Option<GitHubRepository>, GitHubFailure, GitHubHttp> {
+/** Only the requested name can match. A redirect never authorizes a read at its destination. */
+function* read({ token, id, operation }: NamedRepository & {
+  readonly operation: "get" | "create" | "update" | "remove";
+}): Effect.fn.Return<Option.Option<GitHubRepository>, GitHubFailure, GitHubHttp> {
+  const maybeName = parseRepositoryId(id);
+  if (Option.isNone(maybeName)) return Option.none();
+  const repository = maybeName.value;
   const doing = "reading the repository";
   const http = yield* GitHubHttp;
   const answer = yield* http.api({ token, method: "GET", path: ["repos", repository.owner, repository.name] });
-  if (isMissing(answer)) return Option.none();
+  if (isMissing(answer)) {
+    if (operation !== "get" || answer.status === 404) return Option.none();
+    // Only GitHub's permanent move to a numbered repository confirms the old name is gone.
+    const prefix = http.apiUrl(["repositories"]) + "/";
+    if (answer.status === 301 && answer.location?.startsWith(prefix) && isNumericId(answer.location.slice(prefix.length))) {
+      return Option.none();
+    }
+    return yield* new GitHubFailure({ message: `GitHub could not confirm the repository name (HTTP ${answer.status})` });
+  }
   if (!succeeded(answer)) return yield* unexpected({ answer, doing });
   const body = yield* decoded({ schema: One, answer, doing });
   return body.full_name.toLowerCase() === repositoryId(repository) ? Option.some(body) : Option.none();
-}
-
-function* readByName({ token, id }: NamedRepository): Effect.fn.Return<Option.Option<GitHubRepository>, GitHubFailure, GitHubHttp> {
-  const maybeName = parseRepositoryId(id);
-  if (Option.isNone(maybeName)) return Option.none();
-  return yield* read(token, maybeName.value);
 }
 
 /** The repository with its default branch protected, or why GitHub won't. */
@@ -140,7 +147,8 @@ function* nameDefaultBranch(token: GitHubToken, repository: GitHubRepository, br
 export function* create({ token, spec }: { readonly token: GitHubToken; readonly spec: Spec }): Effect.fn.Return<Ready | Refused | InProgress, GitHubFailure, GitHubHttp> {
   if (!isOrganizationName(spec.organization) || !isRepositoryName(spec.name)) return refused(`"${spec.organization}/${spec.name}" isn't a name GitHub gives a repository`);
   if (!isArchiveRef(spec.defaultBranch)) return refused(`"${spec.defaultBranch}" isn't a name for a default branch`);
-  const maybeExisting = yield* read(token, { owner: spec.organization, name: spec.name });
+  const target = { token, id: `${spec.organization}/${spec.name}`, operation: "create" as const };
+  const maybeExisting = yield* read(target);
   if (Option.isSome(maybeExisting)) {
     const existing = maybeExisting.value;
     if (visibilityOf(existing) !== spec.visibility) return refused(`${existing.full_name} exists and is ${existing.visibility}, not ${spec.visibility}`);
@@ -166,7 +174,7 @@ export function* create({ token, spec }: { readonly token: GitHubToken; readonly
   if (answer.status === 403 || answer.status === 404) return refused(`GitHub refused to create ${spec.organization}/${spec.name}: ${reasonOf(answer)}`);
   if (answer.status === 422) {
     // Another call may have created it since it was read: the next call answers about that one.
-    return Option.isSome(yield* read(token, { owner: spec.organization, name: spec.name }))
+    return Option.isSome(yield* read(target))
       ? { status: "inProgress", retryAfterSeconds: RETRY_SECONDS }
       : refused(`GitHub refused to create ${spec.organization}/${spec.name}: ${reasonOf(answer)}`);
   }
@@ -178,7 +186,7 @@ export function* create({ token, spec }: { readonly token: GitHubToken; readonly
 }
 
 export function* get(named: NamedRepository): Effect.fn.Return<{ readonly status: "found"; readonly resource: Repository } | Missing, GitHubFailure, GitHubHttp> {
-  const maybeRepository = yield* readByName(named);
+  const maybeRepository = yield* read({ ...named, operation: "get" });
   return Option.isNone(maybeRepository) ? { status: "missing" } : { status: "found", resource: yield* resourceOf(named.token, maybeRepository.value) };
 }
 
@@ -193,7 +201,7 @@ export function* list({ token, parent }: { readonly token: GitHubToken; readonly
  * repository under the id it was asked by, and no less protected than it was.
  */
 export function* update({ token, id, changes }: NamedRepository & { readonly changes: Changes }): Effect.fn.Return<Ready | Refused | Missing, GitHubFailure, GitHubHttp> {
-  const maybeRepository = yield* readByName({ token, id });
+  const maybeRepository = yield* read({ token, id, operation: "update" });
   if (Option.isNone(maybeRepository)) return { status: "missing" };
   let repository = maybeRepository.value;
   if (changes.name !== undefined && !isRepositoryName(changes.name)) return refused(`"${changes.name}" isn't a name GitHub gives a repository`);
@@ -221,7 +229,7 @@ export function* update({ token, id, changes }: NamedRepository & { readonly cha
 
 /** Deleting needs `delete_repo`, which no connection asks for. */
 export function* remove(named: NamedRepository): Effect.fn.Return<Missing | PersonNeeded, GitHubFailure, GitHubHttp> {
-  const maybeRepository = yield* readByName(named);
+  const maybeRepository = yield* read({ ...named, operation: "remove" });
   if (Option.isNone(maybeRepository)) return { status: "missing" };
   const { full_name } = maybeRepository.value;
   return { status: "personNeeded", reason: `Jive's sign-in can't delete a repository: delete ${full_name} at the end of its settings page`, url: `${WEB}/${full_name}/settings` };

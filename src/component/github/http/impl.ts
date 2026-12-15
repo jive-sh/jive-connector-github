@@ -27,10 +27,13 @@ class GitHubHttpImpl implements IGitHubHttp {
     private readonly addresses: GitHubAddresses,
   ) {}
 
+  apiUrl(path: ReadonlyArray<string>): string {
+    return `${this.addresses.api}/${path.map(encodeURIComponent).join("/")}`;
+  }
+
   *api({ token, method, path, query, body }: ApiRequest): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
-    const address = `${this.addresses.api}/${path.map(encodeURIComponent).join("/")}`;
     const request = pipe(
-      HttpClientRequest.make(method)(address),
+      HttpClientRequest.make(method)(this.apiUrl(path)),
       HttpClientRequest.setUrlParams(query ?? {}),
       HttpClientRequest.bearerToken(token.accessToken),
     );

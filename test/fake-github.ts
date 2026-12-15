@@ -60,6 +60,8 @@ export class FakeGitHub {
   renamed = new Map<string, string>();
   /** The redirect an old name answers: 301, as GitHub answered a renamed repository's old name; tests also try 307. */
   renamedStatus: 301 | 307 = 301;
+  /** Override just GET /repos/{owner}/{repo}, without changing archive or check-run responses. */
+  repositoryLookup: (() => Response) | null = null;
   /** A name GitHub answers with another repository, without a redirect. */
   answeredAs = new Map<string, FakeRepository>();
   /** A number GitHub answers with another repository. */
@@ -250,6 +252,7 @@ export class FakeGitHub {
       return this.repository(method, repository, parts.slice(2), body, query);
     }
     if (parts[0] !== "repos") return notFound();
+    if (method === "GET" && parts.length === 3 && this.repositoryLookup !== null) return this.repositoryLookup();
     const moved = this.renamed.get(`${parts[1]}/${parts[2]}`);
     if (moved !== undefined) return new Response(null, { status: this.renamedStatus, headers: { location: `${this.address}/repositories/7` } });
     const repository = this.answeredAs.get(`${parts[1]}/${parts[2]}`) ?? this.find(parts[1]!, parts[2]!);

@@ -90,8 +90,13 @@ organization plan doesn't protect a private repository, so creating one there is
 accepts at most 20 MiB compressed, 100 MiB unpacked, 8 MiB per file, and 5,000 files. If the branch moves during
 publication, its newer contents are preserved.
 
-**An id is `owner/name`, and GitHub ignores its case.** A renamed repository's old name is missing, although GitHub
-itself would redirect it. Each repository result includes GitHub's numeric repository ID as `immutableId`.
+**An id is `owner/name`, and GitHub ignores its case.** Each repository result includes GitHub's numeric repository
+ID as `immutableId`. `repositories.get` returns `missing` for a 404, which can mean the [connected account can't see a
+private repository](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api#404-not-found-for-an-existing-resource).
+It also returns `missing` for an old name when GitHub sends a 301 to the exact `/repositories/{numeric_id}` URL on
+the configured GitHub API. It never follows redirects. Any other 3xx response produces `refused` without a code.
+When choosing among connections, treat that result as an incomplete lookup.
+
 Operations using names require a name grant. The verified Pages deploy route uses a separate exact repository grant
 for `sites.publish` and `sites.publication`. Before each request, those calls check that GitHub's repository ID,
 owner ID and names still match the signed deploy. Each request then addresses Pages and Git Data by that owner and

@@ -382,6 +382,37 @@ describe("a job", () => {
     expect(await run("repositories:get", { connection, caller: JOB, id: "acme/site" }))
       .toMatchObject({ status: "found", resource: { immutableId: "1000", ownerImmutableId: "84" } });
   });
+
+  test("a missing repository and a permanent move both leave the requested name missing", async () => {
+    await allow([{ instance: "acme/site", permission: "read" }]);
+    const get = () => run("repositories:get", { connection, caller: JOB, id: "acme/site" });
+    expect(await get()).toEqual({ status: "missing" });
+    github.renamed.set("acme/site", "acme/new");
+    expect(await get()).toEqual({ status: "missing" });
+    expect(github.requests("GET")).toEqual(["/repos/acme/site", "/repos/acme/site"]);
+  });
+
+  test.each([
+    { name: "a temporary move", status: 302, path: "/repositories/7" },
+    { name: "see other", status: 303, path: "/repositories/7" },
+    { name: "a not-modified response", status: 304, path: null },
+    { name: "a temporary redirect", status: 307, path: "/repositories/7" },
+    { name: "an undocumented permanent redirect", status: 308, path: "/repositories/7" },
+    { name: "a move with no location", status: 301, path: null },
+    { name: "a move to sign-in", status: 301, path: "/login" },
+    { name: "a move with an invalid ID", status: 301, path: "/repositories/0" },
+    { name: "a move to a different endpoint", status: 301, path: "/repositories/7/commits" },
+    { name: "a move with a query", status: 301, path: "/repositories/7?token=private-location" },
+  ])("returns an uncoded refusal for $name without following it", async ({ status, path }) => {
+    await allow([{ instance: "acme/site", permission: "read" }]);
+    github.repositoryLookup = () => new Response(status === 304 ? null : JSON.stringify({ message: "private-body", code: "accessDenied" }), {
+      status, headers: path === null ? {} : { location: github.address + path },
+    });
+    const answer = await run("repositories:get", { connection, caller: JOB, id: "acme/site" });
+    expect(answer).toEqual({ status: "refused", reason: expect.stringContaining(`HTTP ${status}`) });
+    expect(answer.reason).not.toContain("private-");
+    expect(github.requests("GET")).toEqual(["/repos/acme/site"]);
+  });
 });
 
 describe("immutable ID grants", () => {
