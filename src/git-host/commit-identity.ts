@@ -1,6 +1,7 @@
 import { Option, Schema, type Effect } from "effect";
-import type { GitHostConnectionHooks } from "jive-abstract-resource-provider-git-host";
+import { gitHost, type GitHostConnectionHooks } from "jive-abstract-resource-provider-git-host";
 import { decoded } from "../component/github/answers";
+import { resourceTypesCoveredBy } from "../component/github/credential";
 import { GitHubFailure } from "../component/github/failure";
 import { GitHubHttp } from "../component/github/http/interface";
 import { isNumericId, parseRepositoryId, repositoryId } from "../component/github/names";
@@ -32,6 +33,9 @@ export function* pinnedRepository(input: CommitIdentityRequest): Effect.fn.Retur
   if (Option.isNone(named) || !isNumericId(pin.repositoryImmutableId) || !isNumericId(pin.ownerImmutableId)) return { status: "missing" };
   const account = yield* connectedAccount(input);
   if (account.status !== "connected") return account;
+  // A public repository lookup could still succeed after GitHub removed repository access from the token.
+  if (!resourceTypesCoveredBy(account.scopes).some((one) => one.provider === gitHost.kind &&
+      one.resourceType === gitHost.connectionHooks.commitIdentity.resourceType)) return { status: "authorizationRequired" };
   const http = yield* GitHubHttp;
   if (!(yield* input.current)) return { status: "authorizationRequired" };
   const answer = yield* http.api({ token, method: "GET", path: ["repos", named.value.owner, named.value.name] });

@@ -494,3 +494,13 @@ test("revocation while listing the signing keys prevents a positive registration
   expect(github.requests("GET")).toContain(signing);
   expect(github.requests("POST")).toEqual([]);
 });
+
+test("losing the GitHub repository scope with both key scopes intact withholds the author and SSH evidence", async () => {
+  await grant([repository]);
+  github.accountRequest = ({ url }) => url.pathname === "/user"
+    ? account("read:public_key, read:ssh_signing_key") : Response.json([{ key }]);
+  expect(await read()).toEqual(denied);
+  expect(await evidence()).toEqual(denied);
+  expect(github.requests("GET")).toEqual(["/user", "/user"]);
+  expect(github.requests("POST")).toEqual([]);
+});
