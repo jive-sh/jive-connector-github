@@ -12,6 +12,8 @@ export type CommitIdentityRequest = ConnectedAccount & Pick<Parameters<Read>[0],
 const Repository = Schema.fromJsonString(Schema.Struct({
   id: GitHubId, full_name: Schema.String, name: Schema.String,
   owner: Schema.Struct({ id: GitHubId, login: Schema.String }),
+  default_branch: Schema.optionalKey(Schema.String),
+  html_url: Schema.optionalKey(Schema.String),
 }));
 const PublicProfile = Schema.fromJsonString(Schema.Struct({
   id: GitHubId,
@@ -21,8 +23,10 @@ const PublicProfile = Schema.fromJsonString(Schema.Struct({
 const printable = (value: string) =>
   value.length > 0 && value === value.trim() && !/[<>\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value);
 
-/** Proposed identity source is the connected account's public profile. Never publish a private address from /user/emails. */
-export function* commitIdentity(input: CommitIdentityRequest): Effect.fn.Return<Awaited<ReturnType<Read>>, GitHubFailure, GitHubHttp> {
+export function* pinnedRepository(input: CommitIdentityRequest): Effect.fn.Return<
+  | { status: "connected"; scopes: ReadonlyArray<string>; repository: typeof Repository.Type }
+  | { status: "missing" } | { status: "authorizationRequired" } | { status: "accountMismatch" }, GitHubFailure, GitHubHttp
+> {
   const { token, id, pin } = input;
   const named = parseRepositoryId(id);
   if (Option.isNone(named) || !isNumericId(pin.repositoryImmutableId) || !isNumericId(pin.ownerImmutableId)) return { status: "missing" };
@@ -44,8 +48,16 @@ export function* commitIdentity(input: CommitIdentityRequest): Effect.fn.Return<
       repo.full_name.toLowerCase() !== expected || repositoryId({ owner: repo.owner.login, name: repo.name }) !== expected) {
     return { status: "missing" };
   }
+  return { ...account, repository: repo };
+}
+
+/** Proposed identity source is the connected account's public profile. Never publish a private address from /user/emails. */
+export function* commitIdentity(input: CommitIdentityRequest): Effect.fn.Return<Awaited<ReturnType<Read>>, GitHubFailure, GitHubHttp> {
+  const repository = yield* pinnedRepository(input);
+  if (repository.status !== "connected") return repository;
+  const http = yield* GitHubHttp;
   if (!(yield* input.current)) return { status: "authorizationRequired" };
-  const profile = yield* http.api({ token, method: "GET", path: ["user", input.accountId] });
+  const profile = yield* http.api({ token: input.token, method: "GET", path: ["user", input.accountId] });
   if (profile.status === 401 || profile.status === 403) return { status: "authorizationRequired" };
   if (profile.status === 404) return { status: "identityUnavailable" };
   if (profile.status !== 200) return yield* new GitHubFailure({ message: "GitHub could not confirm the public profile." });

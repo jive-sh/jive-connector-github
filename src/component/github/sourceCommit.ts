@@ -1,4 +1,5 @@
-import { Option, Schema, type Effect } from "effect";
+import { Effect, Option, Schema } from "effect";
+import { connectedAccount } from "../../git-host/account";
 import { decoded, isMissing, succeeded } from "./answers";
 import { GitHubFailure } from "./failure";
 import { GitHubHttp, type GitHubToken } from "./http/interface";
@@ -14,8 +15,10 @@ const repository = Schema.fromJsonString(Schema.Struct({
 const repositoryAccess = Schema.fromJsonString(Schema.Struct({
   id: Schema.Number,
   full_name: Schema.String,
-  owner: Schema.Struct({ id: Schema.Number }),
+  owner: Schema.Struct({ id: Schema.Number, login: Schema.optionalKey(Schema.String) }),
   archived: Schema.Boolean,
+  default_branch: Schema.optionalKey(Schema.String),
+  name: Schema.optionalKey(Schema.String),
   permissions: Schema.optionalKey(Schema.Struct({ push: Schema.Boolean })),
 }));
 const branch = Schema.fromJsonString(Schema.Struct({
@@ -92,20 +95,43 @@ const restHead = Schema.fromJsonString(Schema.Struct({ object: Schema.Struct({ s
 const dispatchedRun = Schema.fromJsonString(Schema.Struct({ workflow_run_id: Schema.Number }));
 
 /** Reads repository access with the same credential that would write the commit. */
-export function* sourceWriteAccess(input: Pick<SourceCommit, "token" | "id" | "immutableIds" | "repositoryImmutableId" | "ownerImmutableId">): Effect.fn.Return<{
+export function* sourceWriteAccess(input: Pick<SourceCommit, "token" | "id" | "immutableIds" | "repositoryImmutableId" | "ownerImmutableId"> & {
+  readonly verify?: { branch: string; providerAccountId: string };
+  readonly currentPins?: (input: { permission: string; immutableId: string; accountId: string }) => Promise<boolean>;
+}): Effect.fn.Return<{
   readonly writable: boolean;
+  readonly head?: string;
 }, GitHubFailure, GitHubHttp> {
   const { token, id, immutableIds, repositoryImmutableId, ownerImmutableId } = input;
   const named = parseRepositoryId(id);
   if (Option.isNone(named) || !isNumericId(repositoryImmutableId) || !isNumericId(ownerImmutableId) ||
       !immutableIds?.includes(repositoryImmutableId)) return { writable: false };
+  const { verify, currentPins } = input;
+  const current = Effect.promise(() => verify && currentPins ? currentPins({
+    permission: "write-source", immutableId: repositoryImmutableId, accountId: verify.providerAccountId,
+  }) : Promise.resolve(false));
+  if (verify) {
+    if (verify.branch !== "main" || !isNumericId(verify.providerAccountId)) return { writable: false };
+    const account = yield* connectedAccount({ token, accountId: verify.providerAccountId, current });
+    if (account.status !== "connected" || !(yield* current)) return { writable: false };
+  }
   const http = yield* GitHubHttp;
   const answer = yield* http.api({ token, method: "GET", path: ["repos", named.value.owner, named.value.name] });
   if (isMissing(answer) || answer.status === 403) return { writable: false };
   if (!succeeded(answer)) return yield* new GitHubFailure({ message: "GitHub did not answer the repository access check" });
   const found = yield* decoded({ schema: repositoryAccess, answer, doing: "checking repository access" });
-  return { writable: String(found.id) === repositoryImmutableId && String(found.owner.id) === ownerImmutableId &&
-    found.full_name.toLowerCase() === id && !found.archived && found.permissions?.push === true };
+  const writable = String(found.id) === repositoryImmutableId && String(found.owner.id) === ownerImmutableId &&
+    found.full_name.toLowerCase() === id && !found.archived && found.permissions?.push === true;
+  if (!verify || !writable) return { writable };
+  if (found.default_branch !== verify.branch || found.name?.toLowerCase() !== named.value.name ||
+      found.owner.login?.toLowerCase() !== named.value.owner || !(yield* current)) return { writable: false };
+  const ref = yield* http.api({
+    token, method: "GET", path: ["repos", named.value.owner, named.value.name, "git", "ref", "heads", verify.branch],
+  });
+  if (ref.status !== 200) return { writable: false };
+  const tip = yield* decoded({ schema: restHead, answer: ref, doing: "reading the deployment branch" });
+  if (!oid.test(tip.object.sha) || !(yield* current)) return { writable: false };
+  return { writable: true, head: tip.object.sha };
 }
 
 /** Dispatches only the standard caller in the pinned repository. The callback must use the returned run ID. */

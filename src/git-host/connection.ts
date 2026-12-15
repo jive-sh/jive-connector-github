@@ -1,3 +1,4 @@
+import { Effect } from "effect";
 import type { SystemCtx } from "jive-abstract-connector";
 import { gitHost, type GitHostConnectionHooks, type GitHostKeyAuthority } from "jive-abstract-resource-provider-git-host";
 import { connector, github } from "../component/connector";
@@ -6,11 +7,20 @@ import { connector, github } from "../component/connector";
  * Proposed component-side integration. The organization supplies its sign-in authority after owner verification.
  * There is no generic resource action for changing an account's SSH keys.
  */
-export function gitHubConnectionHooks({ ctx, authority }: {
+export function gitHubConnectionHooks({ ctx, authority, registrationAttempt }: {
   readonly ctx: SystemCtx;
   readonly authority?: GitHostKeyAuthority;
+  readonly registrationAttempt?: string;
 }): GitHostConnectionHooks {
   return {
+    checkoutTree({ connection, caller, id, pin, commit }) {
+      const { resourceType, requires, returns } = gitHost.connectionHooks.checkoutTree;
+      return connector.useProviderConnection({
+        ctx, connection, caller, resourceType, returns,
+        access: { kind: "resource", id, immutableId: pin.repositoryImmutableId, permission: requires },
+        run: (account) => github.checkoutTree({ ...account, id, pin, ...(commit === undefined ? {} : { commit }) }),
+      });
+    },
     commitIdentity({ connection, caller, id, pin }) {
       const { resourceType, requires, returns } = gitHost.connectionHooks.commitIdentity;
       return connector.useProviderConnection({
@@ -42,7 +52,9 @@ export function gitHubConnectionHooks({ ctx, authority }: {
             return current.status === "authorized" && current.accountId === accountId && current.publicKey === publicKey;
           },
         },
-        run: (account) => github.ensureOrganizationSshKey({ ...account, publicKey, organization: caller.organization }),
+        run: (account) => registrationAttempt !== undefined && account.token.registrationAttempt !== registrationAttempt
+          ? Effect.succeed({ status: "authorizationRequired" as const })
+          : github.ensureOrganizationSshKey({ ...account, publicKey, organization: caller.organization }),
       });
     },
   };

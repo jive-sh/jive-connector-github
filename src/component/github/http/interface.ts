@@ -3,6 +3,7 @@ import type { GitHubFailure } from "../failure";
 
 export interface GitHubToken {
   readonly accessToken: string;
+  readonly registrationAttempt?: string;
   /** Only so an answer holding it is refused; no call of GitHub's API carries it. */
   readonly refreshToken: string | null;
 }

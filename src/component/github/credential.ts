@@ -9,10 +9,11 @@ import { EXPIRING_TOKEN_SCOPE } from "../../oauth-app";
  * (https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps#available-scopes).
  */
 
-export type Scope = "repo" | "read:org";
+export const registrationScopes = ["write:public_key", "write:ssh_signing_key"] as const;
+export type Scope = "repo" | "read:org" | typeof registrationScopes[number];
 
 /** In the order a request names them, so one set of resource types always asks for the same text. */
-const SCOPE_ORDER: ReadonlyArray<Scope> = ["repo", "read:org"];
+const SCOPE_ORDER: ReadonlyArray<Scope> = ["repo", "read:org", ...registrationScopes];
 
 export type RequestedResource = ResourceTypeRef;
 
@@ -33,6 +34,8 @@ const SCOPES_OF_TYPE: ReadonlyArray<{ readonly provider: string; readonly resour
 const CAN_DO: Readonly<Record<Scope, string>> = {
   repo: "use your GitHub account’s permissions to read and change the code, settings and GitHub Pages sites of repositories, public or private, create repositories in your organizations, and manage projects, invitations, team memberships and webhooks",
   "read:org": "see which organizations and teams your GitHub account belongs to and read organization projects",
+  "write:public_key": "read and add SSH authentication keys on your GitHub account",
+  "write:ssh_signing_key": "read and add SSH signing keys on your GitHub account",
 };
 
 /** Every resource type this connector offers, which a sign-in made before resources could be checked covered. */
@@ -45,13 +48,22 @@ export type CredentialRequest =
   | { readonly status: "refused"; readonly reason: string };
 
 /** The scopes a sign-in asks GitHub for so that the credential covers `requested`, and nothing more. */
-export const credentialFor = ({ requested }: { readonly requested: ReadonlyArray<RequestedResource> }): CredentialRequest => {
+export const credentialFor = ({ requested, registerOrganizationSshKey }: {
+  readonly requested: ReadonlyArray<RequestedResource>;
+  readonly registerOrganizationSshKey?: boolean;
+}): CredentialRequest => {
   if (requested.length === 0) return { status: "refused", reason: "no resource is checked" };
   const scopes = new Set<Scope>();
   for (const { provider, resourceType } of requested) {
     const known = SCOPES_OF_TYPE.find((entry) => entry.provider === provider && entry.resourceType === resourceType);
     if (known === undefined) return { status: "refused", reason: `GitHub offers no ${provider} resource type "${resourceType}"` };
     for (const scope of known.scopes) scopes.add(scope);
+  }
+  if (registerOrganizationSshKey) {
+    if (!requested.some((one) => one.provider === gitHost.kind && one.resourceType === gitHost.connectionHooks.ensureOrganizationSshKey.resourceType)) {
+      return { status: "refused", reason: "SSH registration requires repositories." };
+    }
+    for (const scope of registrationScopes) scopes.add(scope);
   }
   const asked = ordered(scopes);
   const abilities = asked.map((scope) => CAN_DO[scope]);

@@ -5,6 +5,7 @@ import type { GitHubFailure } from "../component/github/failure";
 import { GitHubHttp } from "../component/github/http/interface";
 import { MOST_PAGES, PER_PAGE } from "../component/github/pages";
 import { connectedAccount, type ConnectedAccount } from "./account";
+import { pinnedRepository, type CommitIdentityRequest } from "./commit-identity";
 
 type Outcome = Awaited<ReturnType<GitHostConnectionHooks["ensureOrganizationSshKey"]>>;
 export type KeyRequest = ConnectedAccount & { readonly publicKey: string; readonly organization: string };
@@ -58,6 +59,26 @@ function* presence({ token, current, blob, registration }: Check): Effect.fn.Ret
     if (keys.length < PER_PAGE) return { status: "absent" };
   }
   return { status: "unconfirmed", purpose };
+}
+
+export type RegistrationRead = CommitIdentityRequest & { readonly organizationId: string; readonly publicKey: string };
+export type Evidence =
+  | { status: "registered"; accountId: string; organizationId: string; publicKey: string }
+  | { status: "authorizationRequired" };
+
+/** A repository read never enters the key creation path, even when the token has write scopes. */
+export function* organizationSshRegistration(input: RegistrationRead): Effect.fn.Return<Evidence, GitHubFailure, GitHubHttp> {
+  const denied = { status: "authorizationRequired" } as const;
+  const key = organizationKey(input.publicKey);
+  if (Option.isNone(key) || !input.organizationId.trim()) return denied;
+  const account = yield* pinnedRepository(input);
+  if (account.status !== "connected") return denied;
+  for (const registration of registrations) {
+    if (!account.scopes.includes("write:" + registration.scope) && !account.scopes.includes("read:" + registration.scope)) return denied;
+    const found = yield* presence({ ...input, blob: key.value, registration });
+    if (found.status !== "present") return denied;
+  }
+  return { status: "registered", accountId: input.accountId, organizationId: input.organizationId, publicKey: input.publicKey };
 }
 
 export function* ensureOrganizationSshKey(input: KeyRequest): Effect.fn.Return<Outcome, GitHubFailure, GitHubHttp> {

@@ -62,6 +62,7 @@ export class FakeGitHub {
   renamedStatus: 301 | 307 = 301;
   /** Override just GET /repos/{owner}/{repo}, without changing archive or check-run responses. */
   repositoryLookup: (() => Response) | null = null;
+  gitDataRequest?: (url: URL) => Response | Promise<Response>;
   /** A name GitHub answers with another repository, without a redirect. */
   answeredAs = new Map<string, FakeRepository>();
   /** A number GitHub answers with another repository. */
@@ -163,6 +164,7 @@ export class FakeGitHub {
     }
     if (request.method === "POST" && url.pathname === "/graphql") return this.source(JSON.parse(body));
     if (parts[0] === "repos" && parts[1] && parts[2] && this.find(parts[1], parts[2])) {
+      if (request.method === "GET" && parts[3] === "git" && this.gitDataRequest) return this.gitDataRequest(url);
       if (request.method === "GET" && parts.slice(3).join("/") === "git/ref/heads/main") {
         return Response.json({ object: { sha: this.sourceHead } });
       }

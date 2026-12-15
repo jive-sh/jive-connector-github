@@ -1,6 +1,7 @@
 import { Effect, Layer, pipe } from "effect";
+import { checkoutTree, type CheckoutTreeRequest } from "../../git-host/checkout-tree";
 import { commitIdentity, type CommitIdentityRequest } from "../../git-host/commit-identity";
-import { ensureOrganizationSshKey, type KeyRequest } from "../../git-host/organization-ssh-key";
+import { ensureOrganizationSshKey, organizationSshRegistration, type KeyRequest, type RegistrationRead } from "../../git-host/organization-ssh-key";
 import { githubIdentity } from "../../identity";
 import { checkRuns } from "./checkRuns";
 import { credentialFor, EVERY_RESOURCE_TYPE, resourceTypesCoveredBy, type RequestedResource } from "./credential";
@@ -30,16 +31,16 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
   return {
     system: githubIdentity.system,
     commitIdentity: (input: CommitIdentityRequest) => run(() => commitIdentity(input)),
+    checkoutTree: (input: CheckoutTreeRequest) => run(() => checkoutTree(input)),
     ensureOrganizationSshKey: (input: KeyRequest) => run(() => ensureOrganizationSshKey(input)),
+    organizationSshRegistration: (input: RegistrationRead) => run(() => organizationSshRegistration(input)),
     refusals: signIn.deviceRefusals,
     startDevice: (input: { readonly scopes: ReadonlyArray<string> }) => run(() => signIn.startDevice(input)),
     exchange: ({ blob, requested }: {
       readonly blob: string;
       readonly requested: ReadonlyArray<RequestedResource>;
     }) => run(function* () {
-      const asked = credentialFor({ requested });
-      if (asked.status === "refused") return yield* new GitHubFailure({ message: asked.reason });
-      const exchanged = yield* signIn.exchange({ blob, scopes: asked.scopes });
+      const exchanged = yield* signIn.exchange({ blob, requested });
       return { ...exchanged, covers: [...resourceTypesCoveredBy(signIn.scopesOf(exchanged.credential.blob))] };
     }),
     refresh: (input: { readonly blob: string }) => run(() => signIn.refresh(input)),

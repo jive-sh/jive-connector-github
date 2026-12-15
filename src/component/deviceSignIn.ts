@@ -1,8 +1,10 @@
+import { makeFunctionReference, type ApiFromModules, type FunctionArgs, type FunctionReturnType } from "convex/server";
 import { v } from "convex/values";
-import { Effect, Result } from "effect";
+import { Effect, Option, Result } from "effect";
 import { defineDeviceSignIn, type DeviceSignInAttempt } from "jive-abstract-connector";
+import { approvalFor, deviceSelection, isApproval } from "../git-host/registration";
 import { api } from "./_generated/api";
-import { query } from "./_generated/server";
+import { action, query } from "./_generated/server";
 import { github } from "./connector";
 import { credentialFor } from "./github/credential";
 import { deviceRefusals, verificationUrl } from "./github/signIn";
@@ -13,13 +15,18 @@ const deviceSignIn = defineDeviceSignIn({
   verificationUrl,
   sealingKey: () => process.env["CONNECTION_KEY"],
   begin: async ({ requested }) => {
-    const asked = credentialFor({ requested });
+    const selection = deviceSelection(requested);
+    if (!selection) return null;
+    const asked = credentialFor({ requested: selection.resources, registerOrganizationSshKey: Option.isSome(selection.registration) });
     if (asked.status === "refused") return asked;
     const answer = await Effect.runPromise(Effect.result(github.startDevice({ scopes: asked.scopes })));
     return Result.isSuccess(answer) ? answer.success : null;
   },
-  approve: async (ctx, { owner, organization, uses, deviceCode, requested }): Promise<DeviceSignInAttempt> => {
-    const blob = JSON.stringify({ deviceCode });
+  approve: async (ctx, { owner, organization, uses, deviceCode, requested: selected }): Promise<DeviceSignInAttempt> => {
+    const selection = deviceSelection(selected);
+    if (!selection) return { status: "refused", reason: "Invalid sign-in selection." };
+    const { resources: requested, registration } = selection;
+    const blob = JSON.stringify({ deviceCode, registration: Option.getOrUndefined(registration) });
     const [use] = uses;
     // An unconfigured reach belongs only to the organization that started the sign-in.
     const answer = uses.length === 1 && use?.organization === organization && use.reach.length === 1 && use.reach[0] === "*"
@@ -39,7 +46,47 @@ const deviceSignIn = defineDeviceSignIn({
   },
 });
 
-export const { start, reserve, cancelStart, activate, poll, claim, finishPoll, present } = deviceSignIn;
+export const { start: begin, reserve, cancelStart, activate, poll, claim, finishPoll, present } = deviceSignIn;
+
+type Begin = ApiFromModules<{ deviceSignIn: { begin: typeof begin } }>["deviceSignIn"]["begin"];
+const beginRequest = makeFunctionReference<"action", FunctionArgs<Begin>, FunctionReturnType<Begin>>("deviceSignIn:begin");
+const deviceOwner = { owner: v.string(), organization: v.string() };
+const resource = v.object({ provider: v.string(), resourceType: v.string() });
+
+/** Only the installing organization can bind a registration to its verified organization and current key. */
+export const start = action({
+  args: {
+    ...deviceOwner, inputs: v.optional(v.record(v.string(), v.string())), requested: v.array(resource),
+    organizationSshKeyBinding: v.optional(v.string()),
+  },
+  handler: async (ctx, { requested, organizationSshKeyBinding, ...args }): Promise<FunctionReturnType<Begin>> => {
+    if (requested.some(isApproval)) return { status: "refused", reason: "Invalid sign-in selection." };
+    if (organizationSshKeyBinding !== undefined) requested.push(approvalFor(organizationSshKeyBinding));
+    return await ctx.runAction(beginRequest, { ...args, requested });
+  },
+});
+
+/** A finished device result can be replayed. It cannot authorize a replacement credential or a new attempt. */
+export const registration = query({
+  args: { ...deviceOwner, requestId: v.string(), connection: v.optional(v.string()) },
+  returns: v.union(
+    v.object({ status: v.literal("ordinary") }),
+    v.object({ status: v.literal("denied") }),
+    v.object({ status: v.literal("requested"), binding: v.string(), attempt: v.string(), expiresAt: v.number() }),
+  ),
+  handler: async (ctx, { owner, organization, requestId, connection }) => {
+    const denied = { status: "denied" } as const;
+    const row = await ctx.db.query("deviceSignIns").withIndex("by_owner", (q) => q.eq("owner", owner)).unique();
+    if (!row || row.organization !== organization || row.requestId !== requestId) return denied;
+    const selection = deviceSelection(row.requested ?? []);
+    if (!selection) return denied;
+    if (Option.isNone(selection.registration)) return { status: "ordinary" as const };
+    if (row.expiresAt <= Date.now()) return denied;
+    if (connection !== undefined && (row.state.status !== "finished" || row.state.result.status !== "connected" ||
+        row.state.result.connectionId !== connection)) return denied;
+    return { status: "requested" as const, ...selection.registration.value, expiresAt: row.expiresAt };
+  },
+});
 
 /** Recent states only. The organization can diagnose a sign-in without opening its code or credential. */
 export const diagnostics = query({
