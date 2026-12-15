@@ -63,6 +63,20 @@ const SiteResponse = Schema.Struct({
   html_url: Schema.String,
 });
 
+const siteOf = (site: typeof SiteResponse.Type): PagesSite =>
+  ({ buildType: site.build_type, source: site.source, domain: site.cname, url: site.html_url });
+
+const NamedSite = Schema.Struct({
+  ...SiteResponse.fields,
+  url: Schema.String,
+  cname: Schema.OptionFromNullOr(Schema.NonEmptyString),
+});
+const RepositoryWithoutPages = Schema.Struct({
+  ...RepositoryIdentity.fields,
+  full_name: Schema.String,
+  has_pages: Schema.Literal(false),
+});
+
 const BuildResponse = Schema.Struct({
   status: Schema.String,
   commit: Schema.String,
@@ -127,7 +141,43 @@ export class GitHub {
     const answer = yield* this.send(HttpClientRequest.get(path));
     if (answer.status === 404) return Option.none();
     const site = yield* this.decode({ answer, path, schema: SiteResponse });
-    return Option.some({ buildType: site.build_type, source: site.source, domain: site.cname, url: site.html_url });
+    return Option.some(siteOf(site));
+  }
+
+  /** A branch can change between inspection and enabling Pages. Workflow mode selects no branch at all. */
+  *provisionSite(repository: Repository): Effect.fn.Return<PagesSite, GitHubFailure> {
+    const path = this.path(repository, "pages");
+    const existing = yield* this.send(HttpClientRequest.get(path));
+    if (existing.status !== 404) return yield* this.confirmSite({ path, answer: existing, expected: 200, creating: false });
+
+    // A Pages 404 alone can also mean the account cannot see this repository or site.
+    const repoPath = this.path(repository);
+    const repo = yield* this.decode({
+      path: repoPath, answer: yield* this.send(HttpClientRequest.get(repoPath)), schema: RepositoryWithoutPages,
+    });
+    if (repo.full_name.toLowerCase() !== repositoryName(repository).toLowerCase() ||
+        repo.owner.login.toLowerCase() !== repository.owner.toLowerCase() || repo.name.toLowerCase() !== repository.name.toLowerCase()) {
+      return yield* new GitHubFailure({ message: "GitHub returned a different repository for this site" });
+    }
+
+    // Retry the whole operation after a failed write so the next attempt starts by reading the site again.
+    const { answer } = yield* this.request(this.withBody(HttpClientRequest.post(path), { build_type: "workflow" }));
+    if (answer.status !== 409) yield* this.confirmSite({ path, answer, expected: 201, creating: true });
+    return yield* this.confirmSite({ path, answer: yield* this.send(HttpClientRequest.get(path)), expected: 200, creating: true });
+  }
+
+  private *confirmSite(input: {
+    readonly path: string; readonly answer: Answer; readonly expected: 200 | 201; readonly creating: boolean;
+  }): Effect.fn.Return<PagesSite, GitHubFailure> {
+    const site = yield* this.decode({ ...input, schema: NamedSite });
+    if (site.url.toLowerCase() !== `${this.input.apiUrl}/${input.path}`.toLowerCase() ||
+        !URL.canParse(site.html_url) || !/^https?:\/\//i.test(site.html_url) || Option.isNone(site.build_type)) {
+      return yield* new GitHubFailure({ message: "GitHub did not confirm the requested Pages site" });
+    }
+    if (input.creating && (site.build_type.value !== "workflow" || Option.isSome(site.cname))) {
+      return yield* new GitHubFailure({ message: "GitHub did not confirm a workflow site without a custom domain" });
+    }
+    return siteOf(site);
   }
 
   /** Makes the repository's site, served from `branch` at `path`. */
@@ -257,9 +307,10 @@ export class GitHub {
    * repository to its new owner. So a transfer between `verifyOwner` and a write makes the write fail instead of landing
    * outside the verified owner.
    */
-  private path({ owner, name }: Repository, rest: string): string {
+  private path({ owner, name }: Repository, rest?: string): string {
     const target = this.input.ownedRepository ?? { owner, name };
-    return `repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.name)}/${rest}`;
+    const base = `repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.name)}`;
+    return rest === undefined ? base : `${base}/${rest}`;
   }
 
   private withBody(request: HttpClientRequest.HttpClientRequest, body: unknown): HttpClientRequest.HttpClientRequest {

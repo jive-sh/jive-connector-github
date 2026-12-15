@@ -83,6 +83,7 @@ verifies the calling job and checks what its repository may do on the target res
 | `repositories.remove` | Nothing: answers `personNeeded` with its settings page. Deleting needs a scope no connection asks for | `administer` |
 | `organizations.get`, `list` | Reads the organizations the account belongs to | `read` |
 | `organizations.create`, `remove` | Nothing: answers `personNeeded` with GitHub's page. GitHub creates organizations only in a browser | `administer` |
+| `sites.provision` | Ensures the bound Pages site exists, preserving existing settings and files | `administer` |
 | `sites.create`, `update`, `remove` | Sets up a Pages site from `gh-pages`, changes its domain, or removes the site | `administer` |
 | `sites.list` | Lists Pages sites for a GitHub owner | `administer` |
 | `sites.get`, `publish`, `publication` | Reads the site, publishes a gzipped tar archive to `gh-pages`, or checks the build status | `publish` |
@@ -92,7 +93,12 @@ verifies the calling job and checks what its repository may do on the target res
 repository ruleset with nobody on its bypass list, which adds to the rules a repository already has. GitHub's free
 organization plan doesn't protect a private repository, so creating one there is refused before anything is created.
 
-**A Pages publication** writes one commit to the current head of `gh-pages`. The archive must contain
+**Provisioning** takes only the connection, caller and site ID. For a missing site the connector requests
+GitHub Actions as the publishing source without selecting a branch or starting a deployment. It refuses
+redirects and never falls back to branch publishing. `ready` means the site exists. The connector reports
+a revision only for a site served from the root of `gh-pages`.
+
+**A Pages publication** requires the site to serve the root of `gh-pages` and writes one commit to that branch. The archive must contain
 `index.html` and `.nojekyll` at its root. A site's custom domain must match the archive's `CNAME`. The connector
 accepts at most 20 MiB compressed, 100 MiB unpacked, 8 MiB per file, and 5,000 files. If the branch moves during
 publication, its newer contents are preserved.

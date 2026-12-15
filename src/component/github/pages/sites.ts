@@ -1,3 +1,4 @@
+import type { Infer } from "convex/values";
 import { Effect, Layer, Option, pipe } from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import type { SystemResource } from "jive-abstract-connector";
@@ -18,17 +19,16 @@ function* repositoryOf(id: string): Effect.fn.Return<Repository, GitHubFailure> 
   return maybeRepository.value;
 }
 
-interface SiteResource {
-  readonly id: string;
-  readonly url: string;
-  readonly domain: string | null;
-  readonly revision: string | null;
-}
+type SiteResource = Infer<typeof staticSiteHost.resourceTypes.site.resource>;
+
+const siteResource = ({ repository, site, revision }: {
+  readonly repository: Repository; readonly site: PagesSite; readonly revision: string | null;
+}): SiteResource => ({ id: repositoryName(repository), url: site.url, domain: Option.getOrNull(site.domain), revision });
 
 function* resourceOf(input: { readonly github: GitHub; readonly repository: Repository; readonly site: PagesSite }): Effect.fn.Return<SiteResource, GitHubFailure> {
   const { github, repository, site } = input;
   const maybeHead = yield* github.branchHead({ repository, branch: PUBLISHING_BRANCH });
-  return { id: repositoryName(repository), url: site.url, domain: Option.getOrNull(site.domain), revision: Option.getOrNull(maybeHead) };
+  return siteResource({ repository, site, revision: Option.getOrNull(maybeHead) });
 }
 
 /** Makes the publishing branch when the repository has none: GitHub makes no Pages site of a branch that doesn't exist. */
@@ -109,6 +109,18 @@ export function githubPagesSites(addresses: () => GitHubAddresses): GitHubPagesS
     return yield* run({ token: input.token, ownedRepository: { ...repository, ownerId, repositoryId }, operation });
   });
   return {
+    provision: ({ token, immutableIds, id }) => pipe(
+      runByName(token, immutableIds, function* ({ github }) {
+        const repository = yield* repositoryOf(id);
+        const site = yield* github.provisionSite(repository);
+        // A gh-pages branch unrelated to the site's source is not a published revision.
+        const resource = Option.isNone(sourceProblem(site))
+          ? yield* resourceOf({ github, repository, site })
+          : siteResource({ repository, site, revision: null });
+        return { status: "ready" as const, resource };
+      }),
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+    ),
     create: ({ token, immutableIds, spec }) => runByName(token, immutableIds, function* ({ github }) {
       const repository = yield* repositoryOf(`${spec.repository.owner}/${spec.repository.name}`);
       return yield* ensureSite({ github, repository, maybeDomain: Option.fromUndefinedOr(spec.domain) });
