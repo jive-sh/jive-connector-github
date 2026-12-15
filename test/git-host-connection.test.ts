@@ -103,10 +103,21 @@ test("checks the current holder, organization, reach, read permission and reposi
   expect(github.requests("POST")).toEqual([]);
 });
 
+test("withholds a completed profile lookup if the read grant was revoked during the request", async () => {
+  await grant([repository]);
+  github.accountRequest = async ({ url }) => {
+    if (url.pathname === "/user") return account("repo");
+    await grant([]);
+    return Response.json(profile);
+  };
+  expect(await read()).toEqual({ status: "authorizationRequired" });
+  expect(github.requests("GET")).toContain("/user/42");
+});
+
 test.each([
   { name: "expired credential", patch: { expiresAt: 0 } },
   { name: "disabled repository", patch: { resources: [{ provider: "static-site-host", resourceType: "site" }] } },
-])("refuses both hooks before opening a connection with an $name", async ({ patch }) => {
+])("refuses both hooks before opening a connection with this condition — $name", async ({ patch }) => {
   await grant([repository]);
   await t.run(async ({ db }) => {
     const stored = await db.query("connections").unique();
@@ -138,6 +149,17 @@ test.each([
   });
   expect(await read()).toEqual({ status: "missing" });
   expect(github.requests("GET")).not.toContain("/user/42");
+});
+
+test.each([
+  { name: "permanent move to a repository ID", code: 301, path: "/repositories/1000", status: "missing" },
+  { name: "temporary redirect", code: 307, path: "/repositories/1000", status: "refused" },
+  { name: "unrecognized redirect", code: 301, path: "/repos/other/site", status: "refused" },
+])("does not follow a $name or request the author at the destination", async ({ code, path, status }) => {
+  await grant([repository]);
+  github.repositoryLookup = () => new Response(null, { status: code, headers: { Location: github.address + path } });
+  expect(await read()).toMatchObject({ status });
+  expect(github.requests("GET")).toEqual(["/user", "/repos/Acme/Site"]);
 });
 
 test.each([
@@ -282,6 +304,7 @@ test("does not report success or write the second registration without confirmin
 test.each([
   { name: "a competing registration for this account", present: true, body: { message: "Validation Failed" }, expected: { status: "ready" } },
   { name: "another account's key", present: false, body: { errors: [{ code: "already_exists", field: "key" }] }, expected: { status: "conflict", purpose: "authentication" } },
+  { name: "an explicit key-in-use error", present: false, body: { errors: [{ code: "custom", field: "key", message: "Key is already in use" }] }, expected: { status: "conflict", purpose: "authentication" } },
   { name: "an ambiguous validation failure", present: false, body: { message: "Validation Failed" }, expected: { status: "unconfirmed", purpose: "authentication" } },
 ])("rechecks a 422 for $name without deleting or replacing any key", async ({ present, body, expected }) => {
   let attempted = false;

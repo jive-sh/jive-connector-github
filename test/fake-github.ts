@@ -76,7 +76,7 @@ export class FakeGitHub {
   refreshTokens = new Set<string>();
   ended: Array<string> = [];
   userBroken = false;
-  accountRequest?: (request: { method: string; url: URL; body: string }) => Response;
+  accountRequest?: (request: { method: string; url: URL; body: string }) => Response | Promise<Response>;
   deviceResult: "authorization_pending" | "slow_down" | "access_denied" | "expired_token" | "approved" = "authorization_pending";
   deviceVerificationUrl = "https://github.com/login/device";
   private deviceCodeIssued = false;

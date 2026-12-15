@@ -1,6 +1,6 @@
 import { Option, Schema, type Effect } from "effect";
 import type { GitHostConnectionHooks } from "jive-abstract-resource-provider-git-host";
-import { decoded, isMissing } from "../component/github/answers";
+import { decoded } from "../component/github/answers";
 import { GitHubFailure } from "../component/github/failure";
 import { GitHubHttp } from "../component/github/http/interface";
 import { isNumericId, parseRepositoryId, repositoryId } from "../component/github/names";
@@ -32,7 +32,11 @@ export function* commitIdentity(input: CommitIdentityRequest): Effect.fn.Return<
   if (!(yield* input.current)) return { status: "authorizationRequired" };
   const answer = yield* http.api({ token, method: "GET", path: ["repos", named.value.owner, named.value.name] });
   if (answer.status === 401 || answer.status === 403) return { status: "authorizationRequired" };
-  if (isMissing(answer)) return { status: "missing" };
+  if (answer.status === 404) return { status: "missing" };
+  const numbered = http.apiUrl(["repositories"]) + "/";
+  if (answer.status === 301 && answer.location?.startsWith(numbered) && isNumericId(answer.location.slice(numbered.length))) {
+    return { status: "missing" };
+  }
   if (answer.status !== 200) return yield* new GitHubFailure({ message: "GitHub could not confirm the repository." });
   const repo = yield* decoded({ schema: Repository, answer, doing: "checking the repository and owner" });
   const expected = repositoryId(named.value);
