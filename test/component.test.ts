@@ -23,6 +23,7 @@ const JOB = { holder: "repository:1", organization: "org" };
 const BROUGHT = JSON.stringify({ code: CODE, codeVerifier: VERIFIER, redirectUri: REDIRECT });
 const ORGANIZATION = { provider: "git-host", resourceType: "organization" };
 const REPOSITORY = { provider: "git-host", resourceType: "repository" };
+const PULL_REQUEST = { provider: "git-host", resourceType: "pullRequest" };
 const SITE = { provider: "static-site-host", resourceType: "site" };
 
 let github: FakeGitHub;
@@ -185,17 +186,17 @@ describe("the replacement warning", () => {
     expect(first).toMatchObject({ status: "ready", request: { scopes: ["repo"], parameters: {} } });
     expect(replacement).toEqual({
       ...first,
-      warning: `${first.warning} If you replace this sign-in, you’ll lose access to ${gitHost.resourceTypes.organization.label} and ${gitHost.resourceTypes.repository.label}.`,
+      warning: `${first.warning} If you replace this sign-in, you’ll lose access to ${gitHost.resourceTypes.organization.label}, ${gitHost.resourceTypes.repository.label}, and ${gitHost.resourceTypes.pullRequest.label}.`,
     });
   });
 
   test("adds no warning when all enabled types are selected again", async () => {
-    const selected = { requested: [ORGANIZATION, REPOSITORY, SITE] };
+    const selected = { requested: EVERY_RESOURCE_TYPE };
     expect(await t.query(request, { ...selected, replacing: replacing() })).toEqual(await t.query(request, selected));
   });
 
   test("names Pages sites when they are omitted, even though repositories also use repo", async () => {
-    const selected = { requested: [ORGANIZATION, REPOSITORY] };
+    const selected = { requested: [ORGANIZATION, REPOSITORY, PULL_REQUEST] };
     const first = await t.query(request, selected);
     const replacement = await t.query(request, { ...selected, replacing: replacing() });
     expect(replacement).toEqual({
