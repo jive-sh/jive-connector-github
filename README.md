@@ -79,9 +79,9 @@ verifies the calling job and checks what its repository may do on the target res
 | `repositories.archiveLink` | Answers the address a ref's source downloads from, good for five minutes when the repository is private. For an immutable read grant, pass `pin: { repositoryImmutableId, ownerImmutableId }` and a full commit SHA in `ref`. | `read` |
 | `repositories.checkRuns` | Answers every check run GitHub [lists for a branch, tag or whole commit hash](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference), with GitHub's default filter, `latest`: each run's `name`, `status`, `conclusion`, and its output's `title` and `summary`. A ref GitHub has no commit for is missing. For an immutable read grant, pass `pin: { repositoryImmutableId, ownerImmutableId }`. | `read` |
 | `repositories.commitSource` | Appends one commit of whole files to the default branch, only while that branch's head is still `expectedHead` (`conflict` otherwise) and only for the repository and owner GitHub ids the grant pins | `write-source`, pinned |
-| `pullRequests.create` | Opens a pull request from a branch of the repository into another of its branches, or answers the one already open between them, unchanged. A fork's branch is refused. | `write-source` on the repository's id (`acme/site`) |
+| `pullRequests.create` | Opens a pull request between two branches of the repository or returns the one already open between them. | A `pullRequest` grant with `write-source` on the repository ID (`acme/site`) |
 | `pullRequests.get` | Reads one by its id, `owner/name/number`, open, closed or merged | `read` |
-| `pullRequests.list` | Reads the repository's open pull requests, only those from `head` when given | `read` on `*` |
+| `pullRequests.list` | Reads the repository's open pull requests. When `head` is given, it filters to that branch of the repository. | `read` on `*` |
 | `pullRequests.update` | Changes its title or description, closes it or reopens it. It never merges. GitHub refuses to reopen a merged one. | `write-source` |
 | `pullRequests.remove` | Nothing: answers `refused`. GitHub deletes no pull request; close it with `update` | `write-source` |
 | `repositories.update` | Renames it, changes its visibility, protects its default branch | `administer` |
@@ -112,9 +112,8 @@ call fail, because GitHub answers its old address with a redirect, while a numer
 owner. The ordinary Pages administration
 and read operations still use name grants.
 
-**A pull request's checks** are the check runs of its `headCommit`, read with `repositories.checkRuns`. A connection
-signed in before pull requests were offered doesn't serve them, even though its `repo` scope would cover them: they
-are served once someone signs in again with pull requests checked.
+Use `repositories.checkRuns` to read check runs attached to the pull request's `headCommit` with a repository `read`
+grant. GitHub can also run checks on its merge commit. Enable pull requests during sign-in to use these actions.
 
 **Check runs are read page by page at the repository's owner and name.** GitHub answers at most 100 runs a page. Its
 `Link` header names the next page by the repository's numeric ID, so the connector asks for each page at the owner and

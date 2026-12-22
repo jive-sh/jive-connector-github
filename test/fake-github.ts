@@ -45,7 +45,7 @@ export interface FakeCheckRun {
   readonly head_sha?: string;
 }
 
-/** A pull request as a test sets it. Its head branch is in the same repository unless `headOwner` names a fork's owner. */
+/** A pull request as a test sets it. The head can belong to a different owner's fork or a fork of the same owner. */
 export interface FakePullRequest {
   readonly number: number;
   readonly owner: string;
@@ -57,6 +57,7 @@ export interface FakePullRequest {
   readonly draft: boolean;
   readonly head: string;
   readonly headOwner?: string;
+  readonly headRepository?: string;
   readonly base: string;
 }
 
@@ -109,6 +110,7 @@ export class FakeGitHub {
   branches = new Set<string>(["main", "fix-links"]);
   /** Opens the asked pull request, then answers 422 as GitHub does to the second of two calls opening it at once. */
   pullRequestRace = false;
+  pullRequestWriteReply: ((opened: FakePullRequest) => FakePullRequest) | undefined;
   private next = 1;
   private readonly server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => this.answer(request) });
 
@@ -326,7 +328,7 @@ export class FakeGitHub {
       draft: pullRequest.draft, merged_at: pullRequest.merged ? "2026-12-14T10:00:00Z" : null, locked: false,
       html_url: `https://github.com/${repository.owner}/${repository.name}/pull/${pullRequest.number}`,
       user: { login: "Person", id: 42 },
-      head: { label: `${headOwner}:${pullRequest.head}`, ref: pullRequest.head, sha: "e".repeat(40), repo: { full_name: `${headOwner}/${repository.name}` } },
+      head: { label: `${headOwner}:${pullRequest.head}`, ref: pullRequest.head, sha: "e".repeat(40), repo: { full_name: `${headOwner}/${pullRequest.headRepository ?? repository.name}` } },
       base: { label: `${repository.owner}:${pullRequest.base}`, ref: pullRequest.base, sha: "f".repeat(40), repo: this.json(repository) },
     };
   }
@@ -353,12 +355,16 @@ export class FakeGitHub {
         this.pullRequests.push(added);
         return added;
       };
-      if (own.some((one) => one.state === "open" && one.head === body.head && one.base === body.base)) return invalid(`A pull request already exists for ${repository.owner}:${body.head}.`);
+      if (own.some((one) => one.state === "open" && one.head === body.head && one.base === body.base
+        && (one.headOwner ?? one.owner) === repository.owner && (one.headRepository ?? one.name) === repository.name)) {
+        return invalid(`A pull request already exists for ${repository.owner}:${body.head}.`);
+      }
       if (this.pullRequestRace) {
         opened();
         return invalid(`A pull request already exists for ${repository.owner}:${body.head}.`);
       }
-      return Response.json(this.pullJson(opened()), { status: 201 });
+      const added = opened();
+      return Response.json(this.pullJson(this.pullRequestWriteReply?.(added) ?? added), { status: 201 });
     }
     const pullRequest = own.find((one) => String(one.number) === rest[0]);
     if (pullRequest === undefined || rest.length !== 1) return Response.json({ message: "Not Found", status: "404" }, { status: 404 });
@@ -368,7 +374,7 @@ export class FakeGitHub {
       if (body.body !== undefined) pullRequest.body = body.body;
       if (body.state !== undefined) pullRequest.state = body.state;
     }
-    return Response.json(this.pullJson(pullRequest));
+    return Response.json(this.pullJson(method === "PATCH" ? this.pullRequestWriteReply?.(pullRequest) ?? pullRequest : pullRequest));
   }
 
   /** One page of a ref's check runs, each in the shape of a run GitHub listed for jive-sh/jive-connector-github. */

@@ -108,7 +108,14 @@ const resourceOf = (pullRequest: GitHubPullRequest): PullRequest => {
 };
 
 /** Whether GitHub answered with a pull request of the repository it was asked about, which a renamed one's isn't. */
-const isOf = (repository: RepositoryName, pullRequest: GitHubPullRequest): boolean => pullRequest.base.repo.full_name.toLowerCase() === repositoryId(repository);
+const isOf = (repository: RepositoryName, pullRequest: GitHubPullRequest): boolean => {
+  const expected = repositoryId(repository);
+  const base = pullRequest.base.repo;
+  return base.full_name.toLowerCase() === expected && repositoryId({ owner: base.owner.login, name: base.name }) === expected;
+};
+
+const hasHead = (repository: RepositoryName, branch: string, pullRequest: GitHubPullRequest): boolean =>
+  pullRequest.head.repo?.full_name.toLowerCase() === repositoryId(repository) && pullRequest.head.ref === branch;
 
 /** The repository's open pull requests, only those from its branch `head` when one is given. */
 function* openOf({ token, repository, head, base }: {
@@ -129,7 +136,9 @@ function* openOf({ token, repository, head, base }: {
     schema: Many,
     doing: `listing ${repository.owner}/${repository.name}'s pull requests`,
   });
-  return listed.filter((pullRequest) => isOf(repository, pullRequest));
+  return listed.filter((pullRequest) => isOf(repository, pullRequest) && pullRequest.state === "open"
+    && (Option.isNone(head) || hasHead(repository, head.value, pullRequest))
+    && (Option.isNone(base) || pullRequest.base.ref === base.value));
 }
 
 /** The pull request of exactly this repository and number. A renamed repository's old name is redirected, which isn't it. */
@@ -172,7 +181,11 @@ export function* create({ token, spec }: { readonly token: GitHubToken; readonly
   }
   if (answer.status === 403 || isMissing(answer)) return refused(`GitHub refused to open a pull request in ${spec.organization}/${spec.repository}: ${reasonOf(answer)}`);
   if (!succeeded(answer)) return yield* unexpected({ answer, doing: "opening the pull request" });
-  return { status: "ready", resource: resourceOf(yield* decoded({ schema: One, answer, doing: "opening the pull request" })) };
+  const opened = yield* decoded({ schema: One, answer, doing: "opening the pull request" });
+  if (!isOf(repository, opened) || !hasHead(repository, spec.head, opened) || opened.base.ref !== spec.base) {
+    return refused("GitHub returned a pull request for a different repository or branch");
+  }
+  return { status: "ready", resource: resourceOf(opened) };
 }
 
 export function* get({ token, id }: NamedPullRequest): Effect.fn.Return<Found | Missing, GitHubFailure, GitHubHttp> {
@@ -206,7 +219,11 @@ export function* update({ token, id, changes }: NamedPullRequest & { readonly ch
   // GitHub answers 422 to reopening a merged pull request, or one whose branch is gone.
   if (answer.status === 403 || answer.status === 422) return refused(`GitHub refused to change the pull request: ${reasonOf(answer)}`);
   if (!succeeded(answer)) return yield* unexpected({ answer, doing: "changing the pull request" });
-  return { status: "ready", resource: resourceOf(yield* decoded({ schema: One, answer, doing: "changing the pull request" })) };
+  const updated = yield* decoded({ schema: One, answer, doing: "changing the pull request" });
+  if (!isOf(name.repository, updated) || String(updated.number) !== name.number) {
+    return refused("GitHub returned a different pull request");
+  }
+  return { status: "ready", resource: resourceOf(updated) };
 }
 
 /** GitHub deletes no pull request, whoever asks. */

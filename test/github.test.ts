@@ -635,6 +635,24 @@ describe("pullRequests", () => {
     expect(github.pullRequests).toHaveLength(1);
   });
 
+  test("create ignores a matching branch from the same owner's different repository", async () => {
+    open({ headRepository: "site-fork", title: "From the fork" });
+    expect(await ask(pullRequests().list({ token, immutableIds, parent: { organization: "acme", repository: "site", head: opening.head } }))).toEqual([]);
+    expect(await ask(pullRequests().create({ token, immutableIds, spec: opening }))).toMatchObject({ status: "ready", resource: { id: "acme/site/2" } });
+    expect(github.requests("POST")).toHaveLength(1);
+  });
+
+  test("create refuses success when GitHub returns another branch", async () => {
+    github.pullRequestWriteReply = (created) => ({ ...created, base: "other" });
+    expect(await ask(pullRequests().create({ token, immutableIds, spec: opening }))).toMatchObject({ status: "refused" });
+  });
+
+  test("update refuses success when GitHub returns another pull request number", async () => {
+    open();
+    github.pullRequestWriteReply = (updated) => ({ ...updated, number: 2 });
+    expect(await ask(pullRequests().update({ token, immutableIds, id: "acme/site/1", changes: { title: "Correct title" } }))).toMatchObject({ status: "refused" });
+  });
+
   test("create refuses with GitHub's reason when GitHub won't open it", async () => {
     expect(await ask(pullRequests().create({ token, immutableIds, spec: { ...opening, head: "no-such-branch" } }))).toEqual({ status: "refused", reason: "GitHub refused to open the pull request: Validation Failed" });
   });
