@@ -26,6 +26,11 @@ export interface SiteFile {
 
 /** How much compressed data is inflated at once: gzip expands at most about 1,030 times, so this is at most 16 MiB. */
 const INFLATE_AT_ONCE_BYTES = 16 * 1024;
+/**
+ * How much unpacked tar is fed to the decoder at once, only while a read waits for it: stays far under modern-tar's
+ * 1 MiB backpressure limit, where it reads `WritableStreamDefaultController.prototype.signal` (unsupported in Convex).
+ */
+const DECODER_SLICE_BYTES = 64 * 1024;
 
 /**
  * Ends a download nobody reads on, without waiting for it: cancelling a fetch's body whose data is still arriving may
@@ -33,28 +38,57 @@ const INFLATE_AT_ONCE_BYTES = 16 * 1024;
  */
 const abandon = (reader: { cancel(): Promise<void> }): void => void reader.cancel().catch(() => undefined);
 
+type InflatedNext =
+  | { readonly done: true }
+  | { readonly done: false; readonly chunk: Uint8Array<ArrayBuffer> };
+
+interface Inflater {
+  next(): Promise<InflatedNext>;
+  close(): void;
+}
+
 /**
- * Inflates `compressed` as it is read and nothing sooner: each pull feeds `Gunzip` one slice. fflate, because Convex's
- * runtime has no `DecompressionStream`.
+ * Inflates `compressed` on demand and yields slices of at most `DECODER_SLICE_BYTES`. fflate, because Convex's runtime
+ * has no `DecompressionStream`.
  */
-function inflated(compressed: ReadableStream<Uint8Array>): ReadableStream<Uint8Array<ArrayBuffer>> {
+function createInflater(compressed: ReadableStream<Uint8Array>): Inflater {
   const reader = compressed.getReader();
   let pending: Uint8Array = new Uint8Array(0);
   let read = 0;
   let produced = 0;
   let ended = false;
   let out: Array<Uint8Array<ArrayBuffer>> = [];
+  let outHead = 0;
+  let outOffset = 0;
   const gunzip = new Gunzip((chunk) => {
     produced += chunk.byteLength;
-    // An empty chunk is nothing to enqueue, and a pull that enqueues nothing is never called again.
     if (chunk.byteLength > 0) out.push(new Uint8Array(chunk));
   });
   // A second gzip member would be read as a second archive, so it isn't one this job packed.
   gunzip.onmember = (offset) => {
     if (offset > 0) throw new ArchiveRefused("the archive holds more than one gzip stream");
   };
-  return new ReadableStream<Uint8Array<ArrayBuffer>>({
-    async pull(controller) {
+
+  function takeSlice(): Uint8Array<ArrayBuffer> {
+    const head = out[outHead]!;
+    const end = Math.min(outOffset + DECODER_SLICE_BYTES, head.byteLength);
+    const slice = outOffset === 0 && end === head.byteLength ? head : head.subarray(outOffset, end);
+    if (end === head.byteLength) {
+      outHead += 1;
+      outOffset = 0;
+      if (outHead === out.length) {
+        out = [];
+        outHead = 0;
+      }
+    } else {
+      outOffset = end;
+    }
+    return slice;
+  }
+
+  return {
+    async next(): Promise<InflatedNext> {
+      if (outHead < out.length) return { done: false, chunk: takeSlice() };
       try {
         while (out.length === 0 && !ended) {
           if (pending.byteLength === 0) {
@@ -62,6 +96,7 @@ function inflated(compressed: ReadableStream<Uint8Array>): ReadableStream<Uint8A
             if (next.done) {
               ended = true;
               gunzip.push(new Uint8Array(0), true);
+              if (produced > LARGEST_SITE_BYTES) throw new ArchiveRefused(`the site is larger than ${LARGEST_SITE_BYTES} bytes unpacked`);
               break;
             }
             pending = next.value;
@@ -74,19 +109,17 @@ function inflated(compressed: ReadableStream<Uint8Array>): ReadableStream<Uint8A
           gunzip.push(slice);
           if (produced > LARGEST_SITE_BYTES) throw new ArchiveRefused(`the site is larger than ${LARGEST_SITE_BYTES} bytes unpacked`);
         }
-        const chunks = out;
-        out = [];
-        for (const chunk of chunks) controller.enqueue(chunk);
-        if (ended) controller.close();
       } catch (error) {
-        controller.error(error instanceof ArchiveRefused ? error : new ArchiveRefused("the archive isn't gzip"));
         abandon(reader);
+        throw error instanceof ArchiveRefused ? error : new ArchiveRefused("the archive isn't gzip");
       }
+      if (outHead >= out.length) return { done: true };
+      return { done: false, chunk: takeSlice() };
     },
-    cancel() {
+    close(): void {
       abandon(reader);
     },
-  }, { highWaterMark: 0 });
+  };
 }
 
 /**
@@ -104,12 +137,14 @@ export function sitePath(name: string): { readonly path: string } | { readonly r
   return { path };
 }
 
-async function bytesOf(body: ReadableStream<Uint8Array>, size: number): Promise<Uint8Array<ArrayBuffer>> {
+type Pull = <T>(read: () => Promise<T>) => Promise<T>;
+
+async function bytesOf(body: ReadableStream<Uint8Array>, size: number, pull: Pull): Promise<Uint8Array<ArrayBuffer>> {
   const bytes = new Uint8Array(size);
   let offset = 0;
   const reader = body.getReader();
   for (;;) {
-    const next = await reader.read();
+    const next = await pull(() => reader.read());
     if (next.done) break;
     if (offset + next.value.byteLength > size) throw new ArchiveRefused("a file in the archive is longer than its header says");
     bytes.set(next.value, offset);
@@ -126,20 +161,58 @@ interface EntryReader {
 
 /** Each file of the archive, in its order. Fails with `ArchiveRefused`. */
 export async function* siteFiles(compressed: ReadableStream<Uint8Array>): AsyncGenerator<SiteFile, void, undefined> {
-  const reader = inflated(compressed).pipeThrough(createTarDecoder({ strict: true })).getReader();
+  const inflater = createInflater(compressed);
+  const decoder = createTarDecoder({ strict: true });
+  const reader = decoder.readable.getReader();
+  const writer = decoder.writable.getWriter();
+  let writerClosed = false;
+
+  const pull: Pull = async <T>(read: () => Promise<T>): Promise<T> => {
+    let settled = false;
+    const pending = read();
+    const markSettled = (): void => { settled = true; };
+    pending.then(markSettled, markSettled);
+    await Promise.resolve();
+    while (!settled && !writerClosed) {
+      let inflated: InflatedNext;
+      try {
+        inflated = await inflater.next();
+      } catch (error) {
+        void writer.abort(error).catch(() => undefined);
+        throw error;
+      }
+      try {
+        if (inflated.done) {
+          writerClosed = true;
+          await writer.close();
+        } else {
+          await writer.write(inflated.chunk);
+        }
+      } catch (error) {
+        await Promise.resolve();
+        if (settled) return await pending;
+        throw error;
+      }
+      await Promise.resolve();
+    }
+    return await pending;
+  };
+
   try {
-    yield* filesOf(reader);
+    yield* filesOf(reader, pull);
   } finally {
+    inflater.close();
     abandon(reader);
+    if (!writerClosed) void writer.abort().catch(() => undefined);
   }
 }
 
-async function* filesOf(reader: EntryReader): AsyncGenerator<SiteFile, void, undefined> {
+async function* filesOf(reader: EntryReader, pull: Pull): AsyncGenerator<SiteFile, void, undefined> {
   const seen = new Set<string>();
   for (;;) {
     let next: Awaited<ReturnType<typeof reader.read>>;
     try {
-      next = await reader.read();
+      next = await pull(() => reader.read());
     } catch (error) {
       throw error instanceof ArchiveRefused ? error : new ArchiveRefused("the archive isn't a tar archive");
     }
@@ -159,7 +232,7 @@ async function* filesOf(reader: EntryReader): AsyncGenerator<SiteFile, void, und
     seen.add(named.path);
     let bytes: Uint8Array<ArrayBuffer>;
     try {
-      bytes = await bytesOf(body, header.size);
+      bytes = await bytesOf(body, header.size, pull);
     } catch (error) {
       throw error instanceof ArchiveRefused ? error : new ArchiveRefused("the archive isn't a tar archive");
     }

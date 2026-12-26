@@ -72,4 +72,38 @@ describe("siteFiles", () => {
     });
     await expect(read(stream)).rejects.toThrow("isn't gzip");
   }, 4000);
+
+  test("reads a multi-megabyte archive with pauses between files when WritableStreamDefaultController.signal is unsupported (Convex)", async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(WritableStreamDefaultController.prototype, "signal");
+    Object.defineProperty(WritableStreamDefaultController.prototype, "signal", {
+      configurable: true,
+      get() { throw new TypeError("WritableStreamDefaultController.prototype.signal is not supported"); },
+    });
+    try {
+      const encoder = new TextEncoder();
+      const entries: Record<string, string> = {
+        "index.html": "<h1>docs</h1>",
+        ".nojekyll": "",
+        "first.bin": "a".repeat(2048),
+        "big.txt": "e".repeat(2_200_000),
+        "tail-1.txt": "b".repeat(800_000),
+        "tail-2.txt": "c".repeat(800_000),
+        "tail-3.txt": "d".repeat(800_000),
+      };
+      const tar = await packTar(Object.entries(entries).map(([name, text]) => ({
+        header: { name, size: encoder.encode(text).byteLength },
+        body: encoder.encode(text),
+      })));
+      const bytes = Bun.gzipSync(tar) as Uint8Array<ArrayBuffer>;
+      const found: Record<string, string> = {};
+      for await (const file of siteFiles(inChunks(bytes, 16_384))) {
+        found[file.path] = new TextDecoder().decode(file.bytes);
+        if (file.path === "first.bin") await Bun.sleep(50);
+      }
+      expect(found).toEqual(entries);
+    } finally {
+      if (descriptor !== undefined) Object.defineProperty(WritableStreamDefaultController.prototype, "signal", descriptor);
+      else Reflect.deleteProperty(WritableStreamDefaultController.prototype, "signal");
+    }
+  }, 10_000);
 });
