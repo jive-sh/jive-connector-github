@@ -18,6 +18,7 @@ import {
   USER_CODE,
   VERIFIER,
 } from "./fake-github";
+import { withoutDomain } from "./json";
 
 /** The component's own functions on an in-memory Convex: the check in front of GitHub, and GitHub behind it. */
 
@@ -419,6 +420,7 @@ describe("a job", () => {
       ["repositories:checkRuns", { id: "acme/site", ref: "main" }],
       ["organizations:get", { id: "acme" }],
       ["organizations:list", { parent: {} }],
+      ["sites:setup", { id: "acme/site", repository: { provider: "git-host", resourceType: "repository", id: "acme/site" } }],
     ] as const)
       expect(await run(name, { connection, caller: JOB, ...args })).toMatchObject({ status: "refused" });
     expect(github.seen).toEqual([]);
@@ -817,7 +819,7 @@ describe("the credential", () => {
     });
   });
 
-  test("connection.schema describes the git-host and static-site-host providers", async () => {
+  test("connection.schema describes the git-host and static-site-host providers, including site.setup", async () => {
     expect(await ask("connection:schema", {})).toEqual([
       expect.objectContaining({
         provider: "git-host",
@@ -829,8 +831,108 @@ describe("the credential", () => {
       }),
       expect.objectContaining({
         provider: "static-site-host",
-        resourceTypes: [expect.objectContaining({ name: "site", module: "sites" })],
+        resourceTypes: [
+          expect.objectContaining({
+            name: "site",
+            module: "sites",
+            setup: {
+              requires: "administer",
+              resourceArguments: [{ argument: "repository", provider: "git-host", resourceType: "repository", optional: false }],
+              args: {
+                domain: {
+                  optional: true,
+                  fieldType: { type: "union", value: [{ type: "string" }, { type: "null" }] },
+                },
+              },
+              returns: expect.objectContaining({ type: "union" }),
+            },
+          }),
+        ],
       }),
     ]);
+  });
+});
+
+describe("sites.setup", () => {
+  const repository = { provider: "git-host", resourceType: "repository", id: "acme/site", system: "github" };
+  const setupSite = (args: Readonly<Record<string, unknown>> = {}) => run("sites:setup", { connection, caller: JOB, id: "acme/site", repository, ...args });
+
+  test("refuses callers without a site administer grant before calling GitHub", async () => {
+    github.add({ owner: "acme", name: "site" });
+    expect(await setupSite()).toMatchObject({ status: "refused", reason: expect.stringContaining('no grant of "administer"') });
+    await allow([
+      { resourceType: "site", instance: "acme/site", permission: "publish" },
+      { resourceType: "repository", instance: "acme/site", permission: "administer" },
+    ]);
+    expect(await setupSite()).toMatchObject({ status: "refused", reason: expect.stringContaining('no grant of "administer"') });
+    await allow([{ resourceType: "site", instance: "acme/site", permission: "administer", immutableId: "1000" }]);
+    expect(await setupSite()).toMatchObject({ status: "refused", reason: expect.stringContaining("immutable ID grant") });
+    await allow([{ resourceType: "site", instance: "*", permission: "administer" }]);
+    expect(await setupSite({ id: "freebies/site", repository: { ...repository, id: "freebies/site" } })).toMatchObject({ status: "refused" });
+    expect(github.seen).toEqual([]);
+  });
+
+  test("refuses invalid or mismatched linked repository references without calling GitHub", async () => {
+    github.add({ owner: "acme", name: "site" });
+    await allow([{ resourceType: "site", instance: "acme/site", permission: "administer" }]);
+    for (const bad of [
+      { ...repository, system: "gitlab" },
+      { ...repository, id: "acme/other" },
+      { ...repository, id: "not-a-repo" },
+      { ...repository, parts: { organization: "other", name: "site" } },
+    ]) {
+      const answer = await setupSite({ repository: bad });
+      expect(answer).toMatchObject({ status: "refused" });
+      expect(JSON.stringify(answer)).not.toContain("issued-token");
+    }
+    expect(github.seen).toEqual([]);
+  });
+
+  test("idempotently enables Pages and configures optional custom domain", async () => {
+    github.add({ owner: "acme", name: "site" });
+    await allow([{ resourceType: "site", instance: "acme/site", permission: "administer" }]);
+
+    const first = await setupSite();
+    expect(first).toEqual({
+      status: "ready",
+      resource: { id: "acme/site", url: "https://acme.github.io/site/", domain: JSON.parse("null"), revision: "2".repeat(40) },
+    });
+    expect(github.requests("POST")).toEqual([
+      "/repos/acme/site/git/trees",
+      "/repos/acme/site/git/commits",
+      "/repos/acme/site/git/refs",
+      "/repos/acme/site/pages",
+    ]);
+
+    github.seen = [];
+    expect(await setupSite()).toEqual(first);
+    expect(github.seen.filter(({ method }) => method !== "GET")).toEqual([]);
+
+    expect(await setupSite({ domain: "docs.acme.test" })).toEqual({
+      status: "ready",
+      resource: { id: "acme/site", url: "https://acme.github.io/site/", domain: "docs.acme.test", revision: "2".repeat(40) },
+    });
+    expect(github.requests("PUT")).toEqual(["/repos/acme/site/pages"]);
+
+    // Omitting domain preserves the existing custom domain with zero writes.
+    github.seen = [];
+    expect(await setupSite()).toEqual({
+      status: "ready",
+      resource: { id: "acme/site", url: "https://docs.acme.test/", domain: "docs.acme.test", revision: "2".repeat(40) },
+    });
+    expect(github.seen.filter(({ method }) => method !== "GET")).toEqual([]);
+
+    // Null clears the custom domain; repeating null makes zero writes.
+    expect(await setupSite(withoutDomain)).toEqual({
+      status: "ready",
+      resource: { id: "acme/site", url: "https://docs.acme.test/", domain: JSON.parse("null"), revision: "2".repeat(40) },
+    });
+    expect(github.requests("PUT")).toEqual(["/repos/acme/site/pages"]);
+    github.seen = [];
+    expect(await setupSite(withoutDomain)).toEqual({
+      status: "ready",
+      resource: { id: "acme/site", url: "https://acme.github.io/site/", domain: JSON.parse("null"), revision: "2".repeat(40) },
+    });
+    expect(github.seen.filter(({ method }) => method !== "GET")).toEqual([]);
   });
 });

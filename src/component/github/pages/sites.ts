@@ -1,17 +1,20 @@
 import type { Infer } from "convex/values";
-import { Array as Arr, Effect, Layer, Option, Schema, pipe } from "effect";
+import { Array as Arr, Effect, Equal, Layer, Option, Record, Schema, pipe } from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import type { SystemError, SystemResource } from "jive-abstract-connector";
 import type { staticSiteHost } from "jive-resource-provider-static-site-host";
+import { githubIdentity } from "../../../identity";
 import { gitHubFailure, ofConnection, type GitHubFailure } from "../failure";
 import { mayReceiveToken, type GitHubAddresses } from "../http/impl";
 import type { GitHubToken } from "../http/interface";
-import { parseRepositoryId } from "../names";
+import { parseRepositoryId, repositoryId } from "../names";
 import { GitHub, repositoryName, type OwnedRepository, type PagesSite, type Repository } from "./client";
 import { PUBLISHING_BRANCH, PUBLISHING_PATH, publishSite, sourceProblem } from "./publishing";
 
+type StaticSiteResource = SystemResource<typeof staticSiteHost.resourceTypes.site, GitHubToken>;
+
 /** The site resource type of the static-site-host provider, on GitHub Pages. */
-export type GitHubPagesSites = SystemResource<typeof staticSiteHost.resourceTypes.site, GitHubToken>;
+export interface GitHubPagesSites extends StaticSiteResource {}
 
 function* repositoryOf(id: string): Effect.fn.Return<Repository, GitHubFailure> {
   const maybeRepository = parseRepositoryId(id);
@@ -52,27 +55,66 @@ function* ensureBranch(input: { readonly github: GitHub; readonly repository: Re
 }
 
 type EnsuredSite = { readonly status: "ready"; readonly resource: SiteResource } | { readonly status: "refused"; readonly reason: string };
+type DomainChange = Option.Option<{ readonly maybeDomain: Option.Option<string> }>;
+type LinkedRepository = Parameters<GitHubPagesSites["setup"]>[0]["repository"];
+
+const sameDomain = (maybeLeft: Option.Option<string>, maybeRight: Option.Option<string>): boolean =>
+  Equal.equals(
+    Option.map(maybeLeft, (value) => value.toLowerCase()),
+    Option.map(maybeRight, (value) => value.toLowerCase()),
+  );
+
+/** Why a linked git-host repository doesn't name this site's own GitHub repository, or none when it matches. */
+function linkedRepositoryProblem(site: Repository, linked: LinkedRepository): Option.Option<string> {
+  const maybeSystem = Option.fromUndefinedOr(linked.system);
+  if (Option.isSome(maybeSystem) && maybeSystem.value !== githubIdentity.system) {
+    return Option.some(`GitHub Pages can only set up a site for a ${githubIdentity.system} repository, not "${maybeSystem.value.slice(0, 100)}"`);
+  }
+  const maybeLinked = parseRepositoryId(linked.id);
+  if (Option.isNone(maybeLinked)) {
+    return Option.some(`linked repository "${linked.id.slice(0, 200)}" isn't a repository's owner/name`);
+  }
+  const expectedId = repositoryId(site);
+  if (repositoryId(maybeLinked.value) !== expectedId) {
+    return Option.some(`GitHub Pages site "${repositoryName(site)}" must be wired to the same GitHub repository, not "${linked.id.slice(0, 200)}"`);
+  }
+  const maybeParts = Option.fromUndefinedOr(linked.parts);
+  if (Option.isSome(maybeParts)) {
+    const parts = maybeParts.value;
+    const maybeParsedParts = pipe(
+      Option.all({ owner: Record.get(parts, "organization"), name: Record.get(parts, "name") }),
+      Option.filter(({ owner, name }) => Object.keys(parts).length === 2 && Option.isSome(parseRepositoryId(`${owner}/${name}`))),
+    );
+    if (Option.isNone(maybeParsedParts) || repositoryId(maybeParsedParts.value) !== expectedId) {
+      return Option.some(`linked repository parts don't match GitHub Pages site "${repositoryName(site)}"`);
+    }
+  }
+  return Option.none();
+}
 
 /** Makes sure the repository's site is served from the publishing branch, changing only what is wrong. */
 function* ensureSite(input: {
   readonly github: GitHub;
   readonly repository: Repository;
-  readonly maybeDomain: Option.Option<string>;
+  readonly maybeDomainChange: DomainChange;
 }): Effect.fn.Return<EnsuredSite, GitHubFailure> {
-  const { github, repository, maybeDomain } = input;
+  const { github, repository, maybeDomainChange } = input;
   const maybeExisting = yield* github.site(repository);
+  let maybeSite = maybeExisting;
   if (Option.isNone(maybeExisting)) {
     yield* ensureBranch({ github, repository });
     yield* github.createSite({ repository, branch: PUBLISHING_BRANCH, path: PUBLISHING_PATH });
+    maybeSite = yield* github.site(repository);
   } else if (Option.isSome(sourceProblem(maybeExisting.value))) {
     yield* ensureBranch({ github, repository });
     yield* github.changeSource({ repository, branch: PUBLISHING_BRANCH, path: PUBLISHING_PATH });
+    maybeSite = yield* github.site(repository);
   }
-  const maybeMade = yield* github.site(repository);
-  if (Option.isNone(maybeMade)) return { status: "refused", reason: `GitHub shows no Pages site on ${repositoryName(repository)} after making one` };
-  const site = maybeMade.value;
-  const differs = Option.exists(maybeDomain, (asked) => !Option.exists(site.maybeDomain, (served) => served.toLowerCase() === asked.toLowerCase()));
-  if (!differs) return { status: "ready", resource: yield* resourceOf({ github, repository, site }) };
+  if (Option.isNone(maybeSite)) return { status: "refused", reason: `GitHub shows no Pages site on ${repositoryName(repository)} after making one` };
+  const site = maybeSite.value;
+  const maybeNeededDomain = Option.filter(maybeDomainChange, ({ maybeDomain }) => !sameDomain(site.maybeDomain, maybeDomain));
+  if (Option.isNone(maybeNeededDomain)) return { status: "ready", resource: yield* resourceOf({ github, repository, site }) };
+  const { maybeDomain } = maybeNeededDomain.value;
   yield* github.changeDomain({ repository, maybeDomain });
   return { status: "ready", resource: yield* resourceOf({ github, repository, site: { ...site, maybeDomain } }) };
 }
@@ -148,7 +190,20 @@ export function githubPagesSites(addresses: () => GitHubAddresses): GitHubPagesS
     create: ({ token, maybeImmutableIds, spec }) =>
       runByName(token, maybeImmutableIds, function* ({ github }) {
         const repository = yield* repositoryOf(`${spec.repository.owner}/${spec.repository.name}`);
-        return yield* ensureSite({ github, repository, maybeDomain: Option.fromUndefinedOr(spec.domain) });
+        const maybeDomainChange = Option.map(Option.fromUndefinedOr(spec.domain), (domain) => ({ maybeDomain: Option.some(domain) }));
+        return yield* ensureSite({ github, repository, maybeDomainChange });
+      }),
+    setup: (input) =>
+      runByName(input.token, input.maybeImmutableIds, function* ({ github }) {
+        const repository = yield* repositoryOf(input.id);
+        const maybeProblem = linkedRepositoryProblem(repository, input.repository);
+        if (Option.isSome(maybeProblem)) return { status: "refused" as const, reason: maybeProblem.value };
+        // A caller that leaves the domain out keeps it, and one that sends null ends it.
+        const maybeDomainChange = pipe(
+          Option.fromUndefinedOr(input.domain),
+          Option.map((domain) => ({ maybeDomain: Option.fromNullOr(domain) })),
+        );
+        return yield* ensureSite({ github, repository, maybeDomainChange });
       }),
     get: ({ token, maybeImmutableIds, id }) =>
       runByName(token, maybeImmutableIds, function* ({ github }) {

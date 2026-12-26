@@ -32,6 +32,12 @@ interface Enabled {
   readonly enabled: boolean;
 }
 
+export interface FakePages {
+  readonly build_type: "legacy" | "workflow";
+  readonly source: { readonly branch: string; readonly path: string };
+  readonly maybeDomain: Option.Option<string>;
+}
+
 export interface FakeRepository {
   id: number;
   owner: string;
@@ -40,6 +46,8 @@ export interface FakeRepository {
   default_branch: string;
   rulesets: ReadonlyArray<FakeRuleset>;
   maybeClassic: Option.Option<{ readonly enforce_admins: Enabled; readonly allow_force_pushes: Enabled; readonly allow_deletions: Enabled }>;
+  maybeGhPagesHead: Option.Option<string>;
+  maybePages: Option.Option<FakePages>;
 }
 
 export interface FakeCheckRun {
@@ -114,6 +122,14 @@ const NewRuleset = Schema.Struct({
   rules: Schema.Array(Schema.Struct({ type: Schema.String })),
 });
 const NewPullRequest = Schema.Struct({ title: Schema.String, body: Schema.String, head: Schema.String, base: Schema.String, draft: Schema.Boolean });
+const PagesSource = Schema.Struct({ branch: Schema.String, path: Schema.String });
+const NewPages = Schema.Struct({ build_type: Schema.Literals(["legacy", "workflow"]), source: PagesSource });
+const ChangedPages = Schema.Struct({
+  build_type: Schema.OptionFromOptionalKey(Schema.Literals(["legacy", "workflow"])),
+  source: Schema.OptionFromOptionalKey(PagesSource),
+  cname: Schema.OptionFromOptionalKey(Schema.OptionFromNullOr(Schema.String)),
+});
+const NewRef = Schema.Struct({ ref: Schema.String, sha: Schema.String });
 const ChangedPullRequest = Schema.Struct({
   title: Schema.OptionFromOptionalKey(Schema.String),
   body: Schema.OptionFromOptionalKey(Schema.String),
@@ -211,6 +227,8 @@ export class FakeGitHub {
       default_branch: "main",
       rulesets: [],
       maybeClassic: Option.none(),
+      maybeGhPagesHead: Option.none(),
+      maybePages: Option.none(),
     };
     this.repositories.push(added);
     return added;
@@ -392,6 +410,22 @@ export class FakeGitHub {
     if (Option.isSome(this.maybeRepositoryRefusal))
       return json({ message: this.maybeRepositoryRefusal.value.message }, this.maybeRepositoryRefusal.value.status);
     if (method === "GET" && rest === "git/ref/heads/main") return json({ object: { sha: this.sourceHead } });
+    if (method === "GET" && rest === "git/ref/heads/gh-pages") {
+      return Option.match(repository.maybeGhPagesHead, {
+        onNone: notFound,
+        onSome: (sha) => json({ ref: "refs/heads/gh-pages", object: { sha, type: "commit" } }),
+      });
+    }
+    if (method === "POST" && rest === "git/trees") return json({ sha: "1".repeat(40) }, 201);
+    if (method === "POST" && rest === "git/commits") return json({ sha: "2".repeat(40) }, 201);
+    if (method === "POST" && rest === "git/refs") {
+      const { ref, sha } = bodyOf(NewRef, body);
+      if (ref !== "refs/heads/gh-pages") return json({ message: "Unsupported ref" }, 422);
+      if (Option.isSome(repository.maybeGhPagesHead)) return json({ message: "Reference already exists" }, 422);
+      repository.maybeGhPagesHead = Option.some(sha);
+      return json({}, 201);
+    }
+    if (rest === "pages") return this.pages(method, repository, body);
     if (method === "POST" && rest === "actions/workflows/pipeline.yml/dispatches") {
       return bodyOf(Dispatch, body).return_run_details ? json({ workflow_run_id: 321 }) : empty(204);
     }
@@ -434,6 +468,47 @@ export class FakeGitHub {
       return json({ name: new_name }, 201);
     }
     return json({ message: "Not Found" }, 404);
+  }
+
+  private pagesAnswer(repository: FakeRepository, pages: FakePages) {
+    return {
+      url: "",
+      status: "built",
+      cname: pages.maybeDomain,
+      build_type: pages.build_type,
+      source: pages.source,
+      public: true,
+      html_url: Option.match(pages.maybeDomain, {
+        onNone: () => `https://${repository.owner}.github.io/${repository.name}/`,
+        onSome: (domain) => `https://${domain}/`,
+      }),
+    };
+  }
+
+  private pages(method: string, repository: FakeRepository, body: string): Response {
+    if (method === "POST") {
+      if (Option.isSome(repository.maybePages)) return json({ message: "GitHub Pages is already enabled." }, 409);
+      const { build_type, source } = bodyOf(NewPages, body);
+      if (source.branch === "gh-pages" && Option.isNone(repository.maybeGhPagesHead)) {
+        return json({ message: "The gh-pages branch must exist before GitHub Pages can be built." }, 422);
+      }
+      const made: FakePages = { build_type, source, maybeDomain: Option.none() };
+      repository.maybePages = Option.some(made);
+      return json(this.pagesAnswer(repository, made), 201);
+    }
+    if (Option.isNone(repository.maybePages)) return notFound();
+    const current = repository.maybePages.value;
+    if (method === "GET") return json(this.pagesAnswer(repository, current));
+    if (method === "PUT") {
+      const changes = bodyOf(ChangedPages, body);
+      repository.maybePages = Option.some({
+        build_type: Option.getOrElse(changes.build_type, () => current.build_type),
+        source: Option.getOrElse(changes.source, () => current.source),
+        maybeDomain: Option.getOrElse(changes.cname, () => current.maybeDomain),
+      });
+      return empty(204);
+    }
+    return notFound();
   }
 
   private pullJson(pullRequest: FakePullRequest, repository: FakeRepository) {

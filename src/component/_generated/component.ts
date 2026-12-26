@@ -290,6 +290,18 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               update: string;
             };
             resource: any;
+            setup?: {
+              args: Record<string, { fieldType: any; optional: boolean }>;
+              authorizeAt?: "createdIn";
+              requires: string;
+              resourceArguments: Array<{
+                argument: string;
+                optional: boolean;
+                provider: string;
+                resourceType: string;
+              }>;
+              returns: any;
+            };
             spec: any;
           }>;
         }>,
@@ -989,6 +1001,44 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { status: "removed" }
         | { status: "missing" }
         | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      setup: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          domain?: string | null;
+          id: string;
+          repository: {
+            id: string;
+            parts?: Record<string, string>;
+            provider: "git-host";
+            resourceType: "repository";
+            system?: string;
+          };
+        },
+        | {
+            resource: {
+              domain: string | null;
+              id: string;
+              revision: string | null;
+              url: string;
+            };
+            status: "ready";
+          }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
+        | { reason: string; status: "refused" }
         | { reason: string; status: "refused" },
         Name
       >;

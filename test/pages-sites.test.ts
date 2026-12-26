@@ -68,6 +68,7 @@ test("refuses every operation with a pinned grant before reading GitHub's addres
   stops.push(archive.stop);
   const operations = [
     pages.create({ ...pinned, spec: { repository: pinned.parts } }),
+    pages.setup({ ...pinned, repository: { provider: "git-host", resourceType: "repository", id } }),
     pages.get(pinned),
     pages.list({ ...pinned, parent: { owner: pinned.parts.owner } }),
     pages.update({ ...pinned, changes: withoutDomain }),
@@ -491,6 +492,87 @@ describe("create", () => {
     github.push({ branch: "gh-pages", files: site });
     expect((await create()).status).toBe("ready");
     expect(github.maybePages).toEqual(Option.some({ ...SERVED, maybeDomain: Option.some("docs.jive.sh") }));
+  });
+});
+
+describe("setup", () => {
+  const linked = { provider: "git-host" as const, resourceType: "repository" as const, id, system: "github" };
+  const setup = (extra: Readonly<Record<string, unknown>> = {}) => Effect.runPromise(sites().setup({ ...call, id, repository: linked, ...extra }));
+
+  test("idempotently enables gh-pages and Pages when neither exists, and changes nothing on repeat", async () => {
+    github.maybePages = Option.none();
+    const first = await setup();
+    const head = github.head("gh-pages");
+    expect(first).toEqual({ status: "ready", resource: { id, url: "https://jive-sh.github.io/docs/", domain: JSON.parse("null"), revision: head } });
+    expect(github.maybePages).toEqual(Option.some(SERVED));
+    expect(github.filesOf("gh-pages")).toEqual({ ".nojekyll": "" });
+
+    github.requests.length = 0;
+    expect(await setup()).toEqual(first);
+    expect(writes()).toEqual([]);
+  });
+
+  test("preserves an existing gh-pages branch and repairs a wrong Pages source", async () => {
+    github.maybePages = Option.some({
+      maybeBuildType: Option.some("workflow"),
+      maybeSource: Option.some({ branch: "main", path: "/" }),
+      maybeDomain: Option.some("docs.jive.sh"),
+    });
+    const head = github.push({ branch: "gh-pages", files: site });
+    expect(await setup()).toEqual({ status: "ready", resource: { id, url: "https://docs.jive.sh/", domain: "docs.jive.sh", revision: head } });
+    expect(github.maybePages).toEqual(Option.some({ ...SERVED, maybeDomain: Option.some("docs.jive.sh") }));
+    expect(github.head("gh-pages")).toBe(head);
+  });
+
+  test("configures optional domain, leaves it unchanged when omitted, and clears it idempotently with null", async () => {
+    github.maybePages = Option.none();
+    expect(await setup({ domain: "docs.jive.sh" })).toMatchObject({ status: "ready", resource: { id, domain: "docs.jive.sh" } });
+    expect(github.maybePages).toEqual(Option.some({ ...SERVED, maybeDomain: Option.some("docs.jive.sh") }));
+
+    // Matching domain (case-insensitive) and omitted domain make no writes.
+    github.requests.length = 0;
+    expect(await setup({ domain: "Docs.Jive.SH" })).toMatchObject({ status: "ready", resource: { domain: "docs.jive.sh" } });
+    expect(await setup()).toMatchObject({ status: "ready", resource: { domain: "docs.jive.sh" } });
+    expect(writes()).toEqual([]);
+
+    // Null clears the custom domain; repeating null makes no writes.
+    expect(await setup(withoutDomain)).toMatchObject({ status: "ready", resource: { domain: JSON.parse("null") } });
+    expect(github.maybePages).toEqual(Option.some(SERVED));
+    github.requests.length = 0;
+    expect(await setup(withoutDomain)).toMatchObject({ status: "ready", resource: { domain: JSON.parse("null") } });
+    expect(writes()).toEqual([]);
+  });
+
+  test("accepts a matching repository ref with omitted system, different case, or matching parts", async () => {
+    const head = github.push({ branch: "gh-pages", files: site });
+    for (const repository of [
+      { provider: "git-host" as const, resourceType: "repository" as const, id },
+      { provider: "git-host" as const, resourceType: "repository" as const, id: "Jive-Sh/Docs", system: "github" },
+      { provider: "git-host" as const, resourceType: "repository" as const, id, system: "github", parts: { organization: "Jive-Sh", name: "Docs" } },
+    ]) {
+      expect(await Effect.runPromise(sites().setup({ ...call, id, repository }))).toEqual({
+        status: "ready",
+        resource: { id, url: "https://jive-sh.github.io/docs/", domain: JSON.parse("null"), revision: head },
+      });
+    }
+    expect(writes()).toEqual([]);
+  });
+
+  test.each([
+    { name: "a non-GitHub system", repository: { ...linked, system: "gitlab" }, reason: 'only set up a site for a github repository, not "gitlab"' },
+    { name: "an empty system", repository: { ...linked, system: "" }, reason: 'only set up a site for a github repository, not ""' },
+    { name: "an invalid repository id", repository: { ...linked, id: "docs" }, reason: "isn't a repository's owner/name" },
+    { name: "another repository in the same owner", repository: { ...linked, id: "jive-sh/other" }, reason: "must be wired to the same GitHub repository" },
+    { name: "a repository in another owner", repository: { ...linked, id: "other/docs" }, reason: "must be wired to the same GitHub repository" },
+    { name: "mismatched parts", repository: { ...linked, parts: { organization: "other", name: "docs" } }, reason: "parts don't match" },
+    { name: "missing organization part", repository: { ...linked, parts: { owner: "jive-sh", name: "docs" } }, reason: "parts don't match" },
+    { name: "extra parts", repository: { ...linked, parts: { organization: "jive-sh", name: "docs", extra: "1" } }, reason: "parts don't match" },
+  ])("refuses $name before making any GitHub request", async ({ repository, reason }) => {
+    expect(await Effect.runPromise(sites().setup({ ...call, id, repository }))).toEqual({
+      status: "refused",
+      reason: expect.stringContaining(reason),
+    });
+    expect(github.requests).toEqual([]);
   });
 });
 

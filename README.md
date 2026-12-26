@@ -71,7 +71,9 @@ operations even though both use `repo`.
 A workflow that reads a repository and publishes its Pages site declares two named resources, a `repository`
 with `read` and a `site` with `publish`. The workflow's Jive organization binds each name to the corresponding
 instance on its own GitHub connector. A member's grant controls what that person can do. For CI, the organization
-verifies the calling job and checks what its repository may do on the target resource.
+verifies the calling job and checks what its repository may do on the target resource. During organization deploy,
+`connection.schema` advertises `static-site-host`'s `site.setup` contract so the organization server can wire a
+declared site to its GitHub repository via `sites.setup` without GitHub-specific deploy code.
 
 | | What it does at GitHub | Permission |
 | --- | --- | --- |
@@ -90,6 +92,7 @@ verifies the calling job and checks what its repository may do on the target res
 | `organizations.get`, `list` | Reads the organizations the account belongs to | `read` |
 | `organizations.create`, `remove` | Nothing: answers `personNeeded` with GitHub's page. GitHub creates organizations only in a browser | `administer` |
 | `sites.create`, `update`, `remove` | Sets up a Pages site from `gh-pages`, changes its domain, or removes the site | `administer` |
+| `sites.setup` | Idempotently configures a Pages site from `gh-pages` for its linked GitHub `repository` (refusing mismatched or non-GitHub references) and sets or clears its optional `domain` (omitting `domain` leaves it unchanged) | `administer` |
 | `sites.list` | Lists Pages sites for a GitHub owner | `administer` |
 | `sites.get`, `publish`, `publication` | Reads the site, publishes a gzipped tar archive to `gh-pages`, or checks the build status | `publish` |
 | `connection.issue` | Refuses. GitHub can't make a narrower token from this sign-in, and the connection's own token is given to nobody | |

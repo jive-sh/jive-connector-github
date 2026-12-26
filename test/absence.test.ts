@@ -356,6 +356,26 @@ describe("a site", () => {
     expect(sent("PUT")).toEqual(['{"cname":"new.example"}', '{"cname":null}']);
   });
 
+  test("setup leaves the domain untouched when omitted, sets a string, and clears it with null", async () => {
+    const repository = { provider: "git-host" as const, resourceType: "repository" as const, id: "acme/site", system: "github" };
+    answer = ({ method, path }) => (method === "PUT" ? NO_CONTENT : path.endsWith("/pages") ? site(`${SERVED},"cname":"old.example"`) : ok(head));
+    expect(await outcome(system.resources.site.setup({ ...holding("job"), repository }))).toMatchObject({
+      status: "ready",
+      resource: { domain: "old.example" },
+    });
+    expect(sent("PUT")).toEqual([]);
+    expect(await outcome(system.resources.site.setup({ ...holding("job"), repository, domain: "new.example" }))).toMatchObject({
+      status: "ready",
+      resource: { domain: "new.example" },
+    });
+    expect(JSON.stringify(await outcome(system.resources.site.setup({ ...holding("job"), repository, ...withoutDomain })))).toContain('"domain":null');
+    expect(sent("PUT")).toEqual(['{"cname":"new.example"}', '{"cname":null}']);
+    asked = [];
+    answer = ({ method, path }) => (method === "PUT" ? NO_CONTENT : path.endsWith("/pages") ? site(SERVED) : ok(head));
+    expect(JSON.stringify(await outcome(system.resources.site.setup({ ...holding("job"), repository, ...withoutDomain })))).toContain('"domain":null');
+    expect(sent("PUT")).toEqual([]);
+  });
+
   test("whose source is wrong is given only the publishing branch", async () => {
     answer = ({ method, path }) => (method === "PUT" ? NO_CONTENT : path.endsWith("/pages") ? site(',"build_type":"workflow","source":null') : ok(head));
     await outcome(system.resources.site.create({ ...holding("job"), spec: { repository: parts } }));
