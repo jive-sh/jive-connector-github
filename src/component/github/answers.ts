@@ -6,13 +6,14 @@ export const ErrorBody = Schema.fromJsonString(Schema.Struct({ message: Schema.S
 const LONGEST_REASON = 300;
 
 /** Why GitHub refused, in its own words when it gave any. */
-export const reasonOf = (answer: GitHubAnswer): string => pipe(
-  Schema.decodeUnknownOption(ErrorBody)(answer.text),
-  Option.match({
-    onNone: () => `GitHub answered ${answer.status}`,
-    onSome: ({ message }) => message.slice(0, LONGEST_REASON),
-  }),
-);
+export const reasonOf = (answer: GitHubAnswer): string =>
+  pipe(
+    Schema.decodeUnknownOption(ErrorBody)(answer.text),
+    Option.match({
+      onNone: () => `GitHub answered ${answer.status}`,
+      onSome: ({ message }) => message.slice(0, LONGEST_REASON),
+    }),
+  );
 
 export const succeeded = (answer: GitHubAnswer): boolean => answer.status >= 200 && answer.status < 300;
 
@@ -23,7 +24,11 @@ export const unexpected = ({ answer, doing }: { readonly answer: GitHubAnswer; r
   gitHubFailure(`${doing}: ${reasonOf(answer)} (HTTP ${answer.status})`);
 
 /** Reads a body GitHub sent, or says it isn't the shape GitHub documents. */
-export function* decoded<S extends Schema.ConstraintDecoder<unknown>>({ schema, answer, doing }: {
+export function* decoded<S extends Schema.ConstraintDecoder<unknown>>({
+  schema,
+  answer,
+  doing,
+}: {
   readonly schema: S;
   readonly answer: GitHubAnswer;
   readonly doing: string;

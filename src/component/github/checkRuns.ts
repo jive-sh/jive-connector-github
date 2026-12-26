@@ -16,36 +16,44 @@ export interface RepositoryPin {
 type CheckRuns = Infer<typeof gitHost.resourceTypes.repository.operations.checkRuns.returns>;
 
 /** A check run as the git-host provider answers it: what GitHub gives none of is null. */
-const encodeRun = Schema.encodeSync(Schema.Struct({
-  name: Schema.String,
-  status: Schema.String,
-  conclusion: Schema.OptionFromNullOr(Schema.String),
-  title: Schema.OptionFromNullOr(Schema.String),
-  summary: Schema.OptionFromNullOr(Schema.String),
-}));
+const encodeRun = Schema.encodeSync(
+  Schema.Struct({
+    name: Schema.String,
+    status: Schema.String,
+    conclusion: Schema.OptionFromNullOr(Schema.String),
+    title: Schema.OptionFromNullOr(Schema.String),
+    summary: Schema.OptionFromNullOr(Schema.String),
+  }),
+);
 
 /**
  * One page of GitHub's check runs of a ref. GitHub counts `total_count` again for each page, so it, each run's `id` and
  * the commit each run is of (`head_sha`) are what show that the pages are of one listing that didn't change.
  */
-const CheckRunPage = Schema.fromJsonString(Schema.Struct({
-  total_count: Schema.Number,
-  check_runs: Schema.Array(Schema.Struct({
-    id: Schema.Number,
-    head_sha: Schema.String,
-    name: Schema.String,
-    status: Schema.String,
-    conclusion: Schema.OptionFromNullOr(Schema.String),
-    output: Schema.Struct({ title: Schema.OptionFromNullOr(Schema.String), summary: Schema.OptionFromNullOr(Schema.String) }),
-  })),
-}));
+const CheckRunPage = Schema.fromJsonString(
+  Schema.Struct({
+    total_count: Schema.Number,
+    check_runs: Schema.Array(
+      Schema.Struct({
+        id: Schema.Number,
+        head_sha: Schema.String,
+        name: Schema.String,
+        status: Schema.String,
+        conclusion: Schema.OptionFromNullOr(Schema.String),
+        output: Schema.Struct({ title: Schema.OptionFromNullOr(Schema.String), summary: Schema.OptionFromNullOr(Schema.String) }),
+      }),
+    ),
+  }),
+);
 
 /** The repository a pin numbers, as `GET /repositories/{id}` answers it, wherever it is now. */
-const NumberedRepository = Schema.fromJsonString(Schema.Struct({
-  id: Schema.Number,
-  name: Schema.String,
-  owner: Schema.Struct({ id: Schema.Number, login: Schema.String }),
-}));
+const NumberedRepository = Schema.fromJsonString(
+  Schema.Struct({
+    id: Schema.Number,
+    name: Schema.String,
+    owner: Schema.Struct({ id: Schema.Number, login: Schema.String }),
+  }),
+);
 
 /**
  * Every check run GitHub lists for `ref` at the repository's owner and name, page by page. GitHub's `Link` header names
@@ -55,7 +63,11 @@ const NumberedRepository = Schema.fromJsonString(Schema.Struct({
  * the runs changed while they were read, as when a run starts or a branch moves, and the read fails rather than answer
  * part of them.
  */
-function* listed({ token, repository, ref }: {
+function* listed({
+  token,
+  repository,
+  ref,
+}: {
   readonly token: GitHubToken;
   readonly repository: RepositoryName;
   readonly ref: string;
@@ -70,7 +82,8 @@ function* listed({ token, repository, ref }: {
   let pages = 1;
   for (let page = 1; page <= pages; page += 1) {
     const answer = yield* http.read({
-      token, path: ["repos", repository.owner, repository.name, "commits", ref, "check-runs"],
+      token,
+      path: ["repos", repository.owner, repository.name, "commits", ref, "check-runs"],
       query: { per_page: String(PER_PAGE), page: String(page) },
     });
     // GitHub answers 422 for a ref that names no commit of the repository.
@@ -99,7 +112,13 @@ function* listed({ token, repository, ref }: {
  * owner and name, must still be the pin's and the id's before the runs are read at that owner and name. Otherwise it
  * answers missing, as `archiveLink` does.
  */
-export function* checkRuns({ token, id, ref, maybePin, maybeImmutableIds }: {
+export function* checkRuns({
+  token,
+  id,
+  ref,
+  maybePin,
+  maybeImmutableIds,
+}: {
   readonly token: GitHubToken;
   readonly id: string;
   readonly ref: string;
@@ -115,7 +134,11 @@ export function* checkRuns({ token, id, ref, maybePin, maybeImmutableIds }: {
     return yield* listed({ token, repository, ref });
   }
   const pin = maybePin.value;
-  if (!isNumericId(pin.repositoryImmutableId) || !isNumericId(pin.ownerImmutableId) || !Option.exists(maybeImmutableIds, (pinned) => pinned.includes(pin.repositoryImmutableId))) {
+  if (
+    !isNumericId(pin.repositoryImmutableId) ||
+    !isNumericId(pin.ownerImmutableId) ||
+    !Option.exists(maybeImmutableIds, (pinned) => pinned.includes(pin.repositoryImmutableId))
+  ) {
     return yield* gitHubFailure("The check runs pin requires an immutable ID grant on this repository");
   }
   const doing = "verifying the pinned repository";
@@ -124,7 +147,11 @@ export function* checkRuns({ token, id, ref, maybePin, maybeImmutableIds }: {
   if (isMissing(numbered)) return { status: "missing" };
   if (!succeeded(numbered)) return yield* unexpected({ answer: numbered, doing });
   const current = yield* decoded({ schema: NumberedRepository, answer: numbered, doing });
-  if (String(current.id) !== pin.repositoryImmutableId || String(current.owner.id) !== pin.ownerImmutableId ||
-      repositoryId({ owner: current.owner.login, name: current.name }) !== repositoryId(repository)) return { status: "missing" };
+  if (
+    String(current.id) !== pin.repositoryImmutableId ||
+    String(current.owner.id) !== pin.ownerImmutableId ||
+    repositoryId({ owner: current.owner.login, name: current.name }) !== repositoryId(repository)
+  )
+    return { status: "missing" };
   return yield* listed({ token, repository, ref });
 }

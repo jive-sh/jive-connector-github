@@ -9,9 +9,7 @@ export const PUBLISHING_BRANCH = "gh-pages";
 export const PUBLISHING_PATH = "/";
 
 export type PublishOutcome =
-  | { readonly status: "published"; readonly revision: string }
-  | { readonly status: "missing" }
-  | { readonly status: "refused"; readonly reason: string };
+  { readonly status: "published"; readonly revision: string } | { readonly status: "missing" } | { readonly status: "refused"; readonly reason: string };
 
 const refused = (reason: string): PublishOutcome => ({ status: "refused", reason });
 
@@ -48,10 +46,19 @@ export async function blobSha(bytes: Uint8Array): Promise<string> {
 
 /** Why a repository's Pages settings wouldn't serve the publishing branch, or none when they would. */
 export function sourceProblem(site: PagesSite): Option.Option<string> {
-  if (Option.contains(site.maybeBuildType, "legacy") && Option.exists(site.maybeSource, ({ branch, path }) => branch === PUBLISHING_BRANCH && path === PUBLISHING_PATH)) return Option.none();
-  return Option.some(Option.contains(site.maybeBuildType, "workflow")
-    ? "its Pages source is GitHub Actions"
-    : Option.match(site.maybeSource, { onNone: () => "its Pages source isn't set", onSome: ({ branch, path }) => `its Pages source is the branch ${branch} at ${path}` }));
+  if (
+    Option.contains(site.maybeBuildType, "legacy") &&
+    Option.exists(site.maybeSource, ({ branch, path }) => branch === PUBLISHING_BRANCH && path === PUBLISHING_PATH)
+  )
+    return Option.none();
+  return Option.some(
+    Option.contains(site.maybeBuildType, "workflow")
+      ? "its Pages source is GitHub Actions"
+      : Option.match(site.maybeSource, {
+          onNone: () => "its Pages source isn't set",
+          onSome: ({ branch, path }) => `its Pages source is the branch ${branch} at ${path}`,
+        }),
+  );
 }
 
 /**
@@ -63,7 +70,14 @@ function* uploadSite(input: {
   readonly repository: Repository;
   readonly files: AsyncIterable<SiteFile>;
   readonly known: ReadonlySet<string>;
-}): Effect.fn.Return<{ readonly files: ReadonlyArray<{ readonly path: string; readonly sha: string }>; readonly maybeDomain: Option.Option<string>; readonly paths: ReadonlySet<string> }, GitHubFailure | ArchiveRefused> {
+}): Effect.fn.Return<
+  {
+    readonly files: ReadonlyArray<{ readonly path: string; readonly sha: string }>;
+    readonly maybeDomain: Option.Option<string>;
+    readonly paths: ReadonlySet<string>;
+  },
+  GitHubFailure | ArchiveRefused
+> {
   const { github, repository, files } = input;
   const site: Array<{ path: string; sha: string }> = [];
   const given = new Set(input.known);
@@ -92,7 +106,7 @@ function* uploadSite(input: {
   }
   // One file at a time: the next is read from the archive only once GitHub has this one.
   yield* pipe(
-    Stream.fromAsyncIterable(files, (error) => error instanceof ArchiveRefused ? error : new ArchiveRefused("the archive can't be read")),
+    Stream.fromAsyncIterable(files, (error) => (error instanceof ArchiveRefused ? error : new ArchiveRefused("the archive can't be read"))),
     Stream.runForEach((file) => Effect.gen(() => add(file))),
   );
   if (batch.length > 0) yield* github.createTree({ repository, files: batch });
@@ -100,18 +114,28 @@ function* uploadSite(input: {
 }
 
 /** Why the archive isn't a site this repository's Pages serves as it is set up, or none. */
-function siteProblem(input: { readonly paths: ReadonlySet<string>; readonly maybeDomain: Option.Option<string>; readonly site: PagesSite }): Option.Option<string> {
+function siteProblem(input: {
+  readonly paths: ReadonlySet<string>;
+  readonly maybeDomain: Option.Option<string>;
+  readonly site: PagesSite;
+}): Option.Option<string> {
   const { paths, site, maybeDomain } = input;
   if (!paths.has("index.html")) return Option.some("the archive has no index.html at its root");
-  if (!paths.has(".nojekyll")) return Option.some("the archive has no .nojekyll at its root, so GitHub Pages would leave out every file and folder starting with _");
+  if (!paths.has(".nojekyll"))
+    return Option.some("the archive has no .nojekyll at its root, so GitHub Pages would leave out every file and folder starting with _");
   // The CNAME file of the publishing branch is the site's domain, and changing the domain takes "administer", not "publish".
   const maybeNamed = Option.map(maybeDomain, (domain) => domain.toLowerCase());
   const maybeServed = Option.map(site.maybeDomain, (domain) => domain.toLowerCase());
   if (Equal.equals(maybeNamed, maybeServed) && paths.has("CNAME") === Option.isSome(maybeServed)) return Option.none();
-  return Option.some(`the archive's CNAME names ${Option.getOrElse(maybeDomain, () => "no domain")} but the site is served at ${Option.getOrElse(site.maybeDomain, () => "no domain of its own")}; publishing doesn't change a site's domain`);
+  return Option.some(
+    `the archive's CNAME names ${Option.getOrElse(maybeDomain, () => "no domain")} but the site is served at ${Option.getOrElse(site.maybeDomain, () => "no domain of its own")}; publishing doesn't change a site's domain`,
+  );
 }
 
-function sameFiles(left: ReadonlyArray<{ readonly path: string; readonly sha: string }>, right: ReadonlyArray<{ readonly path: string; readonly sha: string }>): boolean {
+function sameFiles(
+  left: ReadonlyArray<{ readonly path: string; readonly sha: string }>,
+  right: ReadonlyArray<{ readonly path: string; readonly sha: string }>,
+): boolean {
   if (left.length !== right.length) return false;
   const byPath = new Map(left.map(({ path, sha }) => [path, sha]));
   return right.every(({ path, sha }) => Option.contains(Option.fromUndefinedOr(byPath.get(path)), sha));
@@ -135,17 +159,24 @@ export function* publishSite(input: {
   const site = maybeSite.value;
   const maybeSourceProblem = sourceProblem(site);
   if (Option.isSome(maybeSourceProblem)) {
-    return refused(`${repositoryName(repository)}'s GitHub Pages would not serve what this publishes: ${maybeSourceProblem.value}, not the branch ${PUBLISHING_BRANCH} at ${PUBLISHING_PATH}. Set it to "Deploy from a branch", ${PUBLISHING_BRANCH}, ${PUBLISHING_PATH} at https://github.com/${repositoryName(repository)}/settings/pages`);
+    return refused(
+      `${repositoryName(repository)}'s GitHub Pages would not serve what this publishes: ${maybeSourceProblem.value}, not the branch ${PUBLISHING_BRANCH} at ${PUBLISHING_PATH}. Set it to "Deploy from a branch", ${PUBLISHING_BRANCH}, ${PUBLISHING_PATH} at https://github.com/${repositoryName(repository)}/settings/pages`,
+    );
   }
   const maybeHead = yield* github.branchHead({ repository, branch: PUBLISHING_BRANCH });
   const before = Option.isNone(maybeHead)
     ? { files: [], complete: true }
     : yield* github.treeFiles({ repository, tree: yield* github.commitTree({ repository, commit: maybeHead.value }) });
 
-  const response = yield* pipe(client.get(input.archiveUrl), Effect.mapError((error) => gitHubFailure(`the archive can't be downloaded: ${error.reason._tag}`)));
+  const response = yield* pipe(
+    client.get(input.archiveUrl),
+    Effect.mapError((error) => gitHubFailure(`the archive can't be downloaded: ${error.reason._tag}`)),
+  );
   if (response.status !== 200) return yield* gitHubFailure(`the archive's address answers ${response.status}`);
   const uploaded = yield* pipe(
-    Effect.gen(() => uploadSite({ github, repository, files: siteFiles(Stream.toReadableStream(response.stream)), known: new Set(before.files.map(({ sha }) => sha)) })),
+    Effect.gen(() =>
+      uploadSite({ github, repository, files: siteFiles(Stream.toReadableStream(response.stream)), known: new Set(before.files.map(({ sha }) => sha)) }),
+    ),
     Effect.map((site) => ({ status: "read" as const, site })),
     Effect.catchTag("ArchiveRefused", (error) => Effect.succeed({ status: "refused" as const, reason: error.message })),
   );
@@ -166,7 +197,9 @@ export function* publishSite(input: {
   }
   const commit = yield* github.createCommit({ repository, message: input.message, tree, maybeParent: maybeHead });
   if (!(yield* github.moveBranch({ repository, branch: PUBLISHING_BRANCH, commit, maybeFrom: maybeHead }))) {
-    return refused(`${PUBLISHING_BRANCH} moved while this deploy ran, most likely another deploy publishing first; nothing was overwritten, and deploying again publishes on top of it`);
+    return refused(
+      `${PUBLISHING_BRANCH} moved while this deploy ran, most likely another deploy publishing first; nothing was overwritten, and deploying again publishes on top of it`,
+    );
   }
   return { status: "published", revision: commit };
 }

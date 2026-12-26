@@ -16,11 +16,13 @@ const RULES = ["deletion", "non_fast_forward"] as const;
 const BranchRules = Schema.fromJsonString(Schema.Array(Schema.Struct({ type: Schema.String, ruleset_id: Schema.OptionFromOptionalKey(Schema.Number) })));
 /** `bypass_actors` is only in the answer to someone who may change the ruleset. */
 const Ruleset = Schema.fromJsonString(Schema.Struct({ enforcement: Schema.String, bypass_actors: Schema.OptionFromOptionalKey(Schema.Array(Schema.Unknown)) }));
-const BranchProtection = Schema.fromJsonString(Schema.Struct({
-  enforce_admins: Schema.Struct({ enabled: Schema.Boolean }),
-  allow_force_pushes: Schema.Struct({ enabled: Schema.Boolean }),
-  allow_deletions: Schema.Struct({ enabled: Schema.Boolean }),
-}));
+const BranchProtection = Schema.fromJsonString(
+  Schema.Struct({
+    enforce_admins: Schema.Struct({ enabled: Schema.Boolean }),
+    allow_force_pushes: Schema.Struct({ enabled: Schema.Boolean }),
+    allow_deletions: Schema.Struct({ enabled: Schema.Boolean }),
+  }),
+);
 
 export interface ProtectedBranch {
   readonly token: GitHubToken;
@@ -74,7 +76,10 @@ export type Protected = { readonly status: "protected" } | { readonly status: "r
 /** Protects the default branch unless it already is, and reads the result back rather than trusting the answer. */
 export function* protect(target: ProtectedBranch): Effect.fn.Return<Protected, GitHubFailure, GitHubHttp> {
   if (yield* isProtected(target)) return { status: "protected" };
-  const { token, repository: { owner, name } } = target;
+  const {
+    token,
+    repository: { owner, name },
+  } = target;
   const http = yield* GitHubHttp;
   const answer = yield* http.write({
     token,

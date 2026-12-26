@@ -6,7 +6,18 @@ import { gitHost } from "jive-resource-provider-git-host";
 import { staticSiteHost } from "jive-resource-provider-static-site-host";
 import { EVERY_RESOURCE_TYPE } from "../src/component/github/credential";
 import schema from "../src/component/schema";
-import { CHECK_RUN, CODE, DEVICE_CODE, FakeGitHub, PULL_REQUEST as PULL_REQUEST_7, REDIRECT, SOURCE_COMMIT, SOURCE_HEAD, USER_CODE, VERIFIER } from "./fake-github";
+import {
+  CHECK_RUN,
+  CODE,
+  DEVICE_CODE,
+  FakeGitHub,
+  PULL_REQUEST as PULL_REQUEST_7,
+  REDIRECT,
+  SOURCE_COMMIT,
+  SOURCE_HEAD,
+  USER_CODE,
+  VERIFIER,
+} from "./fake-github";
 
 /** The component's own functions on an in-memory Convex: the check in front of GitHub, and GitHub behind it. */
 
@@ -41,7 +52,12 @@ const issued = Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("
 const statuses = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ status: Schema.String })));
 /** Grants on repositories, unless one names another type. */
 const allow = (grants: ReadonlyArray<Readonly<Record<string, string>>>) =>
-  t.mutation(makeFunctionReference<"mutation">("connection:allow"), { connection, organization: "org", holder: JOB.holder, grants: grants.map((grant) => ({ resourceType: "repository", ...grant })) });
+  t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
+    connection,
+    organization: "org",
+    holder: JOB.holder,
+    grants: grants.map((grant) => ({ resourceType: "repository", ...grant })),
+  });
 
 beforeEach(async () => {
   github = new FakeGitHub();
@@ -51,7 +67,10 @@ beforeEach(async () => {
   t = convexTest(schema, modules);
   const answer = await run("connection:connectShared", {
     owner: "owner",
-    uses: [{ organization: "org", reach: ["acme"] }, { organization: "org2", reach: ["freebies"] }],
+    uses: [
+      { organization: "org", reach: ["acme"] },
+      { organization: "org2", reach: ["freebies"] },
+    ],
     blob: BROUGHT,
     requested: EVERY_RESOURCE_TYPE,
   });
@@ -68,13 +87,21 @@ afterAll(() => {
 
 describe("GitHub device authorization", () => {
   const start = (organization = "org", requested = EVERY_RESOURCE_TYPE) => run("deviceSignIn:start", { owner: "owner", organization, requested });
-  const uses = [{ organization: "org", reach: ["acme"] }, { organization: "org2", reach: ["freebies"] }];
-  const poll = (requestId: string, owner = "owner", available: ReadonlyArray<{ readonly organization: string; readonly reach: ReadonlyArray<string> }> = uses) => run("deviceSignIn:poll", { owner, requestId, uses: available });
-  const permitPoll = () => t.run(async ({ db }) => {
-    const { _id, state } = Option.getOrThrow(Option.fromNullOr(await db.query("deviceSignIns").unique()));
-    if (state.status !== "waiting") throw new Error("Expected pending authorization");
-    await db.patch(_id, { state: { ...state, pollAt: Date.now() - 1 } });
-  });
+  const uses = [
+    { organization: "org", reach: ["acme"] },
+    { organization: "org2", reach: ["freebies"] },
+  ];
+  const poll = (
+    requestId: string,
+    owner = "owner",
+    available: ReadonlyArray<{ readonly organization: string; readonly reach: ReadonlyArray<string> }> = uses,
+  ) => run("deviceSignIn:poll", { owner, requestId, uses: available });
+  const permitPoll = () =>
+    t.run(async ({ db }) => {
+      const { _id, state } = Option.getOrThrow(Option.fromNullOr(await db.query("deviceSignIns").unique()));
+      if (state.status !== "waiting") throw new Error("Expected pending authorization");
+      await db.patch(_id, { state: { ...state, pollAt: Date.now() - 1 } });
+    });
   /** The scopes of each request for a device code. */
   const scopesAsked = () => github.seen.filter(({ path }) => path === "/login/device/code").flatMap(({ body }) => new URLSearchParams(body).getAll("scope"));
 
@@ -114,7 +141,9 @@ describe("GitHub device authorization", () => {
     expect(await poll(begun.requestId)).toEqual(expect.objectContaining({ status: "connected", account: "Person", connectionId: expect.any(String) }));
     const recorded = await t.run(async ({ db }) => ({ requests: await db.query("deviceSignIns").collect(), uses: await db.query("connectionUses").collect() }));
     expect(recorded.uses.map(({ organization }) => organization).sort()).toEqual(["org", "org2"]);
-    expect(recorded.requests.map(({ state }) => state)).toEqual([{ status: "finished", result: { status: "connected", account: "Person", connectionId: expect.any(String) } }]);
+    expect(recorded.requests.map(({ state }) => state)).toEqual([
+      { status: "finished", result: { status: "connected", account: "Person", connectionId: expect.any(String) } },
+    ]);
     expect(github.requests("POST").filter((path) => path === "/login/oauth/access_token")).toHaveLength(3);
     expect(github.ended).toEqual(["issued-token-1"]);
   });
@@ -151,9 +180,7 @@ describe("GitHub device authorization", () => {
     expect(result).toEqual({ status: "connected", account: "Person", connectionId: expect.any(String) });
     const { connectionId } = Schema.decodeUnknownSync(Schema.Struct({ connectionId: Schema.String }))(result);
     const list = "connection:forOrganization";
-    expect(await ask(list, { organization: "fresh" })).toEqual([
-      expect.objectContaining({ connection: connectionId, resources: [SITE] }),
-    ]);
+    expect(await ask(list, { organization: "fresh" })).toEqual([expect.objectContaining({ connection: connectionId, resources: [SITE] })]);
     for (const organization of ["other", "account:owner"]) {
       expect(await ask(list, { organization })).toEqual([]);
     }
@@ -165,7 +192,13 @@ describe("GitHub device authorization", () => {
 
   test.each([
     { name: "a different organization", available: [{ organization: "other", reach: ["*"] }] },
-    { name: "multiple organizations", available: [{ organization: "org", reach: ["*"] }, { organization: "org2", reach: ["freebies"] }] },
+    {
+      name: "multiple organizations",
+      available: [
+        { organization: "org", reach: ["*"] },
+        { organization: "org2", reach: ["freebies"] },
+      ],
+    },
     { name: "wildcard mixed with a name", available: [{ organization: "org", reach: ["*", "acme"] }] },
   ])("refuses wildcard device sign-in for $name before exchanging the code", async ({ available }) => {
     const begun = started(await start());
@@ -188,8 +221,13 @@ describe("GitHub device authorization", () => {
 });
 
 describe("the replacement warning", () => {
-  const Asked = Schema.Struct({ status: Schema.Literal("ready"), request: Schema.Struct({ scopes: Schema.Array(Schema.String), parameters: Schema.Struct({}) }), warning: Schema.String });
-  const request = async (args: Readonly<Record<string, unknown>>) => Schema.decodeUnknownSync(Asked, { onExcessProperty: "error" })(await ask("connection:request", args));
+  const Asked = Schema.Struct({
+    status: Schema.Literal("ready"),
+    request: Schema.Struct({ scopes: Schema.Array(Schema.String), parameters: Schema.Struct({}) }),
+    warning: Schema.String,
+  });
+  const request = async (args: Readonly<Record<string, unknown>>) =>
+    Schema.decodeUnknownSync(Asked, { onExcessProperty: "error" })(await ask("connection:request", args));
   const replacing = () => ({ connection, organization: "org" });
 
   test("names every enabled type omitted from the selection, even when it uses the same GitHub scope", async () => {
@@ -240,9 +278,16 @@ describe("the replacement warning", () => {
 describe("a job", () => {
   const file = { path: "package.json", contents: "e30K" };
   const files = [file, { path: "bun.lock", contents: "e30K" }];
-  const sourceArgs = { id: "acme/site", repositoryImmutableId: "1000", ownerImmutableId: "84", branch: "main", expectedHead: SOURCE_HEAD, title: "Install a workflow", files };
-  const commitSource = (changes: Record<string, unknown> = {}) =>
-    run("repositories:commitSource", { connection, caller: JOB, ...sourceArgs, ...changes });
+  const sourceArgs = {
+    id: "acme/site",
+    repositoryImmutableId: "1000",
+    ownerImmutableId: "84",
+    branch: "main",
+    expectedHead: SOURCE_HEAD,
+    title: "Install a workflow",
+    files,
+  };
+  const commitSource = (changes: Record<string, unknown> = {}) => run("repositories:commitSource", { connection, caller: JOB, ...sourceArgs, ...changes });
 
   test("only the exact pinned write-source grant can append the prepared commit", async () => {
     github.add({ owner: "acme", name: "site" });
@@ -254,10 +299,16 @@ describe("a job", () => {
     await allow([{ instance: "acme/site", permission: "write-source", immutableId: "1000" }]);
     expect(await commitSource()).toEqual({ status: "committed", commit: SOURCE_COMMIT });
     expect(github.requests("POST")).toEqual(["/graphql", "/graphql"]);
-    expect(github.bodies("POST").at(-1)).toMatchObject({ variables: { input: {
-      branch: { id: "branch-1000" }, expectedHeadOid: SOURCE_HEAD, message: { headline: "Install a workflow" },
-      fileChanges: { additions: files },
-    } } });
+    expect(github.bodies("POST").at(-1)).toMatchObject({
+      variables: {
+        input: {
+          branch: { id: "branch-1000" },
+          expectedHeadOid: SOURCE_HEAD,
+          message: { headline: "Install a workflow" },
+          fileChanges: { additions: files },
+        },
+      },
+    });
   });
 
   test("a reused repository name or changed immutable owner stops before the branch request", async () => {
@@ -290,10 +341,18 @@ describe("a job", () => {
 
   test("dispatches lock preparation only with this organization's pinned write grant", async () => {
     github.add({ owner: "acme", name: "site" });
-    const dispatch = () => run("repositories:dispatchLockPreparation", {
-      connection, caller: JOB, id: "acme/site", repositoryImmutableId: "1000", ownerImmutableId: "84",
-      branch: "main", expectedHead: SOURCE_HEAD, package: "jive-agentic-workflow-skill-refinement", version: "0.1.2",
-    });
+    const dispatch = () =>
+      run("repositories:dispatchLockPreparation", {
+        connection,
+        caller: JOB,
+        id: "acme/site",
+        repositoryImmutableId: "1000",
+        ownerImmutableId: "84",
+        branch: "main",
+        expectedHead: SOURCE_HEAD,
+        package: "jive-agentic-workflow-skill-refinement",
+        version: "0.1.2",
+      });
     await allow([{ instance: "acme/site", permission: "read", immutableId: "1000" }]);
     expect(await dispatch()).toMatchObject({ status: "refused" });
     expect(github.seen).toEqual([]);
@@ -328,7 +387,9 @@ describe("a job", () => {
     await allow([{ instance: "acme/site", permission: "read" }]);
     const runsOf = (id: string) => run("repositories:checkRuns", { connection, caller: JOB, id, ref: "main" });
     // Convex answers an object's keys in the order of their names.
-    expect(JSON.stringify(await runsOf("Acme/Site"))).toBe('{"runs":[{"conclusion":"success","name":"build","status":"completed","summary":null,"title":null}],"status":"found"}');
+    expect(JSON.stringify(await runsOf("Acme/Site"))).toBe(
+      '{"runs":[{"conclusion":"success","name":"build","status":"completed","summary":null,"title":null}],"status":"found"}',
+    );
     github.seen = [];
     expect(await runsOf("acme/other")).toMatchObject({ status: "refused" });
     expect(github.seen).toEqual([]);
@@ -338,8 +399,10 @@ describe("a job", () => {
     github.add({ owner: "acme", name: "site" });
     for (const permission of ["provision", "administer", "write-source"]) {
       await allow([{ instance: "acme/site", permission }]);
-      expect(await run("repositories:checkRuns", { connection, caller: JOB, id: "acme/site", ref: "main" }))
-        .toMatchObject({ status: "refused", reason: expect.stringContaining('no grant of "read"') });
+      expect(await run("repositories:checkRuns", { connection, caller: JOB, id: "acme/site", ref: "main" })).toMatchObject({
+        status: "refused",
+        reason: expect.stringContaining('no grant of "read"'),
+      });
     }
     expect(github.seen).toEqual([]);
   });
@@ -356,13 +419,17 @@ describe("a job", () => {
       ["repositories:checkRuns", { id: "acme/site", ref: "main" }],
       ["organizations:get", { id: "acme" }],
       ["organizations:list", { parent: {} }],
-    ] as const) expect(await run(name, { connection, caller: JOB, ...args })).toMatchObject({ status: "refused" });
+    ] as const)
+      expect(await run(name, { connection, caller: JOB, ...args })).toMatchObject({ status: "refused" });
     expect(github.seen).toEqual([]);
   });
 
   test("that may provision can't make a repository public or rename it", async () => {
     github.add({ owner: "acme", name: "site" }).visibility = "private";
-    await allow([{ instance: "*", permission: "provision" }, { instance: "*", permission: "read" }]);
+    await allow([
+      { instance: "*", permission: "provision" },
+      { instance: "*", permission: "read" },
+    ]);
     for (const changes of [{ visibility: "public" }, { name: "other" }]) {
       expect(await run("repositories:update", { connection, caller: JOB, id: "acme/site", changes })).toMatchObject({ status: "refused" });
     }
@@ -371,33 +438,50 @@ describe("a job", () => {
 
   test("gets no credential", async () => {
     await allow([{ instance: "acme/site", permission: "read" }]);
-    expect(await run("connection:issue", {
-      connection, caller: JOB, grant: { resourceType: "repository", instance: "acme/site", permission: "read" },
-      job: { repository: { id: "1", owner: "acme", name: "site" }, environment: "latest", step: "build", idToken: JSON.parse("null") },
-    })).toMatchObject({ status: "refused" });
+    expect(
+      await run("connection:issue", {
+        connection,
+        caller: JOB,
+        grant: { resourceType: "repository", instance: "acme/site", permission: "read" },
+        job: { repository: { id: "1", owner: "acme", name: "site" }, environment: "latest", step: "build", idToken: JSON.parse("null") },
+      }),
+    ).toMatchObject({ status: "refused" });
     expect(github.seen).toEqual([]);
   });
 
   test("with every grant acts in no organization outside the connection's reach", async () => {
     github.add({ owner: "freebies", name: "site" });
-    await allow([{ instance: "*", permission: "read" }, { instance: "*", permission: "provision" }, { instance: "*", permission: "administer" }]);
+    await allow([
+      { instance: "*", permission: "read" },
+      { instance: "*", permission: "provision" },
+      { instance: "*", permission: "administer" },
+    ]);
     expect(await run("repositories:archiveLink", { connection, caller: JOB, id: "freebies/site", ref: "main" })).toMatchObject({ status: "refused" });
-    expect(await run("repositories:create", { connection, caller: JOB, spec: { organization: "freebies", name: "new", visibility: "public", defaultBranch: "main" } })).toMatchObject({ status: "refused" });
+    expect(
+      await run("repositories:create", {
+        connection,
+        caller: JOB,
+        spec: { organization: "freebies", name: "new", visibility: "public", defaultBranch: "main" },
+      }),
+    ).toMatchObject({ status: "refused" });
     expect(github.seen).toEqual([]);
   });
 
   test("provisions a protected repository", async () => {
     await allow([{ instance: "acme/new", permission: "provision" }]);
-    expect(await run("repositories:create", { connection, caller: JOB, spec: { organization: "acme", name: "new", visibility: "public", defaultBranch: "main" } }))
-      .toMatchObject({ status: "ready", resource: { id: "acme/new", protected: true } });
+    expect(
+      await run("repositories:create", { connection, caller: JOB, spec: { organization: "acme", name: "new", visibility: "public", defaultBranch: "main" } }),
+    ).toMatchObject({ status: "ready", resource: { id: "acme/new", protected: true } });
   });
 
   test("returns the repository and owner IDs through the read grant", async () => {
     github.add({ owner: "acme", name: "site" });
     await allow([{ instance: "acme/site", permission: "read" }]);
 
-    expect(await run("repositories:get", { connection, caller: JOB, id: "acme/site" }))
-      .toMatchObject({ status: "found", resource: { immutableId: "1000", ownerImmutableId: "84" } });
+    expect(await run("repositories:get", { connection, caller: JOB, id: "acme/site" })).toMatchObject({
+      status: "found",
+      resource: { immutableId: "1000", ownerImmutableId: "84" },
+    });
   });
 });
 
@@ -409,16 +493,24 @@ describe("pull requests", () => {
     github.add({ owner: "acme", name: "site" });
     github.add({ owner: "acme", name: "other" });
     await allow([pullRequestGrant("acme/site", "write-source")]);
-    expect(await run("pullRequests:create", { connection, caller: JOB, spec: opening })).toMatchObject({ status: "ready", resource: { id: "acme/site/1", state: "open" } });
+    expect(await run("pullRequests:create", { connection, caller: JOB, spec: opening })).toMatchObject({
+      status: "ready",
+      resource: { id: "acme/site/1", state: "open" },
+    });
     github.seen = [];
-    expect(await run("pullRequests:create", { connection, caller: JOB, spec: { ...opening, repository: "other" } }))
-      .toMatchObject({ status: "refused", reason: expect.stringContaining('no grant of "write-source" on the pullRequest "acme/other"') });
+    expect(await run("pullRequests:create", { connection, caller: JOB, spec: { ...opening, repository: "other" } })).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining('no grant of "write-source" on the pullRequest "acme/other"'),
+    });
     expect(github.seen).toEqual([]);
   });
 
   test("a grant on the repository opens none, and opening one grants nothing on it", async () => {
     github.add({ owner: "acme", name: "site" });
-    await allow([{ instance: "acme/site", permission: "write-source" }, { instance: "acme/site", permission: "read" }]);
+    await allow([
+      { instance: "acme/site", permission: "write-source" },
+      { instance: "acme/site", permission: "read" },
+    ]);
     expect(await run("pullRequests:create", { connection, caller: JOB, spec: opening })).toMatchObject({ status: "refused" });
     await allow([pullRequestGrant("acme/site", "write-source")]);
     expect(await run("pullRequests:create", { connection, caller: JOB, spec: opening })).toMatchObject({ status: "ready" });
@@ -433,21 +525,38 @@ describe("pull requests", () => {
     github.pullRequests.push({ ...PULL_REQUEST_7, number: 7 });
     await allow([pullRequestGrant("acme/site/7", "read"), pullRequestGrant("acme/site/7", "write-source")]);
     expect(await run("pullRequests:get", { connection, caller: JOB, id: "Acme/Site/7" })).toMatchObject({ status: "found", resource: { id: "acme/site/7" } });
-    expect(await run("pullRequests:list", { connection, caller: JOB, parent: { organization: "acme", repository: "site" } })).toMatchObject({ status: "refused" });
-    expect(await run("pullRequests:update", { connection, caller: JOB, id: "acme/site/7", changes: { state: "closed" } })).toMatchObject({ status: "ready", resource: { state: "closed" } });
+    expect(await run("pullRequests:list", { connection, caller: JOB, parent: { organization: "acme", repository: "site" } })).toMatchObject({
+      status: "refused",
+    });
+    expect(await run("pullRequests:update", { connection, caller: JOB, id: "acme/site/7", changes: { state: "closed" } })).toMatchObject({
+      status: "ready",
+      resource: { state: "closed" },
+    });
     await allow([pullRequestGrant("*", "read")]);
-    expect(await run("pullRequests:list", { connection, caller: JOB, parent: { organization: "acme", repository: "site", head: "fix-links" } })).toEqual({ status: "listed", resources: [] });
+    expect(await run("pullRequests:list", { connection, caller: JOB, parent: { organization: "acme", repository: "site", head: "fix-links" } })).toEqual({
+      status: "listed",
+      resources: [],
+    });
   });
 
   test("a connection whose sign-in didn't enable pull requests serves none", async () => {
     t = convexTest(schema, modules);
     github.add({ owner: "acme", name: "site" });
     github.grantedScope = "repo";
-    const answer = connected(await run("connection:connectShared", { owner: "owner", uses: [{ organization: "org", reach: ["acme"] }], blob: BROUGHT, requested: [REPOSITORY] }));
-    await t.mutation(makeFunctionReference<"mutation">("connection:allow"), { connection: answer.connection, organization: "org", holder: JOB.holder, grants: [pullRequestGrant("acme/site", "write-source")] });
+    const answer = connected(
+      await run("connection:connectShared", { owner: "owner", uses: [{ organization: "org", reach: ["acme"] }], blob: BROUGHT, requested: [REPOSITORY] }),
+    );
+    await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
+      connection: answer.connection,
+      organization: "org",
+      holder: JOB.holder,
+      grants: [pullRequestGrant("acme/site", "write-source")],
+    });
     github.seen = [];
-    expect(await run("pullRequests:create", { connection: answer.connection, caller: JOB, spec: opening }))
-      .toMatchObject({ status: "refused", reason: expect.stringContaining("isn't enabled on this connection") });
+    expect(await run("pullRequests:create", { connection: answer.connection, caller: JOB, spec: opening })).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining("isn't enabled on this connection"),
+    });
     expect(github.seen).toEqual([]);
   });
 });
@@ -461,10 +570,7 @@ describe("immutable ID grants", () => {
       { instance: "acme/site", permission: "read", immutableId: String(id) },
       { instance: "acme/site", permission: "administer", immutableId: String(id) },
     ]);
-    for (const answer of [
-      await link(),
-      await run("repositories:update", { connection, caller: JOB, id: "acme/site", changes: { protected: true } }),
-    ]) {
+    for (const answer of [await link(), await run("repositories:update", { connection, caller: JOB, id: "acme/site", changes: { protected: true } })]) {
       expect(answer).toMatchObject({ status: "refused", reason: expect.stringContaining("immutable ID grant") });
     }
     expect(github.seen).toEqual([]);
@@ -480,7 +586,8 @@ describe("immutable ID grants", () => {
     const before = Date.now();
     const answer = await pinnedLink();
     expect(answer).toEqual({
-      status: "issued", url: `https://codeload.github.com/acme/site/legacy.tar.gz/${SOURCE_HEAD}?token=ARCHIVE`,
+      status: "issued",
+      url: `https://codeload.github.com/acme/site/legacy.tar.gz/${SOURCE_HEAD}?token=ARCHIVE`,
       expiresAt: expect.any(Number),
     });
     expect(issued(answer).expiresAt).toBeGreaterThanOrEqual(before + 300_000);
@@ -539,7 +646,10 @@ describe("immutable ID grants", () => {
     const read = { connection, caller: JOB, id: "acme/site", ref: SOURCE_HEAD };
     expect(await run("repositories:checkRuns", read)).toMatchObject({ status: "refused", reason: expect.stringContaining("immutable ID grant") });
     expect(github.seen).toEqual([]);
-    expect(await run("repositories:checkRuns", { ...read, pin: { repositoryImmutableId: "1000", ownerImmutableId: "84" } })).toMatchObject({ status: "found", runs: [{ name: "build" }] });
+    expect(await run("repositories:checkRuns", { ...read, pin: { repositoryImmutableId: "1000", ownerImmutableId: "84" } })).toMatchObject({
+      status: "found",
+      runs: [{ name: "build" }],
+    });
     expect(github.requests("GET")).toEqual(["/repositories/1000", `/repos/acme/site/commits/${SOURCE_HEAD}/check-runs`]);
   });
 
@@ -579,7 +689,9 @@ describe("the credential", () => {
   test("due to end is renewed once, whoever asks at the same time", async () => {
     github.add({ owner: "acme", name: "site" });
     await allow([{ instance: "acme/site", permission: "read" }]);
-    await t.run(async (ctx) => { for (const one of await ctx.db.query("connections").collect()) await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 }); });
+    await t.run(async (ctx) => {
+      for (const one of await ctx.db.query("connections").collect()) await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
+    });
     const answers = await Promise.all(["main", "v1", "v2"].map((ref) => run("repositories:archiveLink", { connection, caller: JOB, id: "acme/site", ref })));
     expect(statuses(answers).map(({ status }) => status)).toEqual(["issued", "issued", "issued"]);
     expect(github.requests("POST")).toEqual(["/login/oauth/access_token"]);
@@ -588,7 +700,9 @@ describe("the credential", () => {
   test("one organization can disconnect without ending the other organization's sign-in", async () => {
     github.add({ owner: "freebies", name: "site" });
     await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
-      connection, organization: "org2", holder: JOB.holder,
+      connection,
+      organization: "org2",
+      holder: JOB.holder,
       grants: [{ resourceType: "repository", instance: "freebies/site", permission: "read" }],
     });
     expect(await run("connection:disconnect", { connection, organization: "org" })).toMatchObject({ status: "disconnected" });
@@ -616,7 +730,12 @@ describe("the credential", () => {
   });
 
   test("isn't connected from a code GitHub refuses", async () => {
-    const refused = await run("connection:connectShared", { owner: "another-owner", uses: [{ organization: "other", reach: ["acme"] }], requested: EVERY_RESOURCE_TYPE, blob: JSON.stringify({ code: "no", codeVerifier: VERIFIER, redirectUri: REDIRECT }) });
+    const refused = await run("connection:connectShared", {
+      owner: "another-owner",
+      uses: [{ organization: "other", reach: ["acme"] }],
+      requested: EVERY_RESOURCE_TYPE,
+      blob: JSON.stringify({ code: "no", codeVerifier: VERIFIER, redirectUri: REDIRECT }),
+    });
     expect(refused).toMatchObject({ status: "refused" });
   });
 
@@ -624,15 +743,23 @@ describe("the credential", () => {
     const Accounts = Schema.Tuple([Schema.Struct({ status: Schema.Unknown })]);
     const status = async () => Schema.decodeUnknownSync(Accounts)(await ask("connection:forOrganization", { organization: "org" }))[0].status;
     const read = () => run("repositories:archiveLink", { connection, caller: JOB, id: "acme/site", ref: "main" });
-    const signInAgain = () => run("connection:connectShared", {
-      owner: "owner", uses: [{ organization: "org", reach: ["acme"] }], blob: BROUGHT, requested: EVERY_RESOURCE_TYPE,
-    });
-    const endsSoon = () => t.run(async (ctx) => {
-      for (const one of await ctx.db.query("connections").collect()) await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
-    });
+    const signInAgain = () =>
+      run("connection:connectShared", {
+        owner: "owner",
+        uses: [{ organization: "org", reach: ["acme"] }],
+        blob: BROUGHT,
+        requested: EVERY_RESOURCE_TYPE,
+      });
+    const endsSoon = () =>
+      t.run(async (ctx) => {
+        for (const one of await ctx.db.query("connections").collect()) await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
+      });
     beforeEach(async () => {
       github.add({ owner: "acme", name: "site" });
-      await allow([{ instance: "acme/site", permission: "read" }, { instance: "acme/site", permission: "publish", resourceType: "site" }]);
+      await allow([
+        { instance: "acme/site", permission: "read" },
+        { instance: "acme/site", permission: "publish", resourceType: "site" },
+      ]);
     });
 
     test("is expired once GitHub answers 401 Bad credentials, until the person signs in again", async () => {

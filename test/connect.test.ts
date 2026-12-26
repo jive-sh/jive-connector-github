@@ -20,13 +20,20 @@ const host = (redirect: (opened: URL) => string, kind: "extension" | "app" = "ex
       const url = new URL(redirect(onlyPage(opened)));
       return match(url) ? Effect.succeed(url) : Effect.fail({ _tag: "ConnectFailed", reason: "never came back" } satisfies ConnectFailed);
     },
-    fill: (fields) => Effect.sync(() => { filled.push(fields); }),
+    fill: (fields) =>
+      Effect.sync(() => {
+        filled.push(fields);
+      }),
     read: () => Effect.succeed(""),
   };
   const value: ConnectHost = {
     kind,
     canReadPages: true,
-    open: (url) => Effect.sync(() => { opened.push(new URL(url)); return page; }),
+    open: (url) =>
+      Effect.sync(() => {
+        opened.push(new URL(url));
+        return page;
+      }),
     random: () => Effect.sync(() => Option.getOrElse(Option.fromUndefinedOr(random.shift()), () => "")),
   };
   return { value, opened, filled };
@@ -40,7 +47,9 @@ const answered = (opened: URL, parameters: Readonly<Record<string, string>>) => 
 describe("the GitHub sign-in page", () => {
   test("declares the extension redirect flow and the app device flow", () => {
     expect(githubIdentity).toMatchObject({
-      system: "github", name: "GitHub", connectHosts: [...connect.hosts, "app"],
+      system: "github",
+      name: "GitHub",
+      connectHosts: [...connect.hosts, "app"],
       signIn: { _tag: "Offered", declaration: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] } },
     });
   });
@@ -112,7 +121,7 @@ describe("the GitHub sign-in page", () => {
     { name: "another host", address: "http://127.0.0.1.example.com/callback?code=c&state=state-value" },
     { name: "another path", address: "" },
   ])("takes no code from $name", async ({ address }) => {
-    const { value } = host((page) => address === "" ? `${new URL(redirectOf(page)).origin}/other?code=c&state=state-value` : address);
+    const { value } = host((page) => (address === "" ? `${new URL(redirectOf(page)).origin}/other?code=c&state=state-value` : address));
     expect(await run(value)).toEqual(Result.fail("never came back"));
   });
 

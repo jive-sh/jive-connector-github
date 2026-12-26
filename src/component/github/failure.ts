@@ -26,4 +26,4 @@ export const refusedToken = (named: string): GitHubFailure =>
 
 /** A connection's call, its failure telling the component when the account must sign in again. */
 export const ofConnection = <A>(call: Effect.Effect<A, GitHubFailure>): Effect.Effect<A, GitHubFailure | SignInExpired> =>
-  Effect.mapError(call, (failure) => failure.signInExpired ? signInExpired : failure);
+  Effect.mapError(call, (failure) => (failure.signInExpired ? signInExpired : failure));

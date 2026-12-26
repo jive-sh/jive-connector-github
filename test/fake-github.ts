@@ -151,7 +151,11 @@ export class FakeGitHub {
   /** Lists rules of rulesets that aren't enforced, which GitHub says it doesn't. */
   listsInactiveRules = false;
   /** Each organization's plan, or none where GitHub doesn't show it. */
-  plans = new Map<string, Option.Option<string>>([["acme", Option.some("team")], ["freebies", Option.some("free")], ["quiet", Option.none()]]);
+  plans = new Map<string, Option.Option<string>>([
+    ["acme", Option.some("team")],
+    ["freebies", Option.some("free")],
+    ["quiet", Option.none()],
+  ]);
   organizationDefaultBranch = "main";
   grantedScope = "read:org,repo";
   expires = true;
@@ -199,7 +203,15 @@ export class FakeGitHub {
 
   /** Adds a public repository nothing protects. A test changes what it answers with to have another. */
   add({ owner, name }: { readonly owner: string; readonly name: string }): FakeRepository {
-    const added: FakeRepository = { id: 1000 + this.repositories.length, owner, name, visibility: "public", default_branch: "main", rulesets: [], maybeClassic: Option.none() };
+    const added: FakeRepository = {
+      id: 1000 + this.repositories.length,
+      owner,
+      name,
+      visibility: "public",
+      default_branch: "main",
+      rulesets: [],
+      maybeClassic: Option.none(),
+    };
     this.repositories.push(added);
     return added;
   }
@@ -220,15 +232,26 @@ export class FakeGitHub {
     this.tokens.add(token);
     if (this.expires) this.refreshTokens.add(refresh);
     return json({
-      access_token: token, token_type: "bearer", scope: this.grantedScope,
+      access_token: token,
+      token_type: "bearer",
+      scope: this.grantedScope,
       ...(this.expires ? { expires_in: 28800, refresh_token: refresh, refresh_token_expires_in: 15897600 } : {}),
     });
   }
 
   private json(repository: FakeRepository) {
     return {
-      id: repository.id, name: repository.name, full_name: `${repository.owner}/${repository.name}`, private: repository.visibility !== "public", visibility: repository.visibility,
-      node_id: `repo-${repository.id}`, owner: { id: 84, login: repository.owner, type: "Organization" }, default_branch: repository.default_branch, html_url: `https://github.com/${repository.owner}/${repository.name}`, archived: false, permissions: { push: this.sourceWritable },
+      id: repository.id,
+      name: repository.name,
+      full_name: `${repository.owner}/${repository.name}`,
+      private: repository.visibility !== "public",
+      visibility: repository.visibility,
+      node_id: `repo-${repository.id}`,
+      owner: { id: 84, login: repository.owner, type: "Organization" },
+      default_branch: repository.default_branch,
+      html_url: `https://github.com/${repository.owner}/${repository.name}`,
+      archived: false,
+      permissions: { push: this.sourceWritable },
     };
   }
 
@@ -250,14 +273,16 @@ export class FakeGitHub {
     }
     const path = segmentsOf(url.pathname.slice(1));
     if (request.method === "DELETE" && path.is(0, "applications")) {
-      if (!Option.exists(maybeAuthorization, (sent) => sent.startsWith("Basic ")) || !path.is(1, CLIENT_ID) || !path.is(2, "token")) return json({ message: "Not Found" }, 404);
+      if (!Option.exists(maybeAuthorization, (sent) => sent.startsWith("Basic ")) || !path.is(1, CLIENT_ID) || !path.is(2, "token"))
+        return json({ message: "Not Found" }, 404);
       const token = bodyOf(Ended, body).access_token;
       if (!this.tokens.delete(token)) return json({ message: "Not Found" }, 404);
       this.ended.push(token);
       return empty(204);
     }
     if (Option.isSome(this.maybeEveryCall)) return this.maybeEveryCall.value();
-    if (!Option.exists(maybeAuthorization, (sent) => this.tokens.has(sent.replace(/^Bearer /, "")))) return json({ message: "Bad credentials", status: "401" }, 401);
+    if (!Option.exists(maybeAuthorization, (sent) => this.tokens.has(sent.replace(/^Bearer /, ""))))
+      return json({ message: "Bad credentials", status: "401" }, 401);
     if (request.method === "POST" && url.pathname === "/graphql") return this.source(body);
     return this.api(request.method, path, body, url.searchParams);
   }
@@ -268,21 +293,29 @@ export class FakeGitHub {
       const maybeNode = pipe(
         Arr.findFirst(this.repositories, ({ id }) => `repo-${id}` === asked.repository),
         Option.filter((repository) => asked.branch === `refs/heads/${repository.default_branch}`),
-        Option.map((repository) => ({ id: `repo-${repository.id}`, ref: {
-          id: `branch-${repository.id}`, name: repository.default_branch, prefix: "refs/heads/", target: { oid: this.sourceHead },
-        } })),
+        Option.map((repository) => ({
+          id: `repo-${repository.id}`,
+          ref: {
+            id: `branch-${repository.id}`,
+            name: repository.default_branch,
+            prefix: "refs/heads/",
+            target: { oid: this.sourceHead },
+          },
+        })),
       );
       return json({ data: { node: maybeNode } });
     }
     const { input } = bodyOf(MakeCommit, body).variables;
     if (!this.repositories.some(({ id }) => input.branch.id === `branch-${id}`)) return json({ errors: [{ message: "branch missing" }] });
     if (this.changeSourceHeadBeforeWrite) this.sourceHead = "c".repeat(40);
-    const refused = (type: string, message: string) => json({
-      data: { createCommitOnBranch: Option.none() },
-      errors: [{ type, message, path: ["createCommitOnBranch"], locations: [{ line: 2, column: 3 }] }],
-    });
+    const refused = (type: string, message: string) =>
+      json({
+        data: { createCommitOnBranch: Option.none() },
+        errors: [{ type, message, path: ["createCommitOnBranch"], locations: [{ line: 2, column: 3 }] }],
+      });
     if (this.sourceCommitForbidden) return refused("FORBIDDEN", "Protected branch rules prevent this commit.");
-    if (input.expectedHeadOid !== this.sourceHead) return refused("STALE_DATA", `Expected branch to point to "${input.expectedHeadOid}" but it did not. Pull and try again.`);
+    if (input.expectedHeadOid !== this.sourceHead)
+      return refused("STALE_DATA", `Expected branch to point to "${input.expectedHeadOid}" but it did not. Pull and try again.`);
     this.sourceHead = SOURCE_COMMIT;
     return json({ data: { createCommitOnBranch: { commit: { oid: SOURCE_COMMIT } } } });
   }
@@ -309,15 +342,28 @@ export class FakeGitHub {
 
   private api(method: string, path: Segments, body: string, query: URLSearchParams): Response {
     if (path.is(0, "user")) {
-      if (path.is(1, "orgs")) return json(pageOf([...this.plans.keys()].map((login) => ({ login })), query));
+      if (path.is(1, "orgs"))
+        return json(
+          pageOf(
+            [...this.plans.keys()].map((login) => ({ login })),
+            query,
+          ),
+        );
       return this.userBroken ? json({ message: "Server Error" }, 500) : json({ id: 42, login: "Person" });
     }
     if (path.is(0, "orgs")) {
       const maybeOrganization = Arr.findFirst([...this.plans], ([login]) => login.toLowerCase() === path.at(1).toLowerCase());
       if (Option.isNone(maybeOrganization)) return notFound();
       const [login, maybePlan] = maybeOrganization.value;
-      if (path.count === 2) return json({ id: 1, login, html_url: `https://github.com/${login}`, ...Record.getSomes({ plan: Option.map(maybePlan, (name) => ({ name })) }) });
-      if (method === "GET") return json(pageOf(this.repositories.filter((one) => one.owner === login).map((one) => this.json(one)), query));
+      if (path.count === 2)
+        return json({ id: 1, login, html_url: `https://github.com/${login}`, ...Record.getSomes({ plan: Option.map(maybePlan, (name) => ({ name })) }) });
+      if (method === "GET")
+        return json(
+          pageOf(
+            this.repositories.filter((one) => one.owner === login).map((one) => this.json(one)),
+            query,
+          ),
+        );
       const { name, visibility } = bodyOf(NewRepository, body);
       const created = Object.assign(this.add({ owner: login, name }), { visibility });
       if (this.createRace) return json({ message: "Repository creation failed.", errors: [{ message: "name already exists on this account" }] }, 422);
@@ -325,7 +371,9 @@ export class FakeGitHub {
       return json(this.json(created), 201);
     }
     if (path.is(0, "repositories")) {
-      const maybeRepository = Option.orElse(Option.fromUndefinedOr(this.numberedAs.get(path.at(1))), () => Arr.findFirst(this.repositories, ({ id }) => path.is(1, String(id))));
+      const maybeRepository = Option.orElse(Option.fromUndefinedOr(this.numberedAs.get(path.at(1))), () =>
+        Arr.findFirst(this.repositories, ({ id }) => path.is(1, String(id))),
+      );
       return Option.match(maybeRepository, { onNone: notFound, onSome: (repository) => this.repository(method, repository, path.after(2), body, query) });
     }
     if (!path.is(0, "repos")) return notFound();
@@ -341,7 +389,8 @@ export class FakeGitHub {
       if (method === "PATCH") Object.assign(repository, Record.getSomes(bodyOf(ChangedRepository, body)));
       return json(this.json(repository));
     }
-    if (Option.isSome(this.maybeRepositoryRefusal)) return json({ message: this.maybeRepositoryRefusal.value.message }, this.maybeRepositoryRefusal.value.status);
+    if (Option.isSome(this.maybeRepositoryRefusal))
+      return json({ message: this.maybeRepositoryRefusal.value.message }, this.maybeRepositoryRefusal.value.status);
     if (method === "GET" && rest === "git/ref/heads/main") return json({ object: { sha: this.sourceHead } });
     if (method === "POST" && rest === "actions/workflows/pipeline.yml/dispatches") {
       return bodyOf(Dispatch, body).return_run_details ? json({ workflow_run_id: 321 }) : empty(204);
@@ -350,9 +399,15 @@ export class FakeGitHub {
     if (path.is(0, "commits") && path.is(2, "check-runs")) return this.checkRunPage(repository, path.at(1), query);
     if (path.is(0, "commits")) return path.is(1, this.sourceHead) ? json({ sha: this.sourceHead }) : json({ message: "Not Found" }, 404);
     if (path.is(0, "tarball")) return empty(302, { location: this.archiveLocation(repository.owner, repository.name, path.at(1)) });
-    const isFree = repository.visibility !== "public" && Option.getOrElse(Option.flatten(Option.fromUndefinedOr(this.plans.get(repository.owner))), () => "free") === "free";
+    const isFree =
+      repository.visibility !== "public" && Option.getOrElse(Option.flatten(Option.fromUndefinedOr(this.plans.get(repository.owner))), () => "free") === "free";
     if (isFree && (path.is(0, "rules") || path.is(0, "rulesets") || path.is(2, "protection"))) return json(UPGRADE, 403);
-    if (path.is(0, "rules")) return json(repository.rulesets.filter((one) => this.listsInactiveRules || one.enforcement === "active").flatMap((one) => one.rules.map(({ type }) => ({ type, ruleset_source_type: "Repository", ruleset_id: one.id }))));
+    if (path.is(0, "rules"))
+      return json(
+        repository.rulesets
+          .filter((one) => this.listsInactiveRules || one.enforcement === "active")
+          .flatMap((one) => one.rules.map(({ type }) => ({ type, ruleset_source_type: "Repository", ruleset_id: one.id }))),
+      );
     if (path.is(0, "rulesets") && method === "GET") {
       const maybeRuleset = Arr.findFirst(repository.rulesets, (one) => path.is(1, String(one.id)));
       return Option.match(maybeRuleset, {
@@ -368,7 +423,10 @@ export class FakeGitHub {
       return json({ id: added.id, enforcement, bypass_actors, rules }, 201);
     }
     if (path.is(0, "branches") && path.is(2, "protection")) {
-      return Option.match(repository.maybeClassic, { onNone: () => json({ message: "Branch not protected", status: "404" }, 404), onSome: (classic) => json(classic) });
+      return Option.match(repository.maybeClassic, {
+        onNone: () => json({ message: "Branch not protected", status: "404" }, 404),
+        onSome: (classic) => json(classic),
+      });
     }
     if (path.is(0, "branches") && path.is(2, "rename")) {
       const { new_name } = bodyOf(Schema.Struct({ new_name: Schema.String }), body);
@@ -382,8 +440,14 @@ export class FakeGitHub {
     const headOwner = Option.getOrElse(pullRequest.maybeHeadOwner, () => repository.owner);
     const headRepository = Option.getOrElse(pullRequest.maybeHeadRepository, () => repository.name);
     return {
-      id: 9000 + pullRequest.number, number: pullRequest.number, state: pullRequest.state, title: pullRequest.title, body: pullRequest.maybeBody,
-      draft: pullRequest.draft, merged_at: pullRequest.merged ? Option.some("2026-12-14T10:00:00Z") : Option.none(), locked: false,
+      id: 9000 + pullRequest.number,
+      number: pullRequest.number,
+      state: pullRequest.state,
+      title: pullRequest.title,
+      body: pullRequest.maybeBody,
+      draft: pullRequest.draft,
+      merged_at: pullRequest.merged ? Option.some("2026-12-14T10:00:00Z") : Option.none(),
+      locked: false,
       html_url: `https://github.com/${repository.owner}/${repository.name}/pull/${pullRequest.number}`,
       user: { login: "Person", id: 42 },
       head: { label: `${headOwner}:${pullRequest.head}`, ref: pullRequest.head, sha: "e".repeat(40), repo: { full_name: `${headOwner}/${headRepository}` } },
@@ -396,23 +460,44 @@ export class FakeGitHub {
     const own = this.pullRequests.filter((one) => one.owner === repository.owner && one.name === repository.name);
     const headOwnerOf = (one: FakePullRequest) => Option.getOrElse(one.maybeHeadOwner, () => one.owner);
     const headRepositoryOf = (one: FakePullRequest) => Option.getOrElse(one.maybeHeadRepository, () => one.name);
-    const invalid = (message: string) => json({ message: "Validation Failed", errors: [{ resource: "PullRequest", code: "custom", message }], status: "422" }, 422);
+    const invalid = (message: string) =>
+      json({ message: "Validation Failed", errors: [{ resource: "PullRequest", code: "custom", message }], status: "422" }, 422);
     if (path.count === 1 && method === "GET") {
-      const asks = (name: string, matches: (value: string) => boolean) => Option.match(Option.fromNullOr(query.get(name)), { onNone: () => true, onSome: matches });
-      const listed = own.filter((one) => asks("state", (state) => state === "all" || one.state === state)
-        && asks("head", (head) => `${headOwnerOf(one)}:${one.head}`.toLowerCase() === head.toLowerCase())
-        && asks("base", (base) => one.base === base));
+      const asks = (name: string, matches: (value: string) => boolean) =>
+        Option.match(Option.fromNullOr(query.get(name)), { onNone: () => true, onSome: matches });
+      const listed = own.filter(
+        (one) =>
+          asks("state", (state) => state === "all" || one.state === state) &&
+          asks("head", (head) => `${headOwnerOf(one)}:${one.head}`.toLowerCase() === head.toLowerCase()) &&
+          asks("base", (base) => one.base === base),
+      );
       return json(pageOf(listed, query).map((one) => this.pullJson(one, repository)));
     }
     if (path.count === 1 && method === "POST") {
       const { title, body: text, head, base, draft } = bodyOf(NewPullRequest, body);
       if (!this.branches.has(head) || !this.branches.has(base)) return invalid(`Field head or base is invalid`);
-      if (own.some((one) => one.state === "open" && one.head === head && one.base === base && headOwnerOf(one) === repository.owner && headRepositoryOf(one) === repository.name)) {
+      if (
+        own.some(
+          (one) =>
+            one.state === "open" &&
+            one.head === head &&
+            one.base === base &&
+            headOwnerOf(one) === repository.owner &&
+            headRepositoryOf(one) === repository.name,
+        )
+      ) {
         return invalid(`A pull request already exists for ${repository.owner}:${head}.`);
       }
       const added: FakePullRequest = {
-        ...PULL_REQUEST, number: own.length + 1, owner: repository.owner, name: repository.name, title,
-        maybeBody: Option.filter(Option.some(text), (given) => given !== ""), draft, head, base,
+        ...PULL_REQUEST,
+        number: own.length + 1,
+        owner: repository.owner,
+        name: repository.name,
+        title,
+        maybeBody: Option.filter(Option.some(text), (given) => given !== ""),
+        draft,
+        head,
+        base,
       };
       this.pullRequests.push(added);
       if (this.pullRequestRace) return invalid(`A pull request already exists for ${repository.owner}:${head}.`);
@@ -433,23 +518,48 @@ export class FakeGitHub {
   private checkRunPage(repository: FakeRepository, ref: string, query: URLSearchParams): Response {
     const maybeRuns = Option.fromUndefinedOr(this.checkRuns.get(`${repository.owner}/${repository.name}@${ref}`));
     if (Option.isNone(maybeRuns)) {
-      return json({ message: `No commit found for SHA: ${ref}`, documentation_url: "https://docs.github.com/rest/checks/runs#list-check-runs-for-a-git-reference", status: "422" }, 422);
+      return json(
+        {
+          message: `No commit found for SHA: ${ref}`,
+          documentation_url: "https://docs.github.com/rest/checks/runs#list-check-runs-for-a-git-reference",
+          status: "422",
+        },
+        422,
+      );
     }
     const runs = maybeRuns.value;
-    const answer = json({ total_count: runs.length, check_runs: pageOf(runs, query).map((run) => {
-      const address = `https://api.github.com/repos/${repository.owner}/${repository.name}/check-runs/${run.id}`;
-      const job = `https://github.com/${repository.owner}/${repository.name}/actions/runs/48449956435/job/${run.id}`;
-      return {
-        id: run.id, name: run.name, node_id: `CR_${run.id}`, head_sha: Option.getOrElse(run.maybeHeadSha, () => ref), external_id: "12fbdbbb-84f4-5ead-a106-66d46d01d519",
-        url: address, html_url: job, details_url: job, status: run.status, conclusion: run.maybeConclusion,
-        started_at: "2026-12-10T01:37:58Z", completed_at: run.status === "completed" ? Option.some("2026-12-10T01:38:58Z") : Option.none(),
-        output: { title: run.maybeTitle, summary: run.maybeSummary, text: Option.none(), annotations_count: 0, annotations_url: `${address}/annotations` },
-        check_suite: { id: 130975699518 },
-        app: { id: 15368, slug: "github-actions", node_id: "MDM6QXBwMTUzNjg=", name: "GitHub Actions", owner: { login: "github", id: 9919, type: "Organization" } },
-        pull_requests: [],
-        deployment: Option.none(),
-      };
-    }) });
+    const answer = json({
+      total_count: runs.length,
+      check_runs: pageOf(runs, query).map((run) => {
+        const address = `https://api.github.com/repos/${repository.owner}/${repository.name}/check-runs/${run.id}`;
+        const job = `https://github.com/${repository.owner}/${repository.name}/actions/runs/48449956435/job/${run.id}`;
+        return {
+          id: run.id,
+          name: run.name,
+          node_id: `CR_${run.id}`,
+          head_sha: Option.getOrElse(run.maybeHeadSha, () => ref),
+          external_id: "12fbdbbb-84f4-5ead-a106-66d46d01d519",
+          url: address,
+          html_url: job,
+          details_url: job,
+          status: run.status,
+          conclusion: run.maybeConclusion,
+          started_at: "2026-12-10T01:37:58Z",
+          completed_at: run.status === "completed" ? Option.some("2026-12-10T01:38:58Z") : Option.none(),
+          output: { title: run.maybeTitle, summary: run.maybeSummary, text: Option.none(), annotations_count: 0, annotations_url: `${address}/annotations` },
+          check_suite: { id: 130975699518 },
+          app: {
+            id: 15368,
+            slug: "github-actions",
+            node_id: "MDM6QXBwMTUzNjg=",
+            name: "GitHub Actions",
+            owner: { login: "github", id: 9919, type: "Organization" },
+          },
+          pull_requests: [],
+          deployment: Option.none(),
+        };
+      }),
+    });
     if (query.has("page", "1")) this.afterFirstCheckRunPage(runs);
     return answer;
   }

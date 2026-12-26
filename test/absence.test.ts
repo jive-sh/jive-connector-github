@@ -108,7 +108,11 @@ describe("the sealed credential", () => {
     { name: "no token", granted: '{"token_type":"bearer","scope":"repo,read:org"}', reason: "no token in its answer" },
     { name: "no kind of token", granted: '{"access_token":"a","scope":"repo,read:org"}', reason: "no token in its answer" },
     { name: "another kind of token", granted: '{"access_token":"a","token_type":"mac","scope":"repo,read:org"}', reason: "no token in its answer" },
-    { name: "a reason of GitHub's beside a token", granted: '{"access_token":"a","token_type":"bearer","scope":"repo,read:org","error":"odd"}', reason: "(odd)" },
+    {
+      name: "a reason of GitHub's beside a token",
+      granted: '{"access_token":"a","token_type":"bearer","scope":"repo,read:org","error":"odd"}',
+      reason: "(odd)",
+    },
     { name: "no scope", granted: '{"access_token":"a","token_type":"bearer"}', reason: 'gave the scopes ""' },
     { name: "a token that is null", granted: '{"access_token":null,"token_type":"bearer","scope":"repo,read:org"}', reason: "isn't in the shape" },
   ])("is not made of an answer with $name", async ({ granted, reason }) => {
@@ -202,7 +206,11 @@ describe("the repository's source", () => {
       written: '{"data":{"createCommitOnBranch":null},"errors":[{"type":"STALE_DATA","path":["createCommitOnBranch","commit"]}]}',
       expected: "GitHub refused to append the prepared commit",
     },
-    { name: "an error without a kind or path", written: '{"data":{"createCommitOnBranch":null},"errors":[{}]}', expected: "GitHub refused to append the prepared commit" },
+    {
+      name: "an error without a kind or path",
+      written: '{"data":{"createCommitOnBranch":null},"errors":[{}]}',
+      expected: "GitHub refused to append the prepared commit",
+    },
     { name: "nothing", written: "{}", expected: "GitHub returned no valid commit ID" },
     { name: "no result and no error", written: '{"data":{"createCommitOnBranch":null}}', expected: "GitHub returned no valid commit ID" },
     { name: "a commit that isn't one", written: '{"data":{"createCommitOnBranch":{"commit":{"oid":"x"}}}}', expected: "GitHub returned no valid commit ID" },
@@ -215,7 +223,8 @@ describe("the repository's source", () => {
     replies(REF, "{}");
     const invalid = "The source commit's branch, expected head, title or files are invalid";
     for (const title of ["", " ", "a\nb", "a\u0000b", "a\u007fb", "x".repeat(201)]) expect(await commit(title)).toBe(invalid);
-    for (const path of ["", "a\nb", "a\u001fb", "a\u007fb", "a\\b", "/a", "a//b", "a/../b", ".git/config", "a/.GIT/x"]) expect(await commit("Install", path)).toBe(invalid);
+    for (const path of ["", "a\nb", "a\u001fb", "a\u007fb", "a\\b", "/a", "a//b", "a/../b", ".git/config", "a/.GIT/x"])
+      expect(await commit("Install", path)).toBe(invalid);
     expect(asked).toEqual([]);
   });
 
@@ -254,7 +263,16 @@ describe("an archive's address", () => {
 
 describe("a repository's changes", () => {
   const body = (fields: Readonly<Record<string, unknown>> = {}) =>
-    JSON.stringify({ id: 1000, full_name: "acme/site", name: "site", owner: { login: "acme", id: 84 }, visibility: "public", default_branch: "main", html_url: "u", ...fields });
+    JSON.stringify({
+      id: 1000,
+      full_name: "acme/site",
+      name: "site",
+      owner: { login: "acme", id: 84 },
+      visibility: "public",
+      default_branch: "main",
+      html_url: "u",
+      ...fields,
+    });
   const update = (changes: Parameters<typeof system.resources.repository.update>[0]["changes"]) =>
     outcome(system.resources.repository.update({ ...call(), id: "acme/site", changes }));
 
@@ -285,11 +303,24 @@ describe("a pull request GitHub sends with nulls", () => {
       );
     return outcome(system.resources.pullRequest.get({ ...call(), id: "acme/site/1" }));
   };
-  const resource = { id: "acme/site/1", organization: "acme", repository: "site", number: 1, title: "t", draft: false, headCommit: "s", base: "main", url: "u" };
+  const resource = {
+    id: "acme/site/1",
+    organization: "acme",
+    repository: "site",
+    number: 1,
+    title: "t",
+    draft: false,
+    headCommit: "s",
+    base: "main",
+    url: "u",
+  };
 
   test("whose branch's repository is gone names the branch by its label", async () => {
     expect(await read("null", "null")).toMatchObject({ status: "found", resource: { ...resource, state: "closed", head: "gone:x" } });
-    expect(await read('{"full_name":"Acme/Site"}', '"2026-12-14T10:00:00Z"')).toMatchObject({ status: "found", resource: { ...resource, state: "merged", head: "x" } });
+    expect(await read('{"full_name":"Acme/Site"}', '"2026-12-14T10:00:00Z"')).toMatchObject({
+      status: "found",
+      resource: { ...resource, state: "merged", head: "x" },
+    });
   });
 
   test("is answered with a null body", async () => {
@@ -318,7 +349,9 @@ describe("a site", () => {
     answer = ({ method, path }) => (method === "PUT" ? NO_CONTENT : path.endsWith("/pages") ? site(`${SERVED},"cname":"old.example"`) : ok(head));
     expect(await outcome(system.resources.site.update({ ...holding("job"), changes: {} }))).toMatchObject({ resource: { domain: "old.example" } });
     expect(sent("PUT")).toEqual([]);
-    expect(await outcome(system.resources.site.update({ ...holding("job"), changes: { domain: "new.example" } }))).toMatchObject({ resource: { domain: "new.example" } });
+    expect(await outcome(system.resources.site.update({ ...holding("job"), changes: { domain: "new.example" } }))).toMatchObject({
+      resource: { domain: "new.example" },
+    });
     expect(JSON.stringify(await outcome(system.resources.site.update({ ...holding("job"), changes: withoutDomain })))).toContain('"domain":null');
     expect(sent("PUT")).toEqual(['{"cname":"new.example"}', '{"cname":null}']);
   });
@@ -329,25 +362,39 @@ describe("a site", () => {
     expect(sent("PUT")).toEqual(['{"build_type":"legacy","source":{"branch":"gh-pages","path":"/"}}']);
   });
 
-  test.each(["pages-deploy:", "pages-deploy:1001", "pages-deploy:0:42", "pages-deploy:1001:042", "pages-deploy:1001:42:1", "pages-deploy:1001:42 ", "pages-deploy:a:42", "pages-deploy::42"])(
-    "isn't given to the holder %s, whatever its grant, and GitHub isn't asked",
-    async (holder) => {
-      for (const maybeImmutableIds of [Option.none(), Option.some(["42"])]) {
-        const publication = system.resources.site.publication({ ...holding(holder), maybeImmutableIds, revision: "r" });
-        expect(await outcome(publication)).toContain("immutable ID grant");
-      }
-      expect(asked).toEqual([]);
-    },
-  );
+  test.each([
+    "pages-deploy:",
+    "pages-deploy:1001",
+    "pages-deploy:0:42",
+    "pages-deploy:1001:042",
+    "pages-deploy:1001:42:1",
+    "pages-deploy:1001:42 ",
+    "pages-deploy:a:42",
+    "pages-deploy::42",
+  ])("isn't given to the holder %s, whatever its grant, and GitHub isn't asked", async (holder) => {
+    for (const maybeImmutableIds of [Option.none(), Option.some(["42"])]) {
+      const publication = system.resources.site.publication({ ...holding(holder), maybeImmutableIds, revision: "r" });
+      expect(await outcome(publication)).toContain("immutable ID grant");
+    }
+    expect(asked).toEqual([]);
+  });
 
   test("whose failed build gives no reason says how it ended", async () => {
     answer = ({ path }) => (path.endsWith("/pages/builds") ? ok('[{"status":"errored","commit":"r","error":{"message":null}}]') : site(SERVED));
-    expect(await outcome(system.resources.site.publication({ ...holding("job"), revision: "r" }))).toEqual({ status: "failed", reason: 'its build ended "errored"' });
+    expect(await outcome(system.resources.site.publication({ ...holding("job"), revision: "r" }))).toEqual({
+      status: "failed",
+      reason: 'its build ended "errored"',
+    });
   });
 
   const inSeconds = (seconds: number) => String(Math.ceil(Date.now() / 1000) + seconds);
   test.each([
-    { name: "a limit that ends in an hour", status: 403, headers: () => ({ "x-ratelimit-remaining": "0", "x-ratelimit-reset": inSeconds(3600) }), reason: "try again in" },
+    {
+      name: "a limit that ends in an hour",
+      status: 403,
+      headers: () => ({ "x-ratelimit-remaining": "0", "x-ratelimit-reset": inSeconds(3600) }),
+      reason: "try again in",
+    },
     { name: "a wait of an hour", status: 429, headers: () => ({ "retry-after": "3600" }), reason: "try again in 1h" },
     { name: "a refusal that is no limit", status: 403, headers: () => ({ "x-ratelimit-remaining": "12" }), reason: "HTTP 403: no reason given" },
     { name: "a refusal with no header", status: 403, headers: () => ({}), reason: "HTTP 403: no reason given" },
@@ -378,11 +425,17 @@ describe("the component", () => {
     await t.run(async ({ db }) => {
       const row = { organization: "org", requestId: "r", expiresAt: 9, requested: [] };
       await db.insert("deviceSignIns", { ...row, owner: "a", state: { status: "starting" } });
-      await db.insert("deviceSignIns", { ...row, owner: "b", state: { status: "waiting", userCode: "u", sealed: "s", keyVersion: 1, intervalMs: 5000, pollAt: 7 } });
+      await db.insert("deviceSignIns", {
+        ...row,
+        owner: "b",
+        state: { status: "waiting", userCode: "u", sealed: "s", keyVersion: 1, intervalMs: 5000, pollAt: 7 },
+      });
       await db.insert("deviceSignIns", { ...row, owner: "c", state: { status: "finished", result: { status: "expired" } } });
       await db.insert("deviceSignIns", { ...row, owner: "d", organization: "other", state: { status: "starting" } });
     });
-    const told: ReadonlyArray<{ readonly createdAt: number }> = await t.query(makeFunctionReference<"query">("deviceSignIn:diagnostics"), { organization: "org" });
+    const told: ReadonlyArray<{ readonly createdAt: number }> = await t.query(makeFunctionReference<"query">("deviceSignIn:diagnostics"), {
+      organization: "org",
+    });
     expect(told.map(({ createdAt: _createdAt, ...rest }) => JSON.stringify(rest))).toEqual([
       '{"expiresAt":9,"intervalMs":null,"pollAt":null,"result":"expired","state":"finished"}',
       '{"expiresAt":9,"intervalMs":5000,"pollAt":7,"result":null,"state":"waiting"}',

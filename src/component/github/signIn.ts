@@ -13,17 +13,15 @@ export interface Credential {
   readonly refreshable: boolean;
 }
 
-const ConnectBlob = Schema.fromJsonString(Schema.Union([
-  Schema.Struct({ code: Schema.String, codeVerifier: Schema.String, redirectUri: Schema.String }),
-  Schema.Struct({ deviceCode: Schema.String }),
-]));
+const ConnectBlob = Schema.fromJsonString(
+  Schema.Union([Schema.Struct({ code: Schema.String, codeVerifier: Schema.String, redirectUri: Schema.String }), Schema.Struct({ deviceCode: Schema.String })]),
+);
 
 /**
  * The scopes of a credential sealed before credentials named theirs: jive-connector-git-host-github and
  * jive-connector-static-site-host-github-pages kept a token only with exactly these.
  */
 const SCOPES_BEFORE_THEY_WERE_STORED: ReadonlyArray<string> = ["repo", "read:org"];
-
 
 export const deviceRefusals = {
   pending: "GitHub is waiting for authorization.",
@@ -40,13 +38,15 @@ const deviceErrors = new Map<string, keyof typeof deviceRefusals>([
   ["token_expired", "expired"],
 ]);
 
-const DeviceCode = Schema.fromJsonString(Schema.Struct({
-  device_code: Schema.String,
-  user_code: Schema.String,
-  verification_uri: Schema.String,
-  interval: Schema.Number,
-  expires_in: Schema.Number,
-}));
+const DeviceCode = Schema.fromJsonString(
+  Schema.Struct({
+    device_code: Schema.String,
+    user_code: Schema.String,
+    verification_uri: Schema.String,
+    interval: Schema.Number,
+    expires_in: Schema.Number,
+  }),
+);
 
 export const verificationUrl = "https://github.com/login/device";
 
@@ -57,56 +57,67 @@ export function* startDevice({ scopes }: { readonly scopes: ReadonlyArray<string
   const doing = "starting GitHub authorization";
   if (!succeeded(answer)) return yield* unexpected({ answer, doing });
   const grant = yield* decoded({ schema: DeviceCode, answer, doing });
-  if (grant.verification_uri !== verificationUrl || !/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(grant.user_code)
-    || !/^[A-Za-z0-9_-]{1,128}$/.test(grant.device_code)
-    || !Number.isSafeInteger(grant.interval) || grant.interval < 1 || grant.interval > 900
-    || !Number.isSafeInteger(grant.expires_in) || grant.expires_in < 1 || grant.expires_in > 900) {
+  if (
+    grant.verification_uri !== verificationUrl ||
+    !/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(grant.user_code) ||
+    !/^[A-Za-z0-9_-]{1,128}$/.test(grant.device_code) ||
+    !Number.isSafeInteger(grant.interval) ||
+    grant.interval < 1 ||
+    grant.interval > 900 ||
+    !Number.isSafeInteger(grant.expires_in) ||
+    grant.expires_in < 1 ||
+    grant.expires_in > 900
+  ) {
     return yield* gitHubFailure("GitHub returned an invalid device authorization request.");
   }
   return {
-    userCode: grant.user_code, deviceCode: grant.device_code,
+    userCode: grant.user_code,
+    deviceCode: grant.device_code,
     expiresAt: startedAt + grant.expires_in * 1000,
     intervalMs: grant.interval * 1000,
   };
 }
 
 /** The sealed credential. Organizations hold these bytes, so its keys, their order and its null stay as they are. */
-const StoredToken = Schema.fromJsonString(Schema.Struct({
-  accessToken: Schema.String,
-  refreshToken: Schema.OptionFromNullOr(Schema.String),
-  scopes: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
-}));
+const StoredToken = Schema.fromJsonString(
+  Schema.Struct({
+    accessToken: Schema.String,
+    refreshToken: Schema.OptionFromNullOr(Schema.String),
+    scopes: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
+  }),
+);
 const storedTokenOf = Schema.decodeUnknownOption(StoredToken);
 const blobOf = Schema.encodeSync(StoredToken);
 
 /** GitHub answers 200 for a refused exchange too, with `error` in the body. */
-const TokenAnswer = Schema.fromJsonString(Schema.Struct({
-  access_token: Schema.OptionFromOptionalKey(Schema.String),
-  token_type: Schema.OptionFromOptionalKey(Schema.String),
-  scope: Schema.OptionFromOptionalKey(Schema.String),
-  expires_in: Schema.OptionFromOptionalKey(Schema.Number),
-  refresh_token: Schema.OptionFromOptionalKey(Schema.String),
-  error: Schema.OptionFromOptionalKey(Schema.String),
-}));
+const TokenAnswer = Schema.fromJsonString(
+  Schema.Struct({
+    access_token: Schema.OptionFromOptionalKey(Schema.String),
+    token_type: Schema.OptionFromOptionalKey(Schema.String),
+    scope: Schema.OptionFromOptionalKey(Schema.String),
+    expires_in: Schema.OptionFromOptionalKey(Schema.Number),
+    refresh_token: Schema.OptionFromOptionalKey(Schema.String),
+    error: Schema.OptionFromOptionalKey(Schema.String),
+  }),
+);
 
 const User = Schema.fromJsonString(Schema.Struct({ id: Schema.Number, login: Schema.String }));
 
 const namesOf = (scope: string): ReadonlyArray<string> => scope.split(/[\s,]+/).filter((name) => name !== "" && name !== EXPIRING_TOKEN_SCOPE);
 
 /** The scopes a sealed credential holds. */
-export const scopesOf = (blob: string): ReadonlyArray<string> => pipe(
-  storedTokenOf(blob),
-  Option.match({ onNone: () => [], onSome: ({ scopes }) => Option.getOrElse(scopes, () => SCOPES_BEFORE_THEY_WERE_STORED) }),
-);
+export const scopesOf = (blob: string): ReadonlyArray<string> =>
+  pipe(storedTokenOf(blob), Option.match({ onNone: () => [], onSome: ({ scopes }) => Option.getOrElse(scopes, () => SCOPES_BEFORE_THEY_WERE_STORED) }));
 
 /** The token GitHub's own calls carry, out of a sealed blob. A blob this connector didn't write holds none. */
-export const tokenOf = (blob: string): GitHubToken => pipe(
-  storedTokenOf(blob),
-  Option.match({
-    onNone: (): GitHubToken => ({ accessToken: "", maybeRefreshToken: Option.none() }),
-    onSome: ({ accessToken, refreshToken }) => ({ accessToken, maybeRefreshToken: refreshToken }),
-  }),
-);
+export const tokenOf = (blob: string): GitHubToken =>
+  pipe(
+    storedTokenOf(blob),
+    Option.match({
+      onNone: (): GitHubToken => ({ accessToken: "", maybeRefreshToken: Option.none() }),
+      onSome: ({ accessToken, refreshToken }) => ({ accessToken, maybeRefreshToken: refreshToken }),
+    }),
+  );
 
 /** Every secret in the token. Never an empty text, which every answer would hold. */
 export const secretsOf = ({ accessToken, maybeRefreshToken }: GitHubToken): ReadonlyArray<string> =>
@@ -127,7 +138,11 @@ type TokenRequest = Data.TaggedEnum<{
 const TokenRequest = Data.taggedEnum<TokenRequest>();
 
 /** Asks the token endpoint, and keeps a token only when it has exactly the scopes asked for. */
-function* askForToken({ request, doing, scopes }: {
+function* askForToken({
+  request,
+  doing,
+  scopes,
+}: {
   readonly request: TokenRequest;
   readonly doing: string;
   readonly scopes: ReadonlyArray<string>;
@@ -135,12 +150,11 @@ function* askForToken({ request, doing, scopes }: {
   const http = yield* GitHubHttp;
   // Measured before the request, so the expiry is never later than GitHub's.
   const askedAt = Date.now();
-  const answer = yield* (request._tag === "DeviceCode" ? http.deviceToken(request.deviceCode) : http.oauthToken(request.form));
+  const answer = yield* request._tag === "DeviceCode" ? http.deviceToken(request.deviceCode) : http.oauthToken(request.form);
   if (!succeeded(answer)) return yield* gitHubFailure(`${doing}: GitHub answered ${answer.status}`);
   const body = yield* decoded({ schema: TokenAnswer, answer, doing });
-  const maybeDeviceRefusal = request._tag === "DeviceCode"
-    ? Option.flatMap(body.error, (error) => Option.fromUndefinedOr(deviceErrors.get(error)))
-    : Option.none();
+  const maybeDeviceRefusal =
+    request._tag === "DeviceCode" ? Option.flatMap(body.error, (error) => Option.fromUndefinedOr(deviceErrors.get(error))) : Option.none();
   if (Option.isSome(maybeDeviceRefusal)) {
     return yield* new GitHubFailure({ message: deviceRefusals[maybeDeviceRefusal.value], maybeCode: maybeDeviceRefusal, signInExpired: false });
   }
@@ -167,18 +181,21 @@ function* askForToken({ request, doing, scopes }: {
   };
 }
 
-export function* exchange({ blob, scopes }: { readonly blob: string; readonly scopes: ReadonlyArray<string> }): Effect.fn.Return<
-  { readonly credential: Credential; readonly account: { readonly id: string; readonly name: string } },
-  GitHubFailure,
-  GitHubHttp
-> {
+export function* exchange({
+  blob,
+  scopes,
+}: {
+  readonly blob: string;
+  readonly scopes: ReadonlyArray<string>;
+}): Effect.fn.Return<{ readonly credential: Credential; readonly account: { readonly id: string; readonly name: string } }, GitHubFailure, GitHubHttp> {
   const doing = "connecting GitHub";
   const maybeBrought = Schema.decodeUnknownOption(ConnectBlob)(blob);
   if (Option.isNone(maybeBrought)) return yield* gitHubFailure(`${doing}: what the connect code brought isn't a GitHub sign-in`);
   const brought = maybeBrought.value;
-  const request = "deviceCode" in brought
-    ? TokenRequest.DeviceCode({ deviceCode: brought.deviceCode })
-    : TokenRequest.Form({ form: { code: brought.code, code_verifier: brought.codeVerifier, redirect_uri: brought.redirectUri } });
+  const request =
+    "deviceCode" in brought
+      ? TokenRequest.DeviceCode({ deviceCode: brought.deviceCode })
+      : TokenRequest.Form({ form: { code: brought.code, code_verifier: brought.codeVerifier, redirect_uri: brought.redirectUri } });
   const { token, credential } = yield* askForToken({ request, doing, scopes });
   const http = yield* GitHubHttp;
   const account = yield* pipe(

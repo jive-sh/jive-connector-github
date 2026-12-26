@@ -136,7 +136,8 @@ export function sitePath(name: string): { readonly path: string } | { readonly r
   const segments = path.split("/");
   if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) return { reason: `"${path}" doesn't stay inside the site` };
   if (segments.some((segment) => segment.toLowerCase() === ".git" || /^git~\d+$/i.test(segment))) return { reason: `"${path}" is git's own` };
-  if (Option.exists(Arr.head(segments), (first) => first.toLowerCase() === ".github")) return { reason: `"${path}" is under .github, which GitHub reads as the repository's own settings and workflows` };
+  if (Option.exists(Arr.head(segments), (first) => first.toLowerCase() === ".github"))
+    return { reason: `"${path}" is under .github, which GitHub reads as the repository's own settings and workflows` };
   return { path };
 }
 
@@ -172,7 +173,9 @@ export async function* siteFiles(compressed: ReadableStream<Uint8Array>): AsyncG
   const pull: Pull = async <T>(read: () => Promise<T>): Promise<T> => {
     let settled = false;
     const pending = read();
-    const markSettled = (): void => { settled = true; };
+    const markSettled = (): void => {
+      settled = true;
+    };
     pending.then(markSettled, markSettled);
     await Promise.resolve();
     while (!settled && !writerClosed) {

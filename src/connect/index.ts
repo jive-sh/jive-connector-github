@@ -14,10 +14,17 @@ const REDIRECT_URI = "http://127.0.0.1:51739/callback";
 
 const failed = (reason: string): ConnectFailed => ({ _tag: "ConnectFailed", reason });
 
-const toBase64Url = (bytes: Uint8Array): string => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+const toBase64Url = (bytes: Uint8Array): string =>
+  btoa(String.fromCharCode(...bytes))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replaceAll("=", "");
 
 const sha256 = (text: string): Effect.Effect<Uint8Array> =>
-  Effect.map(Effect.promise(() => crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))), (digest) => new Uint8Array(digest));
+  Effect.map(
+    Effect.promise(() => crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))),
+    (digest) => new Uint8Array(digest),
+  );
 
 /**
  * Signs in to GitHub as the GitHub CLI's OAuth app. GitHub's page asks the person, and nothing here answers for them.
@@ -28,7 +35,8 @@ const sha256 = (text: string): Effect.Effect<Uint8Array> =>
  * first exists there. The code is useless to anything that sees it without the verifier.
  */
 function* signIn(host: ConnectHost, requested: ReadonlyArray<RequestedResource>): Effect.fn.Return<string, ConnectFailed> {
-  if (host.kind !== "extension") return yield* Effect.fail(failed("GitHub is connected from the Jive extension, which can read the address GitHub sends the browser back to"));
+  if (host.kind !== "extension")
+    return yield* Effect.fail(failed("GitHub is connected from the Jive extension, which can read the address GitHub sends the browser back to"));
   const credential = credentialFor({ requested });
   if (credential.status === "refused") return yield* Effect.fail(failed(credential.reason));
   const state = yield* host.random();
@@ -46,7 +54,8 @@ function* signIn(host: ConnectHost, requested: ReadonlyArray<RequestedResource>)
     code_challenge_method: "S256",
     prompt: "select_account",
     allow_signup: "false",
-  })) address.searchParams.set(name, value);
+  }))
+    address.searchParams.set(name, value);
 
   const page = yield* host.open(address.href);
   const answer = yield* page.redirectTo((url) => `${url.origin}${url.pathname}` === REDIRECT_URI);
@@ -54,7 +63,9 @@ function* signIn(host: ConnectHost, requested: ReadonlyArray<RequestedResource>)
   if (!Option.contains(parameter("state"), state)) return yield* Effect.fail(failed("the answer isn't for this sign-in, so it wasn't used"));
   const maybeRefusal = parameter("error");
   if (Option.isSome(maybeRefusal)) {
-    return yield* Effect.fail(failed(maybeRefusal.value === "access_denied" ? "the sign-in was declined on GitHub's page" : `GitHub refused the sign-in (${maybeRefusal.value})`));
+    return yield* Effect.fail(
+      failed(maybeRefusal.value === "access_denied" ? "the sign-in was declined on GitHub's page" : `GitHub refused the sign-in (${maybeRefusal.value})`),
+    );
   }
   const maybeCode = Option.filter(parameter("code"), (code) => code !== "");
   if (Option.isNone(maybeCode)) return yield* Effect.fail(failed("GitHub sent no code back"));
@@ -64,7 +75,10 @@ function* signIn(host: ConnectHost, requested: ReadonlyArray<RequestedResource>)
 export const connect = {
   hosts: ["extension"],
   run: (host: ConnectHost, requested = EVERY_RESOURCE_TYPE) =>
-    Effect.map(Effect.gen(() => signIn(host, requested)), (blob) => ({ blob, maybeExpiresAt: Option.none(), refreshable: false })),
+    Effect.map(
+      Effect.gen(() => signIn(host, requested)),
+      (blob) => ({ blob, maybeExpiresAt: Option.none(), refreshable: false }),
+    ),
 } satisfies Connect;
 
 export default connect;

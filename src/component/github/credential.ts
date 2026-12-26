@@ -54,8 +54,7 @@ export const LEGACY_RESOURCE_TYPES: ReadonlyArray<RequestedResource> = [
 const ordered = (scopes: ReadonlySet<Scope>): ReadonlyArray<Scope> => SCOPE_ORDER.filter((scope) => scopes.has(scope));
 
 export type CredentialRequest =
-  | { readonly status: "requested"; readonly scopes: ReadonlyArray<Scope>; readonly warning: string }
-  | { readonly status: "refused"; readonly reason: string };
+  { readonly status: "requested"; readonly scopes: ReadonlyArray<Scope>; readonly warning: string } | { readonly status: "refused"; readonly reason: string };
 
 /** The scopes a sign-in asks GitHub for so that the credential covers `requested`, and nothing more. */
 export const credentialFor = ({ requested }: { readonly requested: ReadonlyArray<RequestedResource> }): CredentialRequest => {

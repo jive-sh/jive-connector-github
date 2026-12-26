@@ -21,7 +21,8 @@ export const empty = (status: number, headers: Readonly<Record<string, string>> 
   new Response(new ReadableStream({ start: (stream) => stream.close() }), { status, headers });
 
 /** A request's JSON body in the shape its endpoint takes, or a failure that names what is wrong with it. */
-export const bodyOf = <S extends Schema.ConstraintDecoder<unknown>>(schema: S, text: string): S["Type"] => Schema.decodeUnknownSync(Schema.fromJsonString(schema))(text);
+export const bodyOf = <S extends Schema.ConstraintDecoder<unknown>>(schema: S, text: string): S["Type"] =>
+  Schema.decodeUnknownSync(Schema.fromJsonString(schema))(text);
 
 /** The segments of a path, each unescaped, to route a request by. */
 export interface Segments {

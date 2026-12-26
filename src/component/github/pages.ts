@@ -12,7 +12,13 @@ export const MOST_PAGES = 50;
  * Every item of a listing, filtered by `query` where GitHub takes filters, `{}` for all. One longer than the limit fails rather than
  * answering part of it as if it were all.
  */
-export function* pages<Item, S extends Schema.ConstraintDecoder<unknown> & { readonly Type: ReadonlyArray<Item> }>({ token, path, query, schema, doing }: {
+export function* pages<Item, S extends Schema.ConstraintDecoder<unknown> & { readonly Type: ReadonlyArray<Item> }>({
+  token,
+  path,
+  query,
+  schema,
+  doing,
+}: {
   readonly token: GitHubToken;
   readonly path: ReadonlyArray<string>;
   readonly query: Readonly<Record<string, string>>;

@@ -22,14 +22,20 @@ function* repositoryOf(id: string): Effect.fn.Return<Repository, GitHubFailure> 
 type SiteResource = Infer<typeof staticSiteHost.resourceTypes.site.resource>;
 
 /** A site as a caller reads it: null for a domain or a revision it doesn't have. */
-const encodeSite = Schema.encodeSync(Schema.Struct({
-  id: Schema.String,
-  url: Schema.String,
-  domain: Schema.OptionFromNullOr(Schema.String),
-  revision: Schema.OptionFromNullOr(Schema.String),
-}));
+const encodeSite = Schema.encodeSync(
+  Schema.Struct({
+    id: Schema.String,
+    url: Schema.String,
+    domain: Schema.OptionFromNullOr(Schema.String),
+    revision: Schema.OptionFromNullOr(Schema.String),
+  }),
+);
 
-function* resourceOf(input: { readonly github: GitHub; readonly repository: Repository; readonly site: PagesSite }): Effect.fn.Return<SiteResource, GitHubFailure> {
+function* resourceOf(input: {
+  readonly github: GitHub;
+  readonly repository: Repository;
+  readonly site: PagesSite;
+}): Effect.fn.Return<SiteResource, GitHubFailure> {
   const { github, repository, site } = input;
   const maybeHead = yield* github.branchHead({ repository, branch: PUBLISHING_BRANCH });
   return encodeSite({ id: repositoryName(repository), url: site.url, domain: site.maybeDomain, revision: maybeHead });
@@ -48,7 +54,11 @@ function* ensureBranch(input: { readonly github: GitHub; readonly repository: Re
 type EnsuredSite = { readonly status: "ready"; readonly resource: SiteResource } | { readonly status: "refused"; readonly reason: string };
 
 /** Makes sure the repository's site is served from the publishing branch, changing only what is wrong. */
-function* ensureSite(input: { readonly github: GitHub; readonly repository: Repository; readonly maybeDomain: Option.Option<string> }): Effect.fn.Return<EnsuredSite, GitHubFailure> {
+function* ensureSite(input: {
+  readonly github: GitHub;
+  readonly repository: Repository;
+  readonly maybeDomain: Option.Option<string>;
+}): Effect.fn.Return<EnsuredSite, GitHubFailure> {
   const { github, repository, maybeDomain } = input;
   const maybeExisting = yield* github.site(repository);
   if (Option.isNone(maybeExisting)) {
@@ -70,10 +80,11 @@ function* ensureSite(input: { readonly github: GitHub; readonly repository: Repo
 const PAGES_DEPLOY = "pages-deploy:";
 
 /** GitHub's own numbers in the holder of the organization's verified Pages route, or none when it isn't written as one. */
-const pagesDeployOf = (holder: string): Option.Option<Pick<OwnedRepository, "ownerId" | "repositoryId">> => pipe(
-  Option.fromNullOr(/^pages-deploy:([1-9][0-9]*):([1-9][0-9]*)$/.exec(holder)),
-  Option.flatMap((found) => Option.all({ ownerId: Arr.get(found, 1), repositoryId: Arr.get(found, 2) })),
-);
+const pagesDeployOf = (holder: string): Option.Option<Pick<OwnedRepository, "ownerId" | "repositoryId">> =>
+  pipe(
+    Option.fromNullOr(/^pages-deploy:([1-9][0-9]*):([1-9][0-9]*)$/.exec(holder)),
+    Option.flatMap((found) => Option.all({ ownerId: Arr.get(found, 1), repositoryId: Arr.get(found, 2) })),
+  );
 
 /**
  * GitHub Pages as a static site host. A GitHub connector's component gives it the connection's token on each call,
@@ -81,20 +92,30 @@ const pagesDeployOf = (holder: string): Option.Option<Pick<OwnedRepository, "own
  */
 export function githubPagesSites(addresses: () => GitHubAddresses): GitHubPagesSites {
   type Operation<A> = (dependencies: { readonly github: GitHub; readonly client: HttpClient.HttpClient }) => Effect.fn.Return<A, GitHubFailure>;
-  const run = <A>(input: { readonly token: GitHubToken; readonly maybeOwnedRepository: Option.Option<OwnedRepository>; readonly operation: Operation<A> }): Effect.Effect<A, SystemError> => {
+  const run = <A>(input: {
+    readonly token: GitHubToken;
+    readonly maybeOwnedRepository: Option.Option<OwnedRepository>;
+    readonly operation: Operation<A>;
+  }): Effect.Effect<A, SystemError> => {
     const { api } = addresses();
     if (!mayReceiveToken(api)) return Effect.fail(gitHubFailure("GitHub's address isn't HTTPS, so nothing was sent"));
     const fetchClient = Option.isNone(input.maybeOwnedRepository)
       ? FetchHttpClient.layer
       : FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.RequestInit, { redirect: "manual" })));
-    return ofConnection(pipe(
-      HttpClient.HttpClient,
-      Effect.flatMap((client) => Effect.gen(() => input.operation({
-        client,
-        github: new GitHub(client, { apiUrl: api, accessToken: input.token.accessToken, maybeOwnedRepository: input.maybeOwnedRepository }),
-      }))),
-      Effect.provide(fetchClient),
-    ));
+    return ofConnection(
+      pipe(
+        HttpClient.HttpClient,
+        Effect.flatMap((client) =>
+          Effect.gen(() =>
+            input.operation({
+              client,
+              github: new GitHub(client, { apiUrl: api, accessToken: input.token.accessToken, maybeOwnedRepository: input.maybeOwnedRepository }),
+            }),
+          ),
+        ),
+        Effect.provide(fetchClient),
+      ),
+    );
   };
   const immutableGrantRefused = () => Effect.fail(gitHubFailure("GitHub Pages cannot perform site operations using this immutable ID grant"));
   const runByName = <A>(token: GitHubToken, maybeImmutableIds: Option.Option<ReadonlyArray<string>>, operation: Operation<A>) =>
@@ -104,74 +125,99 @@ export function githubPagesSites(addresses: () => GitHubAddresses): GitHubPagesS
     readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
     readonly id: string;
     readonly holder: string;
-    readonly operation: (dependencies: { readonly github: GitHub; readonly client: HttpClient.HttpClient; readonly repository: Repository }) => Effect.fn.Return<A, GitHubFailure>;
-  }): Effect.Effect<A, SystemError> => Effect.gen(function* () {
-    const repository = yield* repositoryOf(input.id);
-    // This holder and its exact immutable grant are supplied only by the organization's verified Pages route.
-    const operation: Operation<A> = function* (dependencies) {
-      return yield* input.operation({ ...dependencies, repository });
-    };
-    if (!input.holder.startsWith(PAGES_DEPLOY)) return yield* runByName(input.token, input.maybeImmutableIds, operation);
-    const maybeDeploy = Option.filter(pagesDeployOf(input.holder), ({ repositoryId }) =>
-      Option.exists(input.maybeImmutableIds, (pinned) => pinned.length === 1 && pinned.includes(repositoryId)));
-    if (Option.isNone(maybeDeploy)) return yield* immutableGrantRefused();
-    return yield* run({ token: input.token, maybeOwnedRepository: Option.some({ ...repository, ...maybeDeploy.value }), operation });
-  });
+    readonly operation: (dependencies: {
+      readonly github: GitHub;
+      readonly client: HttpClient.HttpClient;
+      readonly repository: Repository;
+    }) => Effect.fn.Return<A, GitHubFailure>;
+  }): Effect.Effect<A, SystemError> =>
+    Effect.gen(function* () {
+      const repository = yield* repositoryOf(input.id);
+      // This holder and its exact immutable grant are supplied only by the organization's verified Pages route.
+      const operation: Operation<A> = function* (dependencies) {
+        return yield* input.operation({ ...dependencies, repository });
+      };
+      if (!input.holder.startsWith(PAGES_DEPLOY)) return yield* runByName(input.token, input.maybeImmutableIds, operation);
+      const maybeDeploy = Option.filter(pagesDeployOf(input.holder), ({ repositoryId }) =>
+        Option.exists(input.maybeImmutableIds, (pinned) => pinned.length === 1 && pinned.includes(repositoryId)),
+      );
+      if (Option.isNone(maybeDeploy)) return yield* immutableGrantRefused();
+      return yield* run({ token: input.token, maybeOwnedRepository: Option.some({ ...repository, ...maybeDeploy.value }), operation });
+    });
   return {
-    create: ({ token, maybeImmutableIds, spec }) => runByName(token, maybeImmutableIds, function* ({ github }) {
-      const repository = yield* repositoryOf(`${spec.repository.owner}/${spec.repository.name}`);
-      return yield* ensureSite({ github, repository, maybeDomain: Option.fromUndefinedOr(spec.domain) });
-    }),
-    get: ({ token, maybeImmutableIds, id }) => runByName(token, maybeImmutableIds, function* ({ github }) {
-      const repository = yield* repositoryOf(id);
-      const maybeSite = yield* github.site(repository);
-      if (Option.isNone(maybeSite)) return { status: "missing" as const };
-      return { status: "found" as const, resource: yield* resourceOf({ github, repository, site: maybeSite.value }) };
-    }),
-    list: ({ token, maybeImmutableIds, parent }) => runByName(token, maybeImmutableIds, function* ({ github }) {
-      const resources: Array<SiteResource> = [];
-      for (const repository of yield* github.repositoriesWithSites(parent.owner)) {
+    create: ({ token, maybeImmutableIds, spec }) =>
+      runByName(token, maybeImmutableIds, function* ({ github }) {
+        const repository = yield* repositoryOf(`${spec.repository.owner}/${spec.repository.name}`);
+        return yield* ensureSite({ github, repository, maybeDomain: Option.fromUndefinedOr(spec.domain) });
+      }),
+    get: ({ token, maybeImmutableIds, id }) =>
+      runByName(token, maybeImmutableIds, function* ({ github }) {
+        const repository = yield* repositoryOf(id);
         const maybeSite = yield* github.site(repository);
-        if (Option.isSome(maybeSite)) resources.push(yield* resourceOf({ github, repository, site: maybeSite.value }));
-      }
-      return resources;
-    }),
-    update: ({ token, maybeImmutableIds, id, changes }) => runByName(token, maybeImmutableIds, function* ({ github }) {
-      const repository = yield* repositoryOf(id);
-      const maybeSite = yield* github.site(repository);
-      if (Option.isNone(maybeSite)) return { status: "missing" as const };
-      const site = maybeSite.value;
-      // A caller that leaves the domain out keeps it, and one that sends null ends it.
-      const maybeChange = pipe(Option.fromUndefinedOr(changes.domain), Option.map((domain) => ({ maybeDomain: Option.fromNullOr(domain) })));
-      if (Option.isNone(maybeChange)) return { status: "ready" as const, resource: yield* resourceOf({ github, repository, site }) };
-      yield* github.changeDomain({ repository, ...maybeChange.value });
-      return { status: "ready" as const, resource: yield* resourceOf({ github, repository, site: { ...site, ...maybeChange.value } }) };
-    }),
-    remove: ({ token, maybeImmutableIds, id }) => runByName(token, maybeImmutableIds, function* ({ github }) {
-      return { status: (yield* github.removeSite(yield* repositoryOf(id))) ? "removed" as const : "missing" as const };
-    }),
-    publish: ({ token, maybeImmutableIds, id, caller, archiveUrl, message }) => runPublication({
-      token, maybeImmutableIds, id, holder: caller.holder,
-      operation: function* ({ github, client, repository }) {
-        const outcome = yield* publishSite({ github, client, repository, archiveUrl, message });
-        // The component answers a failure as a refusal with this reason, which is what a caller reads.
-        return outcome.status === "refused" ? yield* gitHubFailure(outcome.reason) : outcome;
-      },
-    }),
-    publication: ({ token, maybeImmutableIds, id, caller, revision }) => runPublication({
-      token, maybeImmutableIds, id, holder: caller.holder,
-      operation: function* ({ github, repository }) {
-        if (Option.isNone(yield* github.site(repository))) return { status: "missing" as const };
-        const maybeBuild = Arr.findFirst(yield* github.builds(repository), ({ commit }) => commit === revision);
-        // GitHub starts the build of a push in its own time, so a commit it hasn't built yet is one it is about to.
-        if (Option.isNone(maybeBuild)) return { status: "building" as const };
-        const build = maybeBuild.value;
-        switch (build.status) {
-          case "built": return { status: "served" as const };
-          case "errored": return { status: "failed" as const, reason: Option.getOrElse(build.maybeError, () => `its build ended "${build.status}"`) };
-          default: return { status: "building" as const };
+        if (Option.isNone(maybeSite)) return { status: "missing" as const };
+        return { status: "found" as const, resource: yield* resourceOf({ github, repository, site: maybeSite.value }) };
+      }),
+    list: ({ token, maybeImmutableIds, parent }) =>
+      runByName(token, maybeImmutableIds, function* ({ github }) {
+        const resources: Array<SiteResource> = [];
+        for (const repository of yield* github.repositoriesWithSites(parent.owner)) {
+          const maybeSite = yield* github.site(repository);
+          if (Option.isSome(maybeSite)) resources.push(yield* resourceOf({ github, repository, site: maybeSite.value }));
         }
-      },
-    }),
+        return resources;
+      }),
+    update: ({ token, maybeImmutableIds, id, changes }) =>
+      runByName(token, maybeImmutableIds, function* ({ github }) {
+        const repository = yield* repositoryOf(id);
+        const maybeSite = yield* github.site(repository);
+        if (Option.isNone(maybeSite)) return { status: "missing" as const };
+        const site = maybeSite.value;
+        // A caller that leaves the domain out keeps it, and one that sends null ends it.
+        const maybeChange = pipe(
+          Option.fromUndefinedOr(changes.domain),
+          Option.map((domain) => ({ maybeDomain: Option.fromNullOr(domain) })),
+        );
+        if (Option.isNone(maybeChange)) return { status: "ready" as const, resource: yield* resourceOf({ github, repository, site }) };
+        yield* github.changeDomain({ repository, ...maybeChange.value });
+        return { status: "ready" as const, resource: yield* resourceOf({ github, repository, site: { ...site, ...maybeChange.value } }) };
+      }),
+    remove: ({ token, maybeImmutableIds, id }) =>
+      runByName(token, maybeImmutableIds, function* ({ github }) {
+        return { status: (yield* github.removeSite(yield* repositoryOf(id))) ? ("removed" as const) : ("missing" as const) };
+      }),
+    publish: ({ token, maybeImmutableIds, id, caller, archiveUrl, message }) =>
+      runPublication({
+        token,
+        maybeImmutableIds,
+        id,
+        holder: caller.holder,
+        operation: function* ({ github, client, repository }) {
+          const outcome = yield* publishSite({ github, client, repository, archiveUrl, message });
+          // The component answers a failure as a refusal with this reason, which is what a caller reads.
+          return outcome.status === "refused" ? yield* gitHubFailure(outcome.reason) : outcome;
+        },
+      }),
+    publication: ({ token, maybeImmutableIds, id, caller, revision }) =>
+      runPublication({
+        token,
+        maybeImmutableIds,
+        id,
+        holder: caller.holder,
+        operation: function* ({ github, repository }) {
+          if (Option.isNone(yield* github.site(repository))) return { status: "missing" as const };
+          const maybeBuild = Arr.findFirst(yield* github.builds(repository), ({ commit }) => commit === revision);
+          // GitHub starts the build of a push in its own time, so a commit it hasn't built yet is one it is about to.
+          if (Option.isNone(maybeBuild)) return { status: "building" as const };
+          const build = maybeBuild.value;
+          switch (build.status) {
+            case "built":
+              return { status: "served" as const };
+            case "errored":
+              return { status: "failed" as const, reason: Option.getOrElse(build.maybeError, () => `its build ended "${build.status}"`) };
+            default:
+              return { status: "building" as const };
+          }
+        },
+      }),
   };
 }

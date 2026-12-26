@@ -25,26 +25,24 @@ type Pinnable<Input> = Omit<Input, "maybePin"> & Pick<OperationArgs<typeof gitHo
  * token is only ever in memory, and no function answers with it.
  */
 export const gitHubSystem = (addresses: () => GitHubAddresses) => {
-  const run = <A>(step: () => Effect.fn.Return<A, GitHubFailure, GitHubHttp>): Effect.Effect<A, GitHubFailure> => pipe(Effect.gen(step), Effect.provide(Layer.suspend(() => gitHubHttpLayer(addresses()))));
-  const byName = <Input, A>(step: (input: Input) => Effect.fn.Return<A, GitHubFailure, GitHubHttp>) =>
+  const run = <A>(step: () => Effect.fn.Return<A, GitHubFailure, GitHubHttp>): Effect.Effect<A, GitHubFailure> =>
+    pipe(Effect.gen(step), Effect.provide(Layer.suspend(() => gitHubHttpLayer(addresses()))));
+  const byName =
+    <Input, A>(step: (input: Input) => Effect.fn.Return<A, GitHubFailure, GitHubHttp>) =>
     (input: Input & { readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>> }): Effect.Effect<A, SystemError> =>
-      Option.isNone(input.maybeImmutableIds)
-        ? ofConnection(run(() => step(input)))
-        : Effect.fail(gitHubFailure(PIN_UNSUPPORTED));
+      Option.isNone(input.maybeImmutableIds) ? ofConnection(run(() => step(input))) : Effect.fail(gitHubFailure(PIN_UNSUPPORTED));
   return {
     system: githubIdentity.system,
     refusals: signIn.deviceRefusals,
     setupSteps: [],
     startDevice: (input: { readonly scopes: ReadonlyArray<string> }) => run(() => signIn.startDevice(input)),
-    exchange: ({ blob, requested }: {
-      readonly blob: string;
-      readonly requested: ReadonlyArray<RequestedResource>;
-    }) => run(function* () {
-      const asked = credentialFor({ requested });
-      if (asked.status === "refused") return yield* gitHubFailure(asked.reason);
-      const exchanged = yield* signIn.exchange({ blob, scopes: asked.scopes });
-      return { ...exchanged, covers: [...resourceTypesCoveredBy(signIn.scopesOf(exchanged.credential.blob))] };
-    }),
+    exchange: ({ blob, requested }: { readonly blob: string; readonly requested: ReadonlyArray<RequestedResource> }) =>
+      run(function* () {
+        const asked = credentialFor({ requested });
+        if (asked.status === "refused") return yield* gitHubFailure(asked.reason);
+        const exchanged = yield* signIn.exchange({ blob, scopes: asked.scopes });
+        return { ...exchanged, covers: [...resourceTypesCoveredBy(signIn.scopesOf(exchanged.credential.blob))] };
+      }),
     refresh: (input: { readonly blob: string }) => ofConnection(run(() => signIn.refresh(input))),
     end: (input: { readonly token: GitHubToken }) => run(() => signIn.endToken(input.token)),
     secretsOf: (token: GitHubToken): ReadonlyArray<string> => signIn.secretsOf(token),
@@ -70,8 +68,10 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
         list: byName(repositories.list),
         update: byName(repositories.update),
         remove: byName(repositories.remove),
-        archiveLink: (input: Pinnable<Parameters<typeof repositories.archiveLink>[0]>) => ofConnection(run(() => repositories.archiveLink({ ...input, maybePin: Option.fromUndefinedOr(input.pin) }))),
-        checkRuns: (input: Pinnable<Parameters<typeof checkRuns>[0]>) => ofConnection(run(() => checkRuns({ ...input, maybePin: Option.fromUndefinedOr(input.pin) }))),
+        archiveLink: (input: Pinnable<Parameters<typeof repositories.archiveLink>[0]>) =>
+          ofConnection(run(() => repositories.archiveLink({ ...input, maybePin: Option.fromUndefinedOr(input.pin) }))),
+        checkRuns: (input: Pinnable<Parameters<typeof checkRuns>[0]>) =>
+          ofConnection(run(() => checkRuns({ ...input, maybePin: Option.fromUndefinedOr(input.pin) }))),
         sourceWriteAccess: (input: Parameters<typeof sourceWriteAccess>[0]) => ofConnection(run(() => sourceWriteAccess(input))),
         dispatchLockPreparation: (input: Parameters<typeof dispatchLockPreparation>[0]) => ofConnection(run(() => dispatchLockPreparation(input))),
         commitSource: (input: SourceCommit) => ofConnection(run(() => commitSource(input))),

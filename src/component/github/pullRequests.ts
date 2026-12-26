@@ -21,8 +21,16 @@ const GitHubPullRequest = Schema.Struct({
   draft: Schema.Boolean,
   merged_at: Schema.OptionFromNullOr(Schema.String),
   html_url: Schema.String,
-  head: Schema.Struct({ ref: Schema.String, label: Schema.String, sha: Schema.String, repo: Schema.OptionFromNullOr(Schema.Struct({ full_name: Schema.String })) }),
-  base: Schema.Struct({ ref: Schema.String, repo: Schema.Struct({ full_name: Schema.String, name: Schema.String, owner: Schema.Struct({ login: Schema.String }) }) }),
+  head: Schema.Struct({
+    ref: Schema.String,
+    label: Schema.String,
+    sha: Schema.String,
+    repo: Schema.OptionFromNullOr(Schema.Struct({ full_name: Schema.String })),
+  }),
+  base: Schema.Struct({
+    ref: Schema.String,
+    repo: Schema.Struct({ full_name: Schema.String, name: Schema.String, owner: Schema.Struct({ login: Schema.String }) }),
+  }),
 });
 type GitHubPullRequest = typeof GitHubPullRequest.Type;
 const One = Schema.fromJsonString(GitHubPullRequest);
@@ -96,7 +104,12 @@ const hasHead = (repository: RepositoryName, branch: string, pullRequest: GitHub
   isFrom(repositoryId(repository), pullRequest) && pullRequest.head.ref === branch;
 
 /** The repository's open pull requests, only those from its branch `maybeHead` and into `maybeBase` where there is one. */
-function* openOf({ token, repository, maybeHead, maybeBase }: {
+function* openOf({
+  token,
+  repository,
+  maybeHead,
+  maybeBase,
+}: {
   readonly token: GitHubToken;
   readonly repository: RepositoryName;
   readonly maybeHead: Option.Option<string>;
@@ -114,9 +127,13 @@ function* openOf({ token, repository, maybeHead, maybeBase }: {
     schema: Many,
     doing: `listing ${repository.owner}/${repository.name}'s pull requests`,
   });
-  return listed.filter((pullRequest) => isOf(repository, pullRequest) && pullRequest.state === "open"
-    && (Option.isNone(maybeHead) || hasHead(repository, maybeHead.value, pullRequest))
-    && (Option.isNone(maybeBase) || pullRequest.base.ref === maybeBase.value));
+  return listed.filter(
+    (pullRequest) =>
+      isOf(repository, pullRequest) &&
+      pullRequest.state === "open" &&
+      (Option.isNone(maybeHead) || hasHead(repository, maybeHead.value, pullRequest)) &&
+      (Option.isNone(maybeBase) || pullRequest.base.ref === maybeBase.value),
+  );
 }
 
 /** The pull request of exactly this repository and number. A renamed repository's old name is redirected, which isn't it. */
@@ -134,9 +151,16 @@ function* read(token: GitHubToken, { repository, number }: PullRequestName): Eff
  * Opens a pull request from the branch `head` into `base`. One already open between them is answered as it is: it is
  * never changed or opened twice.
  */
-export function* create({ token, spec }: { readonly token: GitHubToken; readonly spec: Infer<Provided["spec"]> }): Effect.fn.Return<Ready | Refused, GitHubFailure, GitHubHttp> {
+export function* create({
+  token,
+  spec,
+}: {
+  readonly token: GitHubToken;
+  readonly spec: Infer<Provided["spec"]>;
+}): Effect.fn.Return<Ready | Refused, GitHubFailure, GitHubHttp> {
   const repository = { owner: spec.organization, name: spec.repository };
-  if (!isOrganizationName(spec.organization) || !isRepositoryName(spec.repository)) return refused(`"${spec.organization}/${spec.repository}" isn't a name GitHub gives a repository`);
+  if (!isOrganizationName(spec.organization) || !isRepositoryName(spec.repository))
+    return refused(`"${spec.organization}/${spec.repository}" isn't a name GitHub gives a repository`);
   for (const branch of [spec.head, spec.base]) {
     if (!isArchiveRef(branch)) return refused(`"${branch}" isn't a branch of ${spec.organization}/${spec.repository}`);
   }
@@ -155,9 +179,12 @@ export function* create({ token, spec }: { readonly token: GitHubToken; readonly
   if (answer.status === 422) {
     // Another call may have opened it since it was looked for; otherwise GitHub says why not (no commits, no branch).
     const maybeOpened = Arr.head(yield* existing());
-    return Option.isSome(maybeOpened) ? { status: "ready", resource: resourceOf(maybeOpened.value) } : refused(`GitHub refused to open the pull request: ${reasonOf(answer)}`);
+    return Option.isSome(maybeOpened)
+      ? { status: "ready", resource: resourceOf(maybeOpened.value) }
+      : refused(`GitHub refused to open the pull request: ${reasonOf(answer)}`);
   }
-  if (answer.status === 403 || isMissing(answer)) return refused(`GitHub refused to open a pull request in ${spec.organization}/${spec.repository}: ${reasonOf(answer)}`);
+  if (answer.status === 403 || isMissing(answer))
+    return refused(`GitHub refused to open a pull request in ${spec.organization}/${spec.repository}: ${reasonOf(answer)}`);
   if (!succeeded(answer)) return yield* unexpected({ answer, doing: "opening the pull request" });
   const opened = yield* decoded({ schema: One, answer, doing: "opening the pull request" });
   if (!isOf(repository, opened) || !hasHead(repository, spec.head, opened) || opened.base.ref !== spec.base) {
@@ -173,7 +200,13 @@ export function* get({ token, id }: NamedPullRequest): Effect.fn.Return<Found | 
   return Option.isNone(maybePullRequest) ? { status: "missing" } : { status: "found", resource: resourceOf(maybePullRequest.value) };
 }
 
-export function* list({ token, parent }: { readonly token: GitHubToken; readonly parent: Infer<Provided["parent"]> }): Effect.fn.Return<ReadonlyArray<PullRequest>, GitHubFailure, GitHubHttp> {
+export function* list({
+  token,
+  parent,
+}: {
+  readonly token: GitHubToken;
+  readonly parent: Infer<Provided["parent"]>;
+}): Effect.fn.Return<ReadonlyArray<PullRequest>, GitHubFailure, GitHubHttp> {
   if (!isOrganizationName(parent.organization) || !isRepositoryName(parent.repository)) {
     return yield* gitHubFailure(`"${parent.organization}/${parent.repository}" isn't a name GitHub gives a repository`);
   }
@@ -184,7 +217,11 @@ export function* list({ token, parent }: { readonly token: GitHubToken; readonly
 }
 
 /** Changes the title or description, or closes or reopens it. Nothing here merges. */
-export function* update({ token, id, changes }: NamedPullRequest & { readonly changes: Infer<Provided["changes"]> }): Effect.fn.Return<Ready | Refused | Missing, GitHubFailure, GitHubHttp> {
+export function* update({
+  token,
+  id,
+  changes,
+}: NamedPullRequest & { readonly changes: Infer<Provided["changes"]> }): Effect.fn.Return<Ready | Refused | Missing, GitHubFailure, GitHubHttp> {
   const maybeName = parsePullRequestId(id);
   if (Option.isNone(maybeName)) return { status: "missing" };
   const name = maybeName.value;
@@ -198,7 +235,12 @@ export function* update({ token, id, changes }: NamedPullRequest & { readonly ch
   });
   if (Record.isEmptyRecord(changed)) return { status: "ready", resource: resourceOf(maybePullRequest.value) };
   const http = yield* GitHubHttp;
-  const answer = yield* http.write({ token, method: "PATCH", path: ["repos", name.repository.owner, name.repository.name, "pulls", name.number], body: changed });
+  const answer = yield* http.write({
+    token,
+    method: "PATCH",
+    path: ["repos", name.repository.owner, name.repository.name, "pulls", name.number],
+    body: changed,
+  });
   if (isMissing(answer)) return { status: "missing" };
   // GitHub answers 422 to reopening a merged pull request, or one whose branch is gone.
   if (answer.status === 403 || answer.status === 422) return refused(`GitHub refused to change the pull request: ${reasonOf(answer)}`);

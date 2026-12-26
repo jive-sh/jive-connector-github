@@ -7,11 +7,13 @@ import { pages } from "./pages";
 
 const WEB = "https://github.com";
 
-const Organization = Schema.fromJsonString(Schema.Struct({
-  login: Schema.String,
-  /** Only in the answer to a member. */
-  plan: Schema.OptionFromOptionalKey(Schema.Struct({ name: Schema.String })),
-}));
+const Organization = Schema.fromJsonString(
+  Schema.Struct({
+    login: Schema.String,
+    /** Only in the answer to a member. */
+    plan: Schema.OptionFromOptionalKey(Schema.Struct({ name: Schema.String })),
+  }),
+);
 const Memberships = Schema.fromJsonString(Schema.Array(Schema.Struct({ login: Schema.String })));
 
 export interface Organization {
@@ -28,7 +30,14 @@ export interface NamedOrganization {
 const organizationOf = (login: string): Organization => ({ id: login.toLowerCase(), name: login, url: `${WEB}/${login}` });
 
 /** The organization and its plan's name, when GitHub shows this account one; none when there is no such organization. */
-export function* found({ token, id }: NamedOrganization): Effect.fn.Return<Option.Option<{ readonly organization: Organization; readonly maybePlan: Option.Option<string> }>, GitHubFailure, GitHubHttp> {
+export function* found({
+  token,
+  id,
+}: NamedOrganization): Effect.fn.Return<
+  Option.Option<{ readonly organization: Organization; readonly maybePlan: Option.Option<string> }>,
+  GitHubFailure,
+  GitHubHttp
+> {
   const doing = "reading the organization";
   if (!isOrganizationName(id)) return Option.none();
   const http = yield* GitHubHttp;
@@ -41,7 +50,13 @@ export function* found({ token, id }: NamedOrganization): Effect.fn.Return<Optio
 }
 
 /** GitHub creates an organization only in a browser, as the person who will own it. */
-export function* create({ token, spec }: { readonly token: GitHubToken; readonly spec: { readonly name: string } }): Effect.fn.Return<
+export function* create({
+  token,
+  spec,
+}: {
+  readonly token: GitHubToken;
+  readonly spec: { readonly name: string };
+}): Effect.fn.Return<
   | { readonly status: "ready"; readonly resource: Organization }
   | { readonly status: "personNeeded"; readonly reason: string; readonly url: string }
   | { readonly status: "refused"; readonly reason: string },
@@ -52,10 +67,16 @@ export function* create({ token, spec }: { readonly token: GitHubToken; readonly
   const maybeFound = yield* found({ token, id: spec.name });
   return Option.isSome(maybeFound)
     ? { status: "ready", resource: maybeFound.value.organization }
-    : { status: "personNeeded", reason: `GitHub creates an organization only in a browser: create ${spec.name} there`, url: `${WEB}/account/organizations/new` };
+    : {
+        status: "personNeeded",
+        reason: `GitHub creates an organization only in a browser: create ${spec.name} there`,
+        url: `${WEB}/account/organizations/new`,
+      };
 }
 
-export function* get(named: NamedOrganization): Effect.fn.Return<{ readonly status: "found"; readonly resource: Organization } | { readonly status: "missing" }, GitHubFailure, GitHubHttp> {
+export function* get(
+  named: NamedOrganization,
+): Effect.fn.Return<{ readonly status: "found"; readonly resource: Organization } | { readonly status: "missing" }, GitHubFailure, GitHubHttp> {
   const maybeFound = yield* found(named);
   return Option.isSome(maybeFound) ? { status: "found", resource: maybeFound.value.organization } : { status: "missing" };
 }
@@ -66,14 +87,26 @@ export function* list({ token }: { readonly token: GitHubToken }): Effect.fn.Ret
 }
 
 /** An organization has nothing to change: `changes` is empty. */
-export function* update(named: NamedOrganization): Effect.fn.Return<{ readonly status: "ready"; readonly resource: Organization } | { readonly status: "missing" }, GitHubFailure, GitHubHttp> {
+export function* update(
+  named: NamedOrganization,
+): Effect.fn.Return<{ readonly status: "ready"; readonly resource: Organization } | { readonly status: "missing" }, GitHubFailure, GitHubHttp> {
   const maybeFound = yield* found(named);
   return Option.isSome(maybeFound) ? { status: "ready", resource: maybeFound.value.organization } : { status: "missing" };
 }
 
-export function* remove(named: NamedOrganization): Effect.fn.Return<{ readonly status: "missing" } | { readonly status: "personNeeded"; readonly reason: string; readonly url: string }, GitHubFailure, GitHubHttp> {
+export function* remove(
+  named: NamedOrganization,
+): Effect.fn.Return<
+  { readonly status: "missing" } | { readonly status: "personNeeded"; readonly reason: string; readonly url: string },
+  GitHubFailure,
+  GitHubHttp
+> {
   const maybeFound = yield* found(named);
   if (Option.isNone(maybeFound)) return { status: "missing" };
   const { name } = maybeFound.value.organization;
-  return { status: "personNeeded", reason: `Jive's sign-in can't delete an organization: delete ${name} in its settings`, url: `${WEB}/organizations/${name}/settings/profile` };
+  return {
+    status: "personNeeded",
+    reason: `Jive's sign-in can't delete an organization: delete ${name} in its settings`,
+    url: `${WEB}/organizations/${name}/settings/profile`,
+  };
 }

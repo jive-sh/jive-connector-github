@@ -9,7 +9,11 @@ const files = { "index.html": "<h1>docs</h1>", ".nojekyll": "", "a/b.js": "x".re
 
 async function archive(): Promise<Uint8Array<ArrayBuffer>> {
   const bytes = new TextEncoder();
-  return new Uint8Array(Bun.gzipSync(await packTar(Object.entries(files).map(([name, text]) => ({ header: { name, size: bytes.encode(text).byteLength }, body: bytes.encode(text) })))));
+  return new Uint8Array(
+    Bun.gzipSync(
+      await packTar(Object.entries(files).map(([name, text]) => ({ header: { name, size: bytes.encode(text).byteLength }, body: bytes.encode(text) }))),
+    ),
+  );
 }
 
 /** The bytes in chunks of `size`, each given only when it is asked for, as a fetch's body does. */
@@ -74,7 +78,9 @@ describe("siteFiles", () => {
 
   test("a refusal doesn't wait for a download whose cancel never finishes", async () => {
     const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
-      pull(controller) { controller.enqueue(new TextEncoder().encode("this is not gzip, whatever else it is")); },
+      pull(controller) {
+        controller.enqueue(new TextEncoder().encode("this is not gzip, whatever else it is"));
+      },
       cancel: () => new Promise(() => {}),
     });
     await expect(read(stream)).rejects.toThrow("isn't gzip");
@@ -84,7 +90,9 @@ describe("siteFiles", () => {
     const maybeDescriptor = Option.fromUndefinedOr(Object.getOwnPropertyDescriptor(WritableStreamDefaultController.prototype, "signal"));
     Object.defineProperty(WritableStreamDefaultController.prototype, "signal", {
       configurable: true,
-      get() { throw new TypeError("WritableStreamDefaultController.prototype.signal is not supported"); },
+      get() {
+        throw new TypeError("WritableStreamDefaultController.prototype.signal is not supported");
+      },
     });
     try {
       const encoder = new TextEncoder();
@@ -97,10 +105,12 @@ describe("siteFiles", () => {
         "tail-2.txt": "c".repeat(800_000),
         "tail-3.txt": "d".repeat(800_000),
       };
-      const tar = await packTar(Object.entries(entries).map(([name, text]) => ({
-        header: { name, size: encoder.encode(text).byteLength },
-        body: encoder.encode(text),
-      })));
+      const tar = await packTar(
+        Object.entries(entries).map(([name, text]) => ({
+          header: { name, size: encoder.encode(text).byteLength },
+          body: encoder.encode(text),
+        })),
+      );
       const bytes = new Uint8Array(Bun.gzipSync(tar));
       const found: Record<string, string> = {};
       for await (const file of siteFiles(inChunks(bytes, 16_384))) {

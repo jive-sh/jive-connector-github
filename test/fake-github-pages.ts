@@ -55,7 +55,9 @@ const ChangedSite = Schema.Struct({
 });
 const NewBlob = Schema.Struct({ content: Schema.String, encoding: Schema.Literals(["base64", "utf-8"]) });
 export const NewTree = Schema.Struct({
-  tree: Schema.Array(Schema.Struct({ path: Schema.String, sha: Schema.OptionFromOptionalKey(Schema.String), content: Schema.OptionFromOptionalKey(Schema.String) })),
+  tree: Schema.Array(
+    Schema.Struct({ path: Schema.String, sha: Schema.OptionFromOptionalKey(Schema.String), content: Schema.OptionFromOptionalKey(Schema.String) }),
+  ),
 });
 const NewCommit = Schema.Struct({ tree: Schema.String, parents: Schema.Array(Schema.String), message: Schema.String });
 const NewRef = Schema.Struct({ ref: Schema.String, sha: Schema.String });
@@ -64,7 +66,8 @@ const MovedRef = Schema.Struct({ sha: Schema.String, force: Schema.Boolean });
 /** What follows `prefix` in `text`, or none when it starts otherwise. */
 const after = (text: string, prefix: string): Option.Option<string> => (text.startsWith(prefix) ? Option.some(text.slice(prefix.length)) : Option.none());
 /** What a map holds for a key the test knows it has. */
-const held = <A>(map: ReadonlyMap<string, A>, key: string): A => Option.getOrThrowWith(Option.fromUndefinedOr(map.get(key)), () => new Error(`the fake has no ${key}`));
+const held = <A>(map: ReadonlyMap<string, A>, key: string): A =>
+  Option.getOrThrowWith(Option.fromUndefinedOr(map.get(key)), () => new Error(`the fake has no ${key}`));
 
 export class FakeGitHub {
   readonly blobs = new Map<string, Uint8Array>();
@@ -107,13 +110,19 @@ export class FakeGitHub {
 
   /** Puts files on a branch as one commit, as someone pushing would. */
   push(input: { readonly branch: string; readonly files: Readonly<Record<string, string | Uint8Array>> }): string {
-    const files = new Map(Object.entries(input.files).map(([path, value]) => {
-      const bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
-      const sha = gitBlobSha(bytes);
-      this.blobs.set(sha, bytes);
-      return [path, sha] as const;
-    }));
-    const commit = this.addCommit({ tree: this.addTree(files), parents: Option.toArray(Option.fromUndefinedOr(this.refs.get(input.branch))), message: "pushed" });
+    const files = new Map(
+      Object.entries(input.files).map(([path, value]) => {
+        const bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
+        const sha = gitBlobSha(bytes);
+        this.blobs.set(sha, bytes);
+        return [path, sha] as const;
+      }),
+    );
+    const commit = this.addCommit({
+      tree: this.addTree(files),
+      parents: Option.toArray(Option.fromUndefinedOr(this.refs.get(input.branch))),
+      message: "pushed",
+    });
     this.refs.set(input.branch, commit);
     return commit;
   }
@@ -131,7 +140,7 @@ export class FakeGitHub {
   }
 
   private addTree(files: ReadonlyMap<string, string>): string {
-    const sha = sha1(JSON.stringify([...files].sort(([left], [right]) => left < right ? -1 : 1)));
+    const sha = sha1(JSON.stringify([...files].sort(([left], [right]) => (left < right ? -1 : 1))));
     this.trees.set(sha, files);
     return sha;
   }
@@ -157,7 +166,10 @@ export class FakeGitHub {
     if (!Option.contains(asked.maybeAuthorization, `Bearer ${this.token}`)) return json({ message: "Bad credentials" }, 401);
     if (path === "repositories/42") return json(this.identity);
     if (path === "orgs/jive-sh/repos") {
-      return json([{ name: "docs", owner: { login: "jive-sh" }, has_pages: Option.isSome(this.maybePages) }, { name: "jive", owner: { login: "jive-sh" }, has_pages: false }]);
+      return json([
+        { name: "docs", owner: { login: "jive-sh" }, has_pages: Option.isSome(this.maybePages) },
+        { name: "jive", owner: { login: "jive-sh" }, has_pages: false },
+      ]);
     }
     const segments = segmentsOf(path);
     if (segments.is(0, "repositories") && segments.is(1, "42")) return this.handleSite(asked, segments.after(2).text);
@@ -168,18 +180,35 @@ export class FakeGitHub {
   private handleSite({ method, body }: Asked, rest: string): Response {
     if (rest === "pages") return this.handlePages(method, body);
     if (rest === "pages/builds") {
-      return json(this.builds.map(({ status, commit, maybeError }) => ({ url: "", pusher: Option.none(), duration: 0, created_at: "", updated_at: "", status, commit, error: { message: maybeError } })));
+      return json(
+        this.builds.map(({ status, commit, maybeError }) => ({
+          url: "",
+          pusher: Option.none(),
+          duration: 0,
+          created_at: "",
+          updated_at: "",
+          status,
+          commit,
+          error: { message: maybeError },
+        })),
+      );
     }
     const maybeRefRead = after(rest, "git/ref/heads/");
     if (Option.isSome(maybeRefRead)) {
       const branch = maybeRefRead.value;
-      return this.refs.has(branch) ? json({ ref: `refs/heads/${branch}`, object: { sha: this.head(branch), type: "commit" } }) : json({ message: "Not Found" }, 404);
+      return this.refs.has(branch)
+        ? json({ ref: `refs/heads/${branch}`, object: { sha: this.head(branch), type: "commit" } })
+        : json({ message: "Not Found" }, 404);
     }
     const maybeCommitRead = after(rest, "git/commits/");
     if (Option.isSome(maybeCommitRead)) return json({ sha: maybeCommitRead.value, tree: { sha: held(this.commits, maybeCommitRead.value).tree } });
     const maybeTreeRead = after(rest, "git/trees/");
     if (Option.isSome(maybeTreeRead)) {
-      return json({ sha: maybeTreeRead.value, truncated: false, tree: [...held(this.trees, maybeTreeRead.value)].map(([file, sha]) => ({ path: file, type: "blob", mode: "100644", sha })) });
+      return json({
+        sha: maybeTreeRead.value,
+        truncated: false,
+        tree: [...held(this.trees, maybeTreeRead.value)].map(([file, sha]) => ({ path: file, type: "blob", mode: "100644", sha })),
+      });
     }
     if (rest === "git/blobs") {
       const { content, encoding } = bodyOf(NewBlob, body);
@@ -250,13 +279,21 @@ export class FakeGitHub {
 
   private moved(input: { readonly branch: string; readonly commit: string }): void {
     this.refs.set(input.branch, input.commit);
-    const isServed = pipe(this.maybePages, Option.flatMap(({ maybeSource }) => maybeSource), Option.exists(({ branch }) => branch === input.branch));
+    const isServed = pipe(
+      this.maybePages,
+      Option.flatMap(({ maybeSource }) => maybeSource),
+      Option.exists(({ branch }) => branch === input.branch),
+    );
     if (isServed) this.builds.unshift({ status: "building", commit: input.commit, maybeError: Option.none() });
   }
 
   private siteAnswer({ maybeBuildType, maybeSource, maybeDomain }: Pages) {
     return {
-      url: "", status: "built", cname: maybeDomain, build_type: maybeBuildType, public: true,
+      url: "",
+      status: "built",
+      cname: maybeDomain,
+      build_type: maybeBuildType,
+      public: true,
       html_url: Option.match(maybeDomain, { onNone: () => "https://jive-sh.github.io/docs/", onSome: (domain) => `https://${domain}/` }),
       ...Option.match(maybeSource, { onNone: () => ({}), onSome: (source) => ({ source }) }),
     };
@@ -267,11 +304,19 @@ export class FakeGitHub {
 export function serveArchive(bytes: Uint8Array<ArrayBuffer>) {
   /** The `Authorization` header of each request, or none when it had none. */
   const authorizations: Array<Option.Option<string>> = [];
-  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request) => {
-    authorizations.push(Option.fromNullOr(request.headers.get("authorization")));
-    return new Response(bytes);
-  } });
-  return { url: `${server.url.origin}/archive`, authorizations, stop: (): void => {
-    server.stop(true).catch(() => {});
-  } };
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: (request) => {
+      authorizations.push(Option.fromNullOr(request.headers.get("authorization")));
+      return new Response(bytes);
+    },
+  });
+  return {
+    url: `${server.url.origin}/archive`,
+    authorizations,
+    stop: (): void => {
+      server.stop(true).catch(() => {});
+    },
+  };
 }

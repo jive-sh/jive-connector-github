@@ -41,7 +41,11 @@ class GitHubHttpImpl implements IGitHubHttp {
   }
 
   /** Sends a request with the connection's token, and says so when GitHub no longer accepts it. */
-  private *api({ token, path, request }: {
+  private *api({
+    token,
+    path,
+    request,
+  }: {
     readonly token: GitHubToken;
     readonly path: ReadonlyArray<string>;
     readonly request: HttpClientRequest.HttpClientRequest;
@@ -74,10 +78,7 @@ class GitHubHttpImpl implements IGitHubHttp {
 
   private *deviceRequest(path: string, form: Readonly<Record<string, string>>): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
     return yield* this.send({
-      request: pipe(
-        HttpClientRequest.post(this.addresses.web + path),
-        HttpClientRequest.bodyUrlParams({ client_id: OAUTH_CLIENT_ID, ...form }),
-      ),
+      request: pipe(HttpClientRequest.post(this.addresses.web + path), HttpClientRequest.bodyUrlParams({ client_id: OAUTH_CLIENT_ID, ...form })),
       named: `POST ${path}`,
     });
   }
@@ -93,15 +94,20 @@ class GitHubHttpImpl implements IGitHubHttp {
     });
   }
 
-  private *send({ request, named }: { readonly request: HttpClientRequest.HttpClientRequest; readonly named: string }): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
+  private *send({
+    request,
+    named,
+  }: {
+    readonly request: HttpClientRequest.HttpClientRequest;
+    readonly named: string;
+  }): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
     if (!mayReceiveToken(this.addresses.api) || !mayReceiveToken(this.addresses.web)) {
       return yield* gitHubFailure("GitHub's address isn't HTTPS, so nothing was sent");
     }
     const exchange = Effect.gen({ self: this }, function* () {
-      const response = yield* this.client.execute(pipe(
-        request,
-        HttpClientRequest.setHeaders({ accept: "application/json", "x-github-api-version": API_VERSION, "user-agent": "jive-connector" }),
-      ));
+      const response = yield* this.client.execute(
+        pipe(request, HttpClientRequest.setHeaders({ accept: "application/json", "x-github-api-version": API_VERSION, "user-agent": "jive-connector" })),
+      );
       return { status: response.status, maybeLocation: Headers.get(response.headers, "location"), text: yield* response.text };
     });
     return yield* pipe(
@@ -113,8 +119,12 @@ class GitHubHttpImpl implements IGitHubHttp {
   }
 }
 
-export const gitHubHttpLayer = (addresses: GitHubAddresses): Layer.Layer<GitHubHttp> => pipe(
-  Layer.effect(GitHubHttp, Effect.map(HttpClient.HttpClient, (client) => new GitHubHttpImpl(client, addresses))),
-  Layer.provide(FetchHttpClient.layer),
-  Layer.provide(Layer.succeed(FetchHttpClient.RequestInit, { redirect: "manual" })),
-);
+export const gitHubHttpLayer = (addresses: GitHubAddresses): Layer.Layer<GitHubHttp> =>
+  pipe(
+    Layer.effect(
+      GitHubHttp,
+      Effect.map(HttpClient.HttpClient, (client) => new GitHubHttpImpl(client, addresses)),
+    ),
+    Layer.provide(FetchHttpClient.layer),
+    Layer.provide(Layer.succeed(FetchHttpClient.RequestInit, { redirect: "manual" })),
+  );

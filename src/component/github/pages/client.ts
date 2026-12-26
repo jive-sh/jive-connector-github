@@ -30,9 +30,7 @@ export interface TreeFile {
 }
 
 /** A file of a new tree: one GitHub already has, by its blob, or text it makes the blob of. */
-export type NewTreeFile =
-  | { readonly path: string; readonly sha: string }
-  | { readonly path: string; readonly content: string };
+export type NewTreeFile = { readonly path: string; readonly sha: string } | { readonly path: string; readonly content: string };
 
 /** The REST API version the response shapes below were read from. */
 const GITHUB_API_VERSION = "2022-11-28";
@@ -105,10 +103,12 @@ function throttleWait(response: HttpClientResponse.HttpClientResponse, answer: A
   const maybeRetryAfter = Option.filter(numberIn("retry-after"), (seconds) => seconds > 0);
   if (Option.isSome(maybeRetryAfter)) return Option.some(Duration.seconds(maybeRetryAfter.value));
   if (Option.contains(Headers.get(response.headers, "x-ratelimit-remaining"), "0")) {
-    return Option.some(Option.match(numberIn("x-ratelimit-reset"), {
-      onNone: () => DEFAULT_THROTTLE_WAIT,
-      onSome: (reset) => Duration.millis(Math.max(reset * 1000 - Date.now(), 1000)),
-    }));
+    return Option.some(
+      Option.match(numberIn("x-ratelimit-reset"), {
+        onNone: () => DEFAULT_THROTTLE_WAIT,
+        onSome: (reset) => Duration.millis(Math.max(reset * 1000 - Date.now(), 1000)),
+      }),
+    );
   }
   return answer.status === 429 || /secondary rate limit|abuse/i.test(reasonOf(answer)) ? Option.some(DEFAULT_THROTTLE_WAIT) : Option.none();
 }
@@ -189,7 +189,10 @@ export class GitHub {
   }
 
   /** Every file of a tree; `complete` is false when GitHub shortened the list, as it does past 100,000 entries or 7 MB. */
-  *treeFiles(input: { readonly repository: Repository; readonly tree: string }): Effect.fn.Return<{ readonly files: ReadonlyArray<TreeFile>; readonly complete: boolean }, GitHubFailure> {
+  *treeFiles(input: {
+    readonly repository: Repository;
+    readonly tree: string;
+  }): Effect.fn.Return<{ readonly files: ReadonlyArray<TreeFile>; readonly complete: boolean }, GitHubFailure> {
     const path = this.path(input.repository, `git/trees/${input.tree}?recursive=1`);
     const tree = yield* this.decode({ answer: yield* this.send(HttpClientRequest.get(path)), path, schema: TreeResponse, expected: 200 });
     return { files: tree.tree.filter(({ type }) => type === "blob").map(({ path: file, sha }) => ({ path: file, sha })), complete: !tree.truncated };
@@ -209,7 +212,12 @@ export class GitHub {
     return (yield* this.decode({ answer, path, schema: Sha, expected: 201 })).sha;
   }
 
-  *createCommit(input: { readonly repository: Repository; readonly message: string; readonly tree: string; readonly maybeParent: Option.Option<string> }): Effect.fn.Return<string, GitHubFailure> {
+  *createCommit(input: {
+    readonly repository: Repository;
+    readonly message: string;
+    readonly tree: string;
+    readonly maybeParent: Option.Option<string>;
+  }): Effect.fn.Return<string, GitHubFailure> {
     const path = this.path(input.repository, "git/commits");
     const parents = Option.match(input.maybeParent, { onNone: () => [], onSome: (parent) => [parent] });
     const answer = yield* this.send(this.withBody(HttpClientRequest.post(path), { message: input.message, tree: input.tree, parents }));
@@ -221,7 +229,12 @@ export class GitHub {
    * branch is now. A branch that doesn't exist yet is made, and refused if it appeared meanwhile. False for either
    * refusal; nothing is overwritten.
    */
-  *moveBranch(input: { readonly repository: Repository; readonly branch: string; readonly commit: string; readonly maybeFrom: Option.Option<string> }): Effect.fn.Return<boolean, GitHubFailure> {
+  *moveBranch(input: {
+    readonly repository: Repository;
+    readonly branch: string;
+    readonly commit: string;
+    readonly maybeFrom: Option.Option<string>;
+  }): Effect.fn.Return<boolean, GitHubFailure> {
     const { repository, branch, commit } = input;
     const request = Option.match(input.maybeFrom, {
       onNone: () => this.withBody(HttpClientRequest.post(this.path(repository, "git/refs")), { ref: `refs/heads/${branch}`, sha: commit }),
@@ -280,7 +293,9 @@ export class GitHub {
       const maybeWait = throttleWait(response, answer);
       if (Option.isNone(maybeWait)) return answer;
       if (retries >= THROTTLED_RETRIES || Duration.toMillis(maybeWait.value) > Duration.toMillis(LONGEST_THROTTLE_WAIT)) {
-        return yield* gitHubFailure(`GitHub is limiting this account's requests (${what}): ${reasonOf(answer)}; try again in ${Duration.format(maybeWait.value)}`);
+        return yield* gitHubFailure(
+          `GitHub is limiting this account's requests (${what}): ${reasonOf(answer)}; try again in ${Duration.format(maybeWait.value)}`,
+        );
       }
       yield* Effect.sleep(maybeWait.value);
     }
@@ -291,19 +306,29 @@ export class GitHub {
     const path = `repositories/${owned.repositoryId}`;
     const { answer } = yield* this.request(HttpClientRequest.get(path));
     const repository = yield* this.decode({ answer, path, schema: RepositoryIdentity, expected: 200 });
-    if (String(repository.id) !== owned.repositoryId || String(repository.owner.id) !== owned.ownerId ||
-      repository.owner.login.toLowerCase() !== owned.owner || repository.name.toLowerCase() !== owned.name) {
+    if (
+      String(repository.id) !== owned.repositoryId ||
+      String(repository.owner.id) !== owned.ownerId ||
+      repository.owner.login.toLowerCase() !== owned.owner ||
+      repository.name.toLowerCase() !== owned.name
+    ) {
       return yield* gitHubFailure("GitHub's repository or owner no longer matches the verified Pages deploy");
     }
   }
 
-  private *request(request: HttpClientRequest.HttpClientRequest): Effect.fn.Return<{ readonly response: HttpClientResponse.HttpClientResponse; readonly answer: Answer }, GitHubFailure> {
+  private *request(
+    request: HttpClientRequest.HttpClientRequest,
+  ): Effect.fn.Return<{ readonly response: HttpClientResponse.HttpClientResponse; readonly answer: Answer }, GitHubFailure> {
     const what = `${request.method} ${request.url}`;
     const authorized = pipe(
       request,
       HttpClientRequest.prependUrl(`${this.input.apiUrl}/`),
       HttpClientRequest.bearerToken(this.input.accessToken),
-      HttpClientRequest.setHeaders({ accept: "application/vnd.github+json", "x-github-api-version": GITHUB_API_VERSION, "user-agent": "jive-connector-static-site-host-github-pages" }),
+      HttpClientRequest.setHeaders({
+        accept: "application/vnd.github+json",
+        "x-github-api-version": GITHUB_API_VERSION,
+        "user-agent": "jive-connector-static-site-host-github-pages",
+      }),
     );
     const response = yield* pipe(
       this.client.execute(authorized),
@@ -311,7 +336,10 @@ export class GitHub {
       Effect.mapError((error) => gitHubFailure(`GitHub can't be reached (${what}): ${error.reason._tag}`)),
     );
     if (response.status === SIGN_IN_REFUSED_STATUS) return yield* refusedToken(what);
-    const text = yield* pipe(response.text, Effect.mapError(() => gitHubFailure(`GitHub's answer to ${what} ended early`)));
+    const text = yield* pipe(
+      response.text,
+      Effect.mapError(() => gitHubFailure(`GitHub's answer to ${what} ended early`)),
+    );
     return { response, answer: { status: response.status, text } };
   }
 

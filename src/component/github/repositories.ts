@@ -55,7 +55,7 @@ export interface NamedRepository {
 const refused = (reason: string): Refused => ({ status: "refused", reason });
 
 /** Everything that isn't public is private to a caller: nothing treats an internal repository as open. */
-const visibilityOf = (repository: GitHubRepository): "public" | "private" => repository.visibility === "public" ? "public" : "private";
+const visibilityOf = (repository: GitHubRepository): "public" | "private" => (repository.visibility === "public" ? "public" : "private");
 
 /** Whether an organization is on the free plan, as one that doesn't show its plan is taken to be. */
 const isFree = (maybePlan: Option.Option<string>): boolean => Option.getOrElse(maybePlan, () => "free") === "free";
@@ -107,7 +107,11 @@ function* finished(token: GitHubToken, repository: GitHubRepository): Effect.fn.
 }
 
 /** Gives the first commit's branch the name the spec asks for. The organization's own setting names it. */
-function* nameDefaultBranch(token: GitHubToken, repository: GitHubRepository, branch: string): Effect.fn.Return<Option.Option<Refused>, GitHubFailure, GitHubHttp> {
+function* nameDefaultBranch(
+  token: GitHubToken,
+  repository: GitHubRepository,
+  branch: string,
+): Effect.fn.Return<Option.Option<Refused>, GitHubFailure, GitHubHttp> {
   if (repository.default_branch === branch) return Option.none();
   const http = yield* GitHubHttp;
   const answer = yield* http.write({
@@ -123,14 +127,22 @@ function* nameDefaultBranch(token: GitHubToken, repository: GitHubRepository, br
  * Creates the repository with its default branch protected. One that already exists is never overwritten: it is
  * answered when it is what the spec asks for, after finishing the protection a call that stopped halfway left undone.
  */
-export function* create({ token, spec }: { readonly token: GitHubToken; readonly spec: Infer<Provided["spec"]> }): Effect.fn.Return<Ready | Refused | InProgress, GitHubFailure, GitHubHttp> {
-  if (!isOrganizationName(spec.organization) || !isRepositoryName(spec.name)) return refused(`"${spec.organization}/${spec.name}" isn't a name GitHub gives a repository`);
+export function* create({
+  token,
+  spec,
+}: {
+  readonly token: GitHubToken;
+  readonly spec: Infer<Provided["spec"]>;
+}): Effect.fn.Return<Ready | Refused | InProgress, GitHubFailure, GitHubHttp> {
+  if (!isOrganizationName(spec.organization) || !isRepositoryName(spec.name))
+    return refused(`"${spec.organization}/${spec.name}" isn't a name GitHub gives a repository`);
   if (!isArchiveRef(spec.defaultBranch)) return refused(`"${spec.defaultBranch}" isn't a name for a default branch`);
   const maybeExisting = yield* read(token, { owner: spec.organization, name: spec.name });
   if (Option.isSome(maybeExisting)) {
     const existing = maybeExisting.value;
     if (visibilityOf(existing) !== spec.visibility) return refused(`${existing.full_name} exists and is ${existing.visibility}, not ${spec.visibility}`);
-    if (existing.default_branch !== spec.defaultBranch) return refused(`${existing.full_name} exists and its default branch is ${existing.default_branch}, not ${spec.defaultBranch}`);
+    if (existing.default_branch !== spec.defaultBranch)
+      return refused(`${existing.full_name} exists and its default branch is ${existing.default_branch}, not ${spec.defaultBranch}`);
     return yield* finished(token, existing);
   }
 
@@ -138,7 +150,9 @@ export function* create({ token, spec }: { readonly token: GitHubToken; readonly
   if (Option.isNone(maybeOrganization)) return refused(`GitHub has no organization ${spec.organization} that the connected account can see`);
   // Asked before anything is created, because the sign-in can't delete what it created.
   if (spec.visibility === "private" && isFree(maybeOrganization.value.maybePlan)) {
-    return refused(`GitHub's free plan doesn't protect a private repository's branches, and ${spec.organization} is on it or doesn't show its plan. Nothing was created.`);
+    return refused(
+      `GitHub's free plan doesn't protect a private repository's branches, and ${spec.organization} is on it or doesn't show its plan. Nothing was created.`,
+    );
   }
 
   const http = yield* GitHubHttp;
@@ -163,14 +177,28 @@ export function* create({ token, spec }: { readonly token: GitHubToken; readonly
   return yield* finished(token, { ...created, default_branch: spec.defaultBranch });
 }
 
-export function* get(named: NamedRepository): Effect.fn.Return<{ readonly status: "found"; readonly resource: Repository } | Missing, GitHubFailure, GitHubHttp> {
+export function* get(
+  named: NamedRepository,
+): Effect.fn.Return<{ readonly status: "found"; readonly resource: Repository } | Missing, GitHubFailure, GitHubHttp> {
   const maybeRepository = yield* readByName(named);
   return Option.isNone(maybeRepository) ? { status: "missing" } : { status: "found", resource: yield* resourceOf(named.token, maybeRepository.value) };
 }
 
-export function* list({ token, parent }: { readonly token: GitHubToken; readonly parent: { readonly organization: string } }): Effect.fn.Return<ReadonlyArray<Repository>, GitHubFailure, GitHubHttp> {
+export function* list({
+  token,
+  parent,
+}: {
+  readonly token: GitHubToken;
+  readonly parent: { readonly organization: string };
+}): Effect.fn.Return<ReadonlyArray<Repository>, GitHubFailure, GitHubHttp> {
   if (!isOrganizationName(parent.organization)) return yield* gitHubFailure(`"${parent.organization}" isn't a name GitHub gives an organization`);
-  const repositories = yield* pages({ token, path: ["orgs", parent.organization, "repos"], query: {}, schema: Many, doing: `listing ${parent.organization}'s repositories` });
+  const repositories = yield* pages({
+    token,
+    path: ["orgs", parent.organization, "repos"],
+    query: {},
+    schema: Many,
+    doing: `listing ${parent.organization}'s repositories`,
+  });
   return yield* Effect.forEach(repositories, (repository) => Effect.gen(() => resourceOf(token, repository)), { concurrency: LISTED_AT_ONCE });
 }
 
@@ -178,7 +206,11 @@ export function* list({ token, parent }: { readonly token: GitHubToken; readonly
  * Changes the repository. Protection comes first and the name last, so a call GitHub refuses halfway leaves the
  * repository under the id it was asked by, and no less protected than it was.
  */
-export function* update({ token, id, changes }: NamedRepository & { readonly changes: Infer<Provided["changes"]> }): Effect.fn.Return<Ready | Refused | Missing, GitHubFailure, GitHubHttp> {
+export function* update({
+  token,
+  id,
+  changes,
+}: NamedRepository & { readonly changes: Infer<Provided["changes"]> }): Effect.fn.Return<Ready | Refused | Missing, GitHubFailure, GitHubHttp> {
   const maybeRepository = yield* readByName({ token, id });
   if (Option.isNone(maybeRepository)) return { status: "missing" };
   let repository = maybeRepository.value;
@@ -187,7 +219,10 @@ export function* update({ token, id, changes }: NamedRepository & { readonly cha
   if (Option.isSome(maybeName) && !isRepositoryName(maybeName.value)) return refused(`"${maybeName.value}" isn't a name GitHub gives a repository`);
   if (Option.contains(maybeVisibility, "private") && visibilityOf(repository) === "public") {
     const maybeOrganization = yield* organizations.found({ token, id: repository.owner.login });
-    if (isFree(Option.flatMap(maybeOrganization, ({ maybePlan }) => maybePlan))) return refused(`GitHub's free plan doesn't protect a private repository's branches, so making ${repository.full_name} private would end its protection. Nothing was changed.`);
+    if (isFree(Option.flatMap(maybeOrganization, ({ maybePlan }) => maybePlan)))
+      return refused(
+        `GitHub's free plan doesn't protect a private repository's branches, so making ${repository.full_name} private would end its protection. Nothing was changed.`,
+      );
   }
   if (Option.contains(Option.fromUndefinedOr(changes.protected), true)) {
     const outcome = yield* protect(branchOf(token, repository));
@@ -195,8 +230,12 @@ export function* update({ token, id, changes }: NamedRepository & { readonly cha
   }
   const current = { name: repository.name, visibility: visibilityOf(repository) };
   for (const change of [
-    ...Option.toArray(maybeVisibility).filter((visibility) => visibility !== current.visibility).map((visibility) => ({ visibility })),
-    ...Option.toArray(maybeName).filter((name) => name !== current.name).map((name) => ({ name })),
+    ...Option.toArray(maybeVisibility)
+      .filter((visibility) => visibility !== current.visibility)
+      .map((visibility) => ({ visibility })),
+    ...Option.toArray(maybeName)
+      .filter((name) => name !== current.name)
+      .map((name) => ({ name })),
   ]) {
     const http = yield* GitHubHttp;
     const answer = yield* http.write({ token, method: "PATCH", path: ["repos", repository.owner.login, repository.name], body: change });
@@ -212,32 +251,46 @@ export function* remove(named: NamedRepository): Effect.fn.Return<Missing | Pers
   const maybeRepository = yield* readByName(named);
   if (Option.isNone(maybeRepository)) return { status: "missing" };
   const { full_name } = maybeRepository.value;
-  return { status: "personNeeded", reason: `Jive's sign-in can't delete a repository: delete ${full_name} at the end of its settings page`, url: `${WEB}/${full_name}/settings` };
+  return {
+    status: "personNeeded",
+    reason: `Jive's sign-in can't delete a repository: delete ${full_name} at the end of its settings page`,
+    url: `${WEB}/${full_name}/settings`,
+  };
 }
 
-const ArchiveRepository = Schema.fromJsonString(Schema.Struct({
-  id: Schema.Number,
-  full_name: Schema.String,
-  owner: Schema.Struct({ id: Schema.Number }),
-  private: Schema.Boolean,
-}));
+const ArchiveRepository = Schema.fromJsonString(
+  Schema.Struct({
+    id: Schema.Number,
+    full_name: Schema.String,
+    owner: Schema.Struct({ id: Schema.Number }),
+    private: Schema.Boolean,
+  }),
+);
 const ArchiveCommit = Schema.fromJsonString(Schema.Struct({ sha: Schema.String }));
 const commitSha = /^[0-9a-f]{40}$/;
 
 type ArchiveLink = Infer<Provided["operations"]["archiveLink"]["returns"]>;
 
 /** An archive's address as a caller reads it: null for one that has no end. */
-const encodeLink = Schema.encodeSync(Schema.Struct({
-  status: Schema.Literal("issued"),
-  url: Schema.String,
-  expiresAt: Schema.OptionFromNullOr(Schema.Number),
-}));
+const encodeLink = Schema.encodeSync(
+  Schema.Struct({
+    status: Schema.Literal("issued"),
+    url: Schema.String,
+    expiresAt: Schema.OptionFromNullOr(Schema.Number),
+  }),
+);
 
 /**
  * GitHub's archive redirect, never followed. Pinned reads address GitHub by immutable repository ID and return
  * only the redirect for the verified commit in that repository.
  */
-export function* archiveLink({ token, id, ref, maybePin, maybeImmutableIds }: NamedRepository & {
+export function* archiveLink({
+  token,
+  id,
+  ref,
+  maybePin,
+  maybeImmutableIds,
+}: NamedRepository & {
   readonly ref: string;
   readonly maybePin: Option.Option<RepositoryPin>;
   readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
@@ -254,8 +307,11 @@ export function* archiveLink({ token, id, ref, maybePin, maybeImmutableIds }: Na
     if (Option.isSome(maybeImmutableIds)) return yield* gitHubFailure("An immutable ID grant requires a repository and owner pin");
   } else {
     const pin = maybePin.value;
-    if (!isNumericId(pin.repositoryImmutableId) || !isNumericId(pin.ownerImmutableId) ||
-        !Option.exists(maybeImmutableIds, (pinned) => pinned.includes(pin.repositoryImmutableId))) {
+    if (
+      !isNumericId(pin.repositoryImmutableId) ||
+      !isNumericId(pin.ownerImmutableId) ||
+      !Option.exists(maybeImmutableIds, (pinned) => pinned.includes(pin.repositoryImmutableId))
+    ) {
       return yield* gitHubFailure("The archive pin requires an immutable ID grant on this repository");
     }
     if (!commitSha.test(ref)) return yield* gitHubFailure("A pinned archive requires a full commit SHA");
@@ -264,8 +320,12 @@ export function* archiveLink({ token, id, ref, maybePin, maybeImmutableIds }: Na
     if (isMissing(found)) return { status: "missing" };
     if (!succeeded(found)) return yield* unexpected({ answer: found, doing: "verifying the pinned archive repository" });
     const repository = yield* decoded({ schema: ArchiveRepository, answer: found, doing: "verifying the pinned archive repository" });
-    if (String(repository.id) !== pin.repositoryImmutableId || String(repository.owner.id) !== pin.ownerImmutableId ||
-        repository.full_name.toLowerCase() !== named) return { status: "missing" };
+    if (
+      String(repository.id) !== pin.repositoryImmutableId ||
+      String(repository.owner.id) !== pin.ownerImmutableId ||
+      repository.full_name.toLowerCase() !== named
+    )
+      return { status: "missing" };
     privateArchive = repository.private;
     const resolved = yield* http.read({ token, path: [...path, "commits", ref], query: {} });
     if (isMissing(resolved) || resolved.status === 422) return { status: "missing" };
@@ -284,8 +344,8 @@ export function* archiveLink({ token, id, ref, maybePin, maybeImmutableIds }: Na
   const url = new URL(maybeUrl.value);
   const archiveOf = `/${named}/legacy.tar.gz/`;
   const archivePath = url.pathname.toLowerCase();
-  if (url.protocol !== "https:" || url.host !== ARCHIVE_HOST || url.username || url.password || url.hash ||
-      !archivePath.startsWith(archiveOf)) return { status: "missing" };
+  if (url.protocol !== "https:" || url.host !== ARCHIVE_HOST || url.username || url.password || url.hash || !archivePath.startsWith(archiveOf))
+    return { status: "missing" };
   const ephemeral = url.searchParams.has("token");
   const hasToken = Option.exists(Option.fromNullOr(url.searchParams.get("token")), (downloadToken) => downloadToken !== "");
   if (Option.isSome(maybePin) && (archivePath !== archiveOf + ref || (privateArchive && !hasToken))) return { status: "missing" };

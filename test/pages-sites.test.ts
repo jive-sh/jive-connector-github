@@ -14,14 +14,28 @@ let stops: Array<() => void> = [];
 const id = "jive-sh/docs";
 const site = { "index.html": "<h1>docs</h1>", ".nojekyll": "", "_astro/app.js": "console.log('é')" };
 
-beforeEach(() => { github = new FakeGitHub(); stops = [() => github.stop()]; });
-afterEach(() => { for (const stop of stops) stop(); });
+beforeEach(() => {
+  github = new FakeGitHub();
+  stops = [() => github.stop()];
+});
+afterEach(() => {
+  for (const stop of stops) stop();
+});
 
 const sites = () => githubPagesSites(() => ({ api: github.url, web: github.url }));
 const token = { accessToken: "gho_connection", maybeRefreshToken: Option.none() };
 /** The site's code needs nothing of Convex and decides nothing from who calls, so any use of `ctx` fails the test. */
-const unused = () => { throw new Error("the site's code used Convex"); };
-const call = { token, maybeImmutableIds: Option.none(), connection: "connection", parts: { owner: "jive-sh", name: "docs" }, caller: { holder: "repository:test", organization: "test" }, ctx: { runQuery: unused, runMutation: unused, runAction: unused } };
+const unused = () => {
+  throw new Error("the site's code used Convex");
+};
+const call = {
+  token,
+  maybeImmutableIds: Option.none(),
+  connection: "connection",
+  parts: { owner: "jive-sh", name: "docs" },
+  caller: { holder: "repository:test", organization: "test" },
+  ctx: { runQuery: unused, runMutation: unused, runAction: unused },
+};
 
 type Entry = Parameters<typeof packTar>[0][number];
 const fileOf = (name: string, body: string | Uint8Array): Entry => {
@@ -36,7 +50,12 @@ async function publishBytes(bytes: Uint8Array<ArrayBuffer>, message = "Deploy ji
   stops.push(archive.stop);
   const result = await Effect.runPromise(Effect.result(sites().publish({ ...call, id, archiveUrl: archive.url, message })));
   // The component answers a failure as a refusal with its reason, so both read the same to a caller.
-  return { answer: Result.isSuccess(result) ? result.success : { status: "refused" as const, reason: result.failure._tag === "SignInExpired" ? result.failure._tag : result.failure.message }, archive };
+  return {
+    answer: Result.isSuccess(result)
+      ? result.success
+      : { status: "refused" as const, reason: result.failure._tag === "SignInExpired" ? result.failure._tag : result.failure.message },
+    archive,
+  };
 }
 const publish = async (files: Readonly<Record<string, string | Uint8Array>>) => (await publishBytes(await archiveOf(filesOf(files)))).answer;
 const writes = () => github.requests.filter(({ method }) => method !== "GET");
@@ -114,9 +133,12 @@ describe("verified repository publishing", () => {
     const head = github.push({ branch: "gh-pages", files: { "index.html": "old" } });
     const archive = await scopedArchive();
     // GitHub answers a moved repository's old owner and name with a redirect; its numeric ID would still follow it.
-    github.intercept = ({ method, path }) => method === "PATCH" && path === "repos/jive-sh/docs/git/refs/heads/gh-pages"
-      ? Option.some(Response.json({ message: "Moved Permanently" }, { status: 307, headers: { location: `${github.url}/repositories/42/git/refs/heads/gh-pages` } }))
-      : Option.none();
+    github.intercept = ({ method, path }) =>
+      method === "PATCH" && path === "repos/jive-sh/docs/git/refs/heads/gh-pages"
+        ? Option.some(
+            Response.json({ message: "Moved Permanently" }, { status: 307, headers: { location: `${github.url}/repositories/42/git/refs/heads/gh-pages` } }),
+          )
+        : Option.none();
     await expect(Effect.runPromise(sites().publish({ ...scoped, archiveUrl: archive.url, message: "Deploy docs" }))).rejects.toThrow("HTTP 307");
     expect(github.head("gh-pages")).toBe(head);
     expect(github.requests.some(({ path }) => path.startsWith("repositories/42/git/"))).toBe(false);
@@ -145,7 +167,10 @@ describe("publish", () => {
   test("gives GitHub only the contents it doesn't have", async () => {
     github.pushBuilt({ branch: "gh-pages", files: { ...site, "index.html": "old" }, build: "built" });
     await publish(site);
-    const contents = writes().filter(({ path }) => path.endsWith("git/trees")).flatMap(({ body }) => bodyOf(NewTree, body).tree).filter(({ content }) => Option.isSome(content));
+    const contents = writes()
+      .filter(({ path }) => path.endsWith("git/trees"))
+      .flatMap(({ body }) => bodyOf(NewTree, body).tree)
+      .filter(({ content }) => Option.isSome(content));
     expect(contents).toEqual([{ path: "index.html", sha: Option.none(), content: Option.some("<h1>docs</h1>") }]);
     expect(writes().filter(({ path }) => path.endsWith("git/blobs"))).toEqual([]);
   });
@@ -155,7 +180,11 @@ describe("publish", () => {
     const bom = new Uint8Array([0xef, 0xbb, 0xbf, 0x61, 0x0d, 0x0a]);
     const nul = new Uint8Array([0x61, 0x00, 0x62]);
     expect((await publish({ ...site, "a.png": binary, "bom.txt": bom, "nul.txt": nul })).status).toBe("published");
-    expect(Object.fromEntries(github.treeOf("gh-pages"))).toMatchObject({ "a.png": gitBlobSha(binary), "bom.txt": gitBlobSha(bom), "nul.txt": gitBlobSha(nul) });
+    expect(Object.fromEntries(github.treeOf("gh-pages"))).toMatchObject({
+      "a.png": gitBlobSha(binary),
+      "bom.txt": gitBlobSha(bom),
+      "nul.txt": gitBlobSha(nul),
+    });
   });
 
   test("makes the branch when the repository has none yet", async () => {
@@ -164,7 +193,10 @@ describe("publish", () => {
     expect(github.headCommit("gh-pages").parents).toEqual([]);
   });
 
-  for (const { name, branch } of [{ name: "that already has the branch", branch: true }, { name: "publishing first on a new branch", branch: false }]) {
+  for (const { name, branch } of [
+    { name: "that already has the branch", branch: true },
+    { name: "publishing first on a new branch", branch: false },
+  ]) {
     test(`a concurrent deploy ${name} is refused, and what it published stays`, async () => {
       if (branch) github.push({ branch: "gh-pages", files: { "index.html": "old" } });
       let other = "";
@@ -186,9 +218,17 @@ describe("publish", () => {
 
   const maybeMain = Option.some({ branch: "main", path: "/" });
   for (const { name, pages, reason } of [
-    { name: "GitHub Actions", pages: { ...SERVED, maybeBuildType: Option.some("workflow" as const), maybeSource: maybeMain }, reason: "its Pages source is GitHub Actions" },
+    {
+      name: "GitHub Actions",
+      pages: { ...SERVED, maybeBuildType: Option.some("workflow" as const), maybeSource: maybeMain },
+      reason: "its Pages source is GitHub Actions",
+    },
     { name: "another branch", pages: { ...SERVED, maybeSource: maybeMain }, reason: "its Pages source is the branch main at /" },
-    { name: "another folder", pages: { ...SERVED, maybeSource: Option.some({ branch: "gh-pages", path: "/docs" }) }, reason: "its Pages source is the branch gh-pages at /docs" },
+    {
+      name: "another folder",
+      pages: { ...SERVED, maybeSource: Option.some({ branch: "gh-pages", path: "/docs" }) },
+      reason: "its Pages source is the branch gh-pages at /docs",
+    },
     { name: "no source", pages: { ...SERVED, maybeBuildType: Option.none(), maybeSource: Option.none() }, reason: "its Pages source isn't set" },
   ]) {
     test(`a site served from ${name} is refused before anything is written`, async () => {
@@ -200,8 +240,18 @@ describe("publish", () => {
   }
 
   for (const { name, maybeDomain, files, reason } of [
-    { name: "names a domain the site isn't served at", maybeDomain: Option.none(), files: { ...site, CNAME: "evil.example.com\n" }, reason: "the archive's CNAME names evil.example.com" },
-    { name: "names another domain", maybeDomain: Option.some("docs.jive.sh"), files: { ...site, CNAME: "evil.example.com\n" }, reason: "publishing doesn't change a site's domain" },
+    {
+      name: "names a domain the site isn't served at",
+      maybeDomain: Option.none(),
+      files: { ...site, CNAME: "evil.example.com\n" },
+      reason: "the archive's CNAME names evil.example.com",
+    },
+    {
+      name: "names another domain",
+      maybeDomain: Option.some("docs.jive.sh"),
+      files: { ...site, CNAME: "evil.example.com\n" },
+      reason: "publishing doesn't change a site's domain",
+    },
     { name: "drops the domain", maybeDomain: Option.some("docs.jive.sh"), files: site, reason: "names no domain but the site is served at docs.jive.sh" },
     { name: "has no index.html", maybeDomain: Option.none(), files: { ".nojekyll": "" }, reason: "no index.html at its root" },
     { name: "has no .nojekyll", maybeDomain: Option.none(), files: { "index.html": "" }, reason: "no .nojekyll at its root" },
@@ -259,11 +309,15 @@ describe("publish", () => {
 
   test("GitHub's throttling is waited out, and its refusal is the reason once it isn't", async () => {
     let throttled = 0;
-    const limited = (seconds: string) => Option.some(Response.json({ message: "You have exceeded a secondary rate limit" }, { status: 403, headers: { "retry-after": seconds } }));
-    github.intercept = ({ path }) => path.endsWith("git/commits") && throttled++ === 0 ? limited("1") : Option.none();
+    const limited = (seconds: string) =>
+      Option.some(Response.json({ message: "You have exceeded a secondary rate limit" }, { status: 403, headers: { "retry-after": seconds } }));
+    github.intercept = ({ path }) => (path.endsWith("git/commits") && throttled++ === 0 ? limited("1") : Option.none());
     expect((await publish(site)).status).toBe("published");
-    github.intercept = ({ path }) => path.endsWith("git/commits") ? limited("3600") : Option.none();
-    expect(await publish({ ...site, "new.html": "new" })).toEqual({ status: "refused", reason: expect.stringContaining("GitHub is limiting this account's requests") });
+    github.intercept = ({ path }) => (path.endsWith("git/commits") ? limited("3600") : Option.none());
+    expect(await publish({ ...site, "new.html": "new" })).toEqual({
+      status: "refused",
+      reason: expect.stringContaining("GitHub is limiting this account's requests"),
+    });
   });
 });
 
@@ -286,7 +340,18 @@ describe("the token", () => {
 });
 
 describe("the archive", () => {
-  for (const path of ["../evil", "a/../../evil", "/etc/passwd", ".git/config", "a/.GIT/hooks/x", ".github/workflows/x.yml", ".GitHub/x", "git~1/x", "a\\b", "a\nb"]) {
+  for (const path of [
+    "../evil",
+    "a/../../evil",
+    "/etc/passwd",
+    ".git/config",
+    "a/.GIT/hooks/x",
+    ".github/workflows/x.yml",
+    ".GitHub/x",
+    "git~1/x",
+    "a\\b",
+    "a\nb",
+  ]) {
     test(`a file named ${JSON.stringify(path)} is refused`, async () => {
       expect(sitePath(path)).toHaveProperty("reason");
       const { answer } = await publishBytes(await archiveOf([...filesOf(site), fileOf(path, "x")]));
@@ -344,7 +409,11 @@ describe("the archive", () => {
 
   test("one larger than the largest is refused, without waiting for the rest of its download", async () => {
     const random = () => crypto.getRandomValues(new Uint8Array(65_536));
-    const chunk = (length: number) => { const bytes = new Uint8Array(length); for (let at = 0; at < length; at += 65_536) bytes.set(random().subarray(0, Math.min(65_536, length - at)), at); return bytes; };
+    const chunk = (length: number) => {
+      const bytes = new Uint8Array(length);
+      for (let at = 0; at < length; at += 65_536) bytes.set(random().subarray(0, Math.min(65_536, length - at)), at);
+      return bytes;
+    };
     const { answer } = await publishBytes(await archiveOf([...filesOf(site), ...[0, 1, 2].map((index) => fileOf(`r${index}.bin`, chunk(7.5 * 1024 * 1024)))]));
     expect(answer).toEqual({ status: "refused", reason: expect.stringContaining(`larger than ${LARGEST_ARCHIVE_BYTES}`) });
   }, 60_000);
@@ -414,7 +483,11 @@ describe("create", () => {
     expect(github.head("gh-pages")).toBe(head);
   });
   test("corrects a source that is wrong", async () => {
-    github.maybePages = Option.some({ maybeBuildType: Option.some("workflow"), maybeSource: Option.some({ branch: "main", path: "/" }), maybeDomain: Option.some("docs.jive.sh") });
+    github.maybePages = Option.some({
+      maybeBuildType: Option.some("workflow"),
+      maybeSource: Option.some({ branch: "main", path: "/" }),
+      maybeDomain: Option.some("docs.jive.sh"),
+    });
     github.push({ branch: "gh-pages", files: site });
     expect((await create()).status).toBe("ready");
     expect(github.maybePages).toEqual(Option.some({ ...SERVED, maybeDomain: Option.some("docs.jive.sh") }));
@@ -424,7 +497,9 @@ describe("create", () => {
 describe("get, list, update and remove", () => {
   test("get finds the site, or says it is missing", async () => {
     const head = github.push({ branch: "gh-pages", files: site });
-    expect(JSON.stringify(await Effect.runPromise(sites().get({ ...call, id })))).toBe(`{"status":"found","resource":{"id":"${id}","url":"https://jive-sh.github.io/docs/","domain":null,"revision":"${head}"}}`);
+    expect(JSON.stringify(await Effect.runPromise(sites().get({ ...call, id })))).toBe(
+      `{"status":"found","resource":{"id":"${id}","url":"https://jive-sh.github.io/docs/","domain":null,"revision":"${head}"}}`,
+    );
     github.maybePages = Option.none();
     expect(await Effect.runPromise(sites().get({ ...call, id }))).toEqual({ status: "missing" });
   });

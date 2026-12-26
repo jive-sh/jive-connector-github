@@ -41,8 +41,8 @@ export const repositoryId = ({ owner, name }: RepositoryName): string => `${owne
  * written, and not a path: GitHub answers `tarball/..%2F..%2Fother%2Ftarball%2Fmain` with another repository's address.
  */
 export const isArchiveRef = (ref: string): boolean =>
-  REF_CHARACTERS.test(ref)
-  && ref.split("/").every((part) => part !== "" && !part.startsWith(".") && !part.endsWith(".lock"))
-  && !ref.includes("..")
-  && !/^(refs\/)?pull\//.test(ref)
-  && (FULL_COMMIT.test(ref) || !SHORT_COMMIT.test(ref));
+  REF_CHARACTERS.test(ref) &&
+  ref.split("/").every((part) => part !== "" && !part.startsWith(".") && !part.endsWith(".lock")) &&
+  !ref.includes("..") &&
+  !/^(refs\/)?pull\//.test(ref) &&
+  (FULL_COMMIT.test(ref) || !SHORT_COMMIT.test(ref));
