@@ -1,12 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import { gitHost } from "jive-resource-provider-git-host";
 import { staticSiteHost } from "jive-resource-provider-static-site-host";
+import { githubIdentity } from "../src/client/index";
 import { credentialFor, EVERY_RESOURCE_TYPE, LEGACY_RESOURCE_TYPES, resourceTypesCoveredBy } from "../src/component/github/credential";
 
 const organization = { provider: "git-host", resourceType: "organization" };
 const repository = { provider: "git-host", resourceType: "repository" };
 const pullRequest = { provider: "git-host", resourceType: "pullRequest" };
 const site = { provider: "static-site-host", resourceType: "site" };
+
+test("a sign-in reaches only the owner of the organization's repositories, and asks for no passkey signature", () => {
+  expect(githubIdentity).toMatchObject({ reach: "repositoryOwner", passkeySites: [] });
+});
 
 describe("credentialFor", () => {
   test.each([

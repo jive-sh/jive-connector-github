@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
 import { gitHubSystem } from "../src/component/github/system";
 import { FakeGitHub, SOURCE_HEAD } from "./fake-github";
 
@@ -9,7 +9,7 @@ test("dispatches the pinned organization's caller and returns GitHub's run id", 
     github.add({ owner: "acme", name: "site" });
     const dispatch = gitHubSystem(() => ({ api: github.address, web: github.address })).resources.repository.dispatchLockPreparation;
     const input = { id: "acme/site", branch: "main", expectedHead: SOURCE_HEAD, package: "jive-connector-task-board-jira", version: "0.2.1",
-      token: { accessToken: "good-token", refreshToken: null }, immutableIds: ["1000"], repositoryImmutableId: "1000", ownerImmutableId: "84" };
+      token: { accessToken: "good-token", refreshToken: null }, maybeImmutableIds: Option.some(["1000"]), repositoryImmutableId: "1000", ownerImmutableId: "84" };
     expect(await Effect.runPromise(dispatch({ ...input, ownerImmutableId: "85" }))).toEqual({ status: "missing" });
     expect(await Effect.runPromise(dispatch({ ...input, expectedHead: "c".repeat(40) }))).toEqual({ status: "conflict" });
     expect(github.requests("POST")).toEqual([]);
@@ -28,7 +28,7 @@ test("checks actual write access on the pinned repository without writing", asyn
     github.add({ owner: "acme", name: "site" });
     const probe = gitHubSystem(() => ({ api: github.address, web: github.address })).resources.repository.sourceWriteAccess;
     const input = { id: "acme/site", token: { accessToken: "good-token", refreshToken: null },
-      immutableIds: ["1000"], repositoryImmutableId: "1000", ownerImmutableId: "84" };
+      maybeImmutableIds: Option.some(["1000"]), repositoryImmutableId: "1000", ownerImmutableId: "84" };
     expect(await Effect.runPromise(probe(input))).toEqual({ writable: true });
     expect(await Effect.runPromise(probe({ ...input, ownerImmutableId: "85" }))).toEqual({ writable: false });
     github.sourceWritable = false;

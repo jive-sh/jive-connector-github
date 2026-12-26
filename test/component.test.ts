@@ -16,6 +16,7 @@ const modules = {
   "/convex/organizations.ts": () => import("../src/component/organizations"),
   "/convex/pullRequests.ts": () => import("../src/component/pullRequests"),
   "/convex/repositories.ts": () => import("../src/component/repositories"),
+  "/convex/sites.ts": () => import("../src/component/sites"),
 };
 const ENVIRONMENT = ["CONNECTION_KEY", "GITHUB_API_URL", "GITHUB_WEB_URL"] as const;
 const before = new Map(ENVIRONMENT.map((name) => [name, process.env[name]]));
@@ -605,6 +606,63 @@ describe("the credential", () => {
   test("isn't connected from a code GitHub refuses", async () => {
     const refused = await run("connection:connectShared", { owner: "another-owner", uses: [{ organization: "other", reach: ["acme"] }], requested: EVERY_RESOURCE_TYPE, blob: JSON.stringify({ code: "no", codeVerifier: VERIFIER, redirectUri: REDIRECT }) });
     expect(refused).toMatchObject({ status: "refused" });
+  });
+
+  describe("the account's status", () => {
+    const status = async () => (await t.query(makeFunctionReference<"query">("connection:forOrganization"), { organization: "org" }))[0].status;
+    const read = () => run("repositories:archiveLink", { connection, caller: JOB, id: "acme/site", ref: "main" });
+    const signInAgain = () => run("connection:connectShared", {
+      owner: "owner", uses: [{ organization: "org", reach: ["acme"] }], blob: BROUGHT, requested: EVERY_RESOURCE_TYPE,
+    });
+    const endsSoon = () => t.run(async (ctx) => {
+      for (const one of await ctx.db.query("connections").collect()) await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
+    });
+    beforeEach(async () => {
+      github.add({ owner: "acme", name: "site" });
+      await allow([{ instance: "acme/site", permission: "read" }, { instance: "acme/site", permission: "publish", resourceType: "site" }]);
+    });
+
+    test("is expired once GitHub answers 401 Bad credentials, until the person signs in again", async () => {
+      expect(await status()).toEqual({ _tag: "Connected" });
+      github.tokens.clear();
+      expect(await read()).toMatchObject({ status: "refused", reason: expect.stringContaining("sign in again") });
+      expect(await status()).toEqual({ _tag: "SignInExpired" });
+      expect(await signInAgain()).toMatchObject({ status: "connected", connection });
+      expect(await status()).toEqual({ _tag: "Connected" });
+    });
+
+    test("is expired once GitHub refuses a site call's token", async () => {
+      github.tokens.clear();
+      expect(await run("sites:get", { connection, caller: JOB, id: "acme/site" })).toMatchObject({ status: "refused" });
+      expect(await status()).toEqual({ _tag: "SignInExpired" });
+    });
+
+    test("is expired once GitHub answers a renewal bad_refresh_token", async () => {
+      await endsSoon();
+      github.refreshTokens.clear();
+      expect(await read()).toMatchObject({ status: "refused", reason: expect.stringContaining("sign in again") });
+      expect(await status()).toEqual({ _tag: "SignInExpired" });
+    });
+
+    test.each([
+      { name: "a missing permission", answer: () => Response.json({ message: "Resource not accessible by integration" }, { status: 403 }) },
+      { name: "a lockout after others' bad attempts", answer: () => Response.json({ message: "Maximum number of login attempts exceeded" }, { status: 403 }) },
+      { name: "a rate limit", answer: () => Response.json({ message: "API rate limit exceeded" }, { status: 429, headers: { "retry-after": "3600" } }) },
+      { name: "an outage", answer: () => new Response("Unicorn!", { status: 503 }) },
+    ])("stays connected after $name", async ({ answer }) => {
+      github.everyCall = answer;
+      expect((await read()).status).not.toBe("issued");
+      await run("sites:get", { connection, caller: JOB, id: "acme/site" });
+      expect(await status()).toEqual({ _tag: "Connected" });
+    });
+
+    test("stays connected when GitHub can't be reached, on a call or a renewal", async () => {
+      github.stop();
+      expect(await read()).toMatchObject({ status: "refused" });
+      await endsSoon();
+      expect(await read()).toMatchObject({ status: "refused" });
+      expect(await status()).toEqual({ _tag: "Connected" });
+    });
   });
 
   test("connection.schema describes the git-host and static-site-host providers", async () => {

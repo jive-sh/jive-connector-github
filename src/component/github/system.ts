@@ -1,8 +1,9 @@
-import { Effect, Layer, pipe } from "effect";
+import { Effect, Layer, Option, pipe } from "effect";
+import type { SystemError } from "jive-abstract-connector";
 import { githubIdentity } from "../../identity";
 import { checkRuns } from "./checkRuns";
 import { credentialFor, LEGACY_RESOURCE_TYPES, resourceTypesCoveredBy, type RequestedResource } from "./credential";
-import { GitHubFailure } from "./failure";
+import { GitHubFailure, ofConnection } from "./failure";
 import { gitHubHttpLayer, type GitHubAddresses } from "./http/impl";
 import type { GitHubHttp, GitHubToken } from "./http/interface";
 import * as organizations from "./organizations";
@@ -22,13 +23,14 @@ const PIN_UNSUPPORTED = "This GitHub connector cannot perform resource operation
 export const gitHubSystem = (addresses: () => GitHubAddresses) => {
   const run = <A>(step: () => Effect.fn.Return<A, GitHubFailure, GitHubHttp>): Effect.Effect<A, GitHubFailure> => pipe(Effect.gen(step), Effect.provide(Layer.suspend(() => gitHubHttpLayer(addresses()))));
   const byName = <Input, A>(step: (input: Input) => Effect.fn.Return<A, GitHubFailure, GitHubHttp>) =>
-    (input: Input & { readonly immutableIds: ReadonlyArray<string> | null }): Effect.Effect<A, GitHubFailure> =>
-      input.immutableIds === null
-        ? run(() => step(input))
+    (input: Input & { readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>> }): Effect.Effect<A, SystemError> =>
+      Option.isNone(input.maybeImmutableIds)
+        ? ofConnection(run(() => step(input)))
         : Effect.fail(new GitHubFailure({ message: PIN_UNSUPPORTED }));
   return {
     system: githubIdentity.system,
     refusals: signIn.deviceRefusals,
+    setupSteps: [],
     startDevice: (input: { readonly scopes: ReadonlyArray<string> }) => run(() => signIn.startDevice(input)),
     exchange: ({ blob, requested }: {
       readonly blob: string;
@@ -39,7 +41,7 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
       const exchanged = yield* signIn.exchange({ blob, scopes: asked.scopes });
       return { ...exchanged, covers: [...resourceTypesCoveredBy(signIn.scopesOf(exchanged.credential.blob))] };
     }),
-    refresh: (input: { readonly blob: string }) => run(() => signIn.refresh(input)),
+    refresh: (input: { readonly blob: string }) => ofConnection(run(() => signIn.refresh(input))),
     end: (input: { readonly token: GitHubToken }) => run(() => signIn.endToken(input.token)),
     secretsOf: (token: GitHubToken): ReadonlyArray<string> => signIn.secretsOf(token),
     tokenOf: (blob: string): GitHubToken => signIn.tokenOf(blob),
@@ -64,11 +66,11 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
         list: byName(repositories.list),
         update: byName(repositories.update),
         remove: byName(repositories.remove),
-        archiveLink: (input: Parameters<typeof repositories.archiveLink>[0]) => run(() => repositories.archiveLink(input)),
-        checkRuns: (input: Parameters<typeof checkRuns>[0]) => run(() => checkRuns(input)),
-        sourceWriteAccess: (input: Parameters<typeof sourceWriteAccess>[0]) => run(() => sourceWriteAccess(input)),
-        dispatchLockPreparation: (input: Parameters<typeof dispatchLockPreparation>[0]) => run(() => dispatchLockPreparation(input)),
-        commitSource: (input: SourceCommit) => run(() => commitSource(input)),
+        archiveLink: (input: Parameters<typeof repositories.archiveLink>[0]) => ofConnection(run(() => repositories.archiveLink(input))),
+        checkRuns: (input: Parameters<typeof checkRuns>[0]) => ofConnection(run(() => checkRuns(input))),
+        sourceWriteAccess: (input: Parameters<typeof sourceWriteAccess>[0]) => ofConnection(run(() => sourceWriteAccess(input))),
+        dispatchLockPreparation: (input: Parameters<typeof dispatchLockPreparation>[0]) => ofConnection(run(() => dispatchLockPreparation(input))),
+        commitSource: (input: SourceCommit) => ofConnection(run(() => commitSource(input))),
       },
       pullRequest: {
         create: byName(pullRequests.create),

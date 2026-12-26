@@ -90,6 +90,8 @@ export class FakeGitHub {
   tokens = new Set<string>(["good-token"]);
   refreshTokens = new Set<string>();
   ended: Array<string> = [];
+  /** What GitHub answers every authenticated call with, whatever the call and however good its token. */
+  everyCall: (() => Response) | undefined;
   userBroken = false;
   deviceResult: "authorization_pending" | "slow_down" | "access_denied" | "expired_token" | "approved" = "authorization_pending";
   deviceVerificationUrl = "https://github.com/login/device";
@@ -177,6 +179,7 @@ export class FakeGitHub {
       this.ended.push(token);
       return new Response(null, { status: 204 });
     }
+    if (this.everyCall !== undefined) return this.everyCall();
     if (authorization === null || !this.tokens.has(authorization.replace(/^Bearer /, ""))) return Response.json({ message: "Bad credentials", status: "401" }, { status: 401 });
     if (request.method === "POST" && url.pathname === "/graphql") return this.source(JSON.parse(body));
     if (parts[0] === "repos" && parts[1] && parts[2] && this.find(parts[1], parts[2])) {

@@ -38,7 +38,7 @@ describe("the GitHub sign-in page", () => {
   test("declares the extension redirect flow and the app device flow", () => {
     expect(githubIdentity).toMatchObject({
       system: "github", name: "GitHub", connectHosts: [...connect.hosts, "app"],
-      connect: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
+      signIn: { _tag: "Offered", declaration: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] } },
     });
   });
 

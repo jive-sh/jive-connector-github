@@ -6,7 +6,10 @@ export const githubIdentity = {
   system: "github",
   name: "GitHub",
   connectHosts: ["extension", "app"],
-  connect: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
+  signIn: { _tag: "Offered", declaration: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] } },
+  // GitHub's names are owners' logins, so an organization's sign-in acts only on its own repositories' owner.
+  reach: "repositoryOwner",
+  passkeySites: [],
   pipelineIdentity: {
     issuer: "https://token.actions.githubusercontent.com",
     jwksUrl: "https://token.actions.githubusercontent.com/.well-known/jwks",

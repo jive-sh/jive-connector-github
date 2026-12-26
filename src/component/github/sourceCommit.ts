@@ -62,7 +62,7 @@ interface FileAddition {
 export interface SourceCommit {
   readonly id: string;
   readonly token: GitHubToken;
-  readonly immutableIds: ReadonlyArray<string> | null;
+  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
   readonly repositoryImmutableId: string;
   readonly ownerImmutableId: string;
   readonly branch: string;
@@ -92,13 +92,13 @@ const restHead = Schema.fromJsonString(Schema.Struct({ object: Schema.Struct({ s
 const dispatchedRun = Schema.fromJsonString(Schema.Struct({ workflow_run_id: Schema.Number }));
 
 /** Reads repository access with the same credential that would write the commit. */
-export function* sourceWriteAccess(input: Pick<SourceCommit, "token" | "id" | "immutableIds" | "repositoryImmutableId" | "ownerImmutableId">): Effect.fn.Return<{
+export function* sourceWriteAccess(input: Pick<SourceCommit, "token" | "id" | "maybeImmutableIds" | "repositoryImmutableId" | "ownerImmutableId">): Effect.fn.Return<{
   readonly writable: boolean;
 }, GitHubFailure, GitHubHttp> {
-  const { token, id, immutableIds, repositoryImmutableId, ownerImmutableId } = input;
+  const { token, id, maybeImmutableIds, repositoryImmutableId, ownerImmutableId } = input;
   const named = parseRepositoryId(id);
   if (Option.isNone(named) || !isNumericId(repositoryImmutableId) || !isNumericId(ownerImmutableId) ||
-      !immutableIds?.includes(repositoryImmutableId)) return { writable: false };
+      !Option.exists(maybeImmutableIds, (pinned) => pinned.includes(repositoryImmutableId))) return { writable: false };
   const http = yield* GitHubHttp;
   const answer = yield* http.api({ token, method: "GET", path: ["repos", named.value.owner, named.value.name] });
   if (isMissing(answer) || answer.status === 403) return { writable: false };
@@ -114,10 +114,10 @@ export function* dispatchLockPreparation(input: Omit<SourceCommit, "title" | "fi
   readonly version: string;
 }): Effect.fn.Return<{ readonly status: "dispatched"; readonly runId: string } |
   { readonly status: "conflict" } | { readonly status: "missing" }, GitHubFailure, GitHubHttp> {
-  const { token, id, immutableIds, repositoryImmutableId, ownerImmutableId, expectedHead, branch } = input;
+  const { token, id, maybeImmutableIds, repositoryImmutableId, ownerImmutableId, expectedHead, branch } = input;
   const named = parseRepositoryId(id);
   if (Option.isNone(named) || !isNumericId(repositoryImmutableId) || !isNumericId(ownerImmutableId) ||
-      !immutableIds?.includes(repositoryImmutableId) || !oid.test(expectedHead) || branch !== "main" ||
+      !Option.exists(maybeImmutableIds, (pinned) => pinned.includes(repositoryImmutableId)) || !oid.test(expectedHead) || branch !== "main" ||
       !/^jive-(?:connector|agentic-workflow)-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(input.package) || input.package.length > 214 ||
       !/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$/.test(input.version) || input.version.length > 128) {
     return yield* new GitHubFailure({ message: "Invalid pinned lock preparation dispatch" });
@@ -150,10 +150,10 @@ export function* dispatchLockPreparation(input: Omit<SourceCommit, "title" | "fi
 
 /** Authorizes the numeric repository ID, then appends through that repository's GitHub Ref ID and exact old head. */
 export function* commitSource(input: SourceCommit): Effect.fn.Return<Answer, GitHubFailure, GitHubHttp> {
-  const { token, id, immutableIds, repositoryImmutableId, ownerImmutableId, expectedHead, title, files } = input;
+  const { token, id, maybeImmutableIds, repositoryImmutableId, ownerImmutableId, expectedHead, title, files } = input;
   const named = parseRepositoryId(id);
   if (Option.isNone(named) || !isNumericId(repositoryImmutableId) || !isNumericId(ownerImmutableId) ||
-      !immutableIds?.includes(repositoryImmutableId)) {
+      !Option.exists(maybeImmutableIds, (pinned) => pinned.includes(repositoryImmutableId))) {
     return yield* new GitHubFailure({ message: "Writing source requires a grant pinned to this GitHub repository" });
   }
   const branchName = input.branch;

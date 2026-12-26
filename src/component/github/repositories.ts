@@ -240,10 +240,10 @@ const commitSha = /^[0-9a-f]{40}$/;
  * GitHub's archive redirect, never followed. Pinned reads address GitHub by immutable repository ID and return
  * only the redirect for the verified commit in that repository.
  */
-export function* archiveLink({ token, id, ref, pin, immutableIds }: NamedRepository & {
+export function* archiveLink({ token, id, ref, pin, maybeImmutableIds }: NamedRepository & {
   readonly ref: string;
   readonly pin?: { readonly repositoryImmutableId: string; readonly ownerImmutableId: string };
-  readonly immutableIds: ReadonlyArray<string> | null;
+  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<
   { readonly status: "issued"; readonly url: string; readonly expiresAt: number | null } | Missing,
   GitHubFailure,
@@ -258,10 +258,10 @@ export function* archiveLink({ token, id, ref, pin, immutableIds }: NamedReposit
   let path = ["repos", owner, name];
   let privateArchive = false;
   if (pin === undefined) {
-    if (immutableIds !== null) return yield* new GitHubFailure({ message: "An immutable ID grant requires a repository and owner pin" });
+    if (Option.isSome(maybeImmutableIds)) return yield* new GitHubFailure({ message: "An immutable ID grant requires a repository and owner pin" });
   } else {
     if (!isNumericId(pin.repositoryImmutableId) || !isNumericId(pin.ownerImmutableId) ||
-        !immutableIds?.includes(pin.repositoryImmutableId)) {
+        !Option.exists(maybeImmutableIds, (pinned) => pinned.includes(pin.repositoryImmutableId))) {
       return yield* new GitHubFailure({ message: "The archive pin requires an immutable ID grant on this repository" });
     }
     if (!commitSha.test(ref)) return yield* new GitHubFailure({ message: "A pinned archive requires a full commit SHA" });

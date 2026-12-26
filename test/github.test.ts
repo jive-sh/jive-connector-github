@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { Effect, Result } from "effect";
+import { Effect, Option, Result } from "effect";
+import type { SystemError } from "jive-abstract-connector";
 import { EVERY_RESOURCE_TYPE, resourceTypesCoveredBy } from "../src/component/github/credential";
 import { mayReceiveToken } from "../src/component/github/http/impl";
 import { scopesOf } from "../src/component/github/signIn";
@@ -9,7 +10,7 @@ import { CODE, FakeGitHub, REDIRECT, VERIFIER, type FakeCheckRun, type FakePullR
 let github: FakeGitHub;
 let system: ReturnType<typeof gitHubSystem>;
 const token = { accessToken: "good-token", refreshToken: null };
-const immutableIds = null;
+const maybeImmutableIds = Option.none();
 const BROUGHT = JSON.stringify({ code: CODE, codeVerifier: VERIFIER, redirectUri: REDIRECT });
 const ORGANIZATIONS_ONLY = [{ provider: "git-host", resourceType: "organization" }];
 const exchange = (blob: string, requested = EVERY_RESOURCE_TYPE) => system.exchange({ blob, requested });
@@ -21,11 +22,11 @@ beforeEach(() => {
 });
 afterEach(() => github.stop());
 
-const ask = <A>(effect: Effect.Effect<A, { readonly message: string }>): Promise<A> => Effect.runPromise(effect);
-const failure = async (effect: Effect.Effect<unknown, { readonly message: string }>): Promise<string> => {
+const ask = <A>(effect: Effect.Effect<A, SystemError>): Promise<A> => Effect.runPromise(effect);
+const failure = async (effect: Effect.Effect<unknown, SystemError>): Promise<string> => {
   const result = await Effect.runPromise(Effect.result(effect));
   if (Result.isSuccess(result)) throw new Error("it succeeded");
-  return result.failure.message;
+  return result.failure._tag === "SignInExpired" ? result.failure._tag : result.failure.message;
 };
 const spec = { organization: "acme", name: "site", visibility: "public" as const, defaultBranch: "main" };
 
@@ -36,14 +37,14 @@ describe("the sign-in", () => {
     expect(account).toEqual({ id: "42", name: "Person" });
     expect(JSON.parse(credential.blob)).toEqual({ accessToken: "issued-token-1", refreshToken: "refresh-token-1", scopes: ["repo", "read:org"] });
     expect(credential.refreshable).toBe(true);
-    expect(credential.expiresAt).toBeGreaterThanOrEqual(before + 28_800_000);
-    expect(credential.expiresAt).toBeLessThanOrEqual(Date.now() + 28_800_000);
+    expect(Option.getOrThrow(credential.maybeExpiresAt)).toBeGreaterThanOrEqual(before + 28_800_000);
+    expect(Option.getOrThrow(credential.maybeExpiresAt)).toBeLessThanOrEqual(Date.now() + 28_800_000);
   });
 
   test("a token GitHub gives no end is kept as one that never expires and can't be renewed", async () => {
     github.expires = false;
     const { credential } = await ask(exchange(BROUGHT));
-    expect(credential.expiresAt).toBeNull();
+    expect(credential.maybeExpiresAt).toEqual(Option.none());
     expect(credential.refreshable).toBe(false);
   });
 
@@ -82,7 +83,7 @@ describe("the sign-in", () => {
     const { credential } = await ask(exchange(BROUGHT));
     const renewed = await ask(system.refresh({ blob: credential.blob }));
     expect(JSON.parse(renewed.blob)).toEqual({ accessToken: "issued-token-2", refreshToken: "refresh-token-2", scopes: ["repo", "read:org"] });
-    expect(await failure(system.refresh({ blob: credential.blob }))).toContain("bad_refresh_token");
+    expect(await failure(system.refresh({ blob: credential.blob }))).toBe("SignInExpired");
   });
 
   test("a sign-in that asked for fewer scopes keeps a token with exactly those, and records them", async () => {
@@ -141,10 +142,10 @@ describe("the sign-in", () => {
     const messages = [
       await failure(exchange(JSON.stringify({ code: "bad-code", codeVerifier: VERIFIER, redirectUri: REDIRECT }))),
       await failure(system.refresh({ blob: JSON.stringify({ accessToken: "a-token", refreshToken: "a-refresh" }) })),
-      await failure(system.resources.repository.get({ token: { accessToken: "a-token", refreshToken: null }, immutableIds, id: "acme/site" })),
+      await failure(system.resources.repository.get({ token: { accessToken: "a-token", refreshToken: null }, maybeImmutableIds, id: "acme/site" })),
     ];
     github.stop();
-    messages.push(await failure(system.resources.repository.get({ token, immutableIds, id: "acme/site" })));
+    messages.push(await failure(system.resources.repository.get({ token, maybeImmutableIds, id: "acme/site" })));
     for (const message of messages) for (const secret of ["bad-code", VERIFIER, "a-token", "a-refresh", "good-token", "34ddeff2"]) expect(message).not.toContain(secret);
   });
 
@@ -152,14 +153,14 @@ describe("the sign-in", () => {
     expect(["https://api.github.com", "http://127.0.0.1:3000"].map(mayReceiveToken)).toEqual([true, true]);
     expect(["http://api.github.com", "http://127.0.0.1.example.com", "ftp://x", "nonsense"].map(mayReceiveToken)).toEqual([false, false, false, false]);
     const plain = gitHubSystem(() => ({ api: github.address.replace("127.0.0.1", "localhost"), web: github.address }));
-    expect(await failure(plain.resources.repository.get({ token, immutableIds, id: "acme/site" }))).toContain("isn't HTTPS");
+    expect(await failure(plain.resources.repository.get({ token, maybeImmutableIds, id: "acme/site" }))).toContain("isn't HTTPS");
     expect(github.seen).toEqual([]);
   });
 });
 
 describe("repositories.create", () => {
   test("creates one with force pushes to its default branch and its deletion refused to everyone", async () => {
-    const answer = await ask(system.resources.repository.create({ token, immutableIds, spec }));
+    const answer = await ask(system.resources.repository.create({ token, maybeImmutableIds, spec }));
     expect(answer).toEqual({ status: "ready", resource: { id: "acme/site", immutableId: "1000", ownerImmutableId: "84", organization: "acme", name: "site", visibility: "public", defaultBranch: "main", protected: true, url: "https://github.com/acme/site" } });
     const [ruleset] = github.repositories[0]!.rulesets as ReadonlyArray<any>;
     expect(ruleset.bypass_actors).toEqual([]);
@@ -169,13 +170,13 @@ describe("repositories.create", () => {
 
   test("names the default branch as the spec does", async () => {
     github.organizationDefaultBranch = "trunk";
-    const answer = await ask(system.resources.repository.create({ token, immutableIds, spec }));
+    const answer = await ask(system.resources.repository.create({ token, maybeImmutableIds, spec }));
     expect(answer.status === "ready" ? answer.resource.defaultBranch : answer).toBe("main");
     expect(github.repositories[0]!.default_branch).toBe("main");
   });
 
   test("a private repository on a plan that protects one is protected", async () => {
-    const answer = await ask(system.resources.repository.create({ token, immutableIds, spec: { ...spec, visibility: "private" } }));
+    const answer = await ask(system.resources.repository.create({ token, maybeImmutableIds, spec: { ...spec, visibility: "private" } }));
     expect(answer.status === "ready" ? answer.resource.protected : answer).toBe(true);
   });
 
@@ -183,7 +184,7 @@ describe("repositories.create", () => {
     { name: "the free plan", organization: "freebies" },
     { name: "a plan GitHub doesn't show", organization: "quiet" },
   ])("a private repository on $name is refused before anything is created", async ({ organization }) => {
-    const answer = await ask(system.resources.repository.create({ token, immutableIds, spec: { ...spec, organization, visibility: "private" } }));
+    const answer = await ask(system.resources.repository.create({ token, maybeImmutableIds, spec: { ...spec, organization, visibility: "private" } }));
     expect(answer.status).toBe("refused");
     expect(github.requests("POST")).toEqual([]);
     expect(github.repositories).toEqual([]);
@@ -191,13 +192,13 @@ describe("repositories.create", () => {
 
   test("answers one that exists, adding nothing to one already protected", async () => {
     github.add({ owner: "acme", name: "site", rulesets: [PROTECTING] });
-    expect((await ask(system.resources.repository.create({ token, immutableIds, spec }))).status).toBe("ready");
+    expect((await ask(system.resources.repository.create({ token, maybeImmutableIds, spec }))).status).toBe("ready");
     expect(github.requests("POST")).toEqual([]);
   });
 
   test("finishes the protection a call that stopped halfway left undone", async () => {
     github.add({ owner: "acme", name: "site" });
-    const answer = await ask(system.resources.repository.create({ token, immutableIds, spec }));
+    const answer = await ask(system.resources.repository.create({ token, maybeImmutableIds, spec }));
     expect(answer.status === "ready" ? answer.resource.protected : answer).toBe(true);
   });
 
@@ -206,29 +207,29 @@ describe("repositories.create", () => {
     { name: "another default branch", existing: { default_branch: "trunk" } },
   ])("refuses one that exists with $name, changing nothing", async ({ existing }) => {
     github.add({ owner: "acme", name: "site", ...existing });
-    expect((await ask(system.resources.repository.create({ token, immutableIds, spec }))).status).toBe("refused");
+    expect((await ask(system.resources.repository.create({ token, maybeImmutableIds, spec }))).status).toBe("refused");
     expect([...github.requests("POST"), ...github.requests("PATCH")]).toEqual([]);
   });
 
   test("answers refused with GitHub's reason when GitHub won't protect it", async () => {
     github.rulesetRefusal = { status: 403, message: "Upgrade to GitHub Pro or make this repository public to enable this feature." };
-    const answer = await ask(system.resources.repository.create({ token, immutableIds, spec }));
+    const answer = await ask(system.resources.repository.create({ token, maybeImmutableIds, spec }));
     expect(answer.status === "refused" ? answer.reason : answer).toContain("Upgrade to GitHub Pro");
   });
 
   test("never says ready for a branch GitHub accepted rules for but doesn't protect", async () => {
     github.rulesetIgnored = true;
-    expect((await ask(system.resources.repository.create({ token, immutableIds, spec }))).status).toBe("refused");
+    expect((await ask(system.resources.repository.create({ token, maybeImmutableIds, spec }))).status).toBe("refused");
   });
 
   test("one another call created meanwhile is in progress", async () => {
     github.createRace = true;
-    expect((await ask(system.resources.repository.create({ token, immutableIds, spec }))).status).toBe("inProgress");
+    expect((await ask(system.resources.repository.create({ token, maybeImmutableIds, spec }))).status).toBe("inProgress");
   });
 
   test("refuses an organization the account can't see, and names GitHub doesn't give", async () => {
     for (const bad of [{ organization: "nobody" }, { organization: "../orgs" }, { name: ".." }, { name: "a/b" }, { defaultBranch: "../x" }]) {
-      expect((await ask(system.resources.repository.create({ token, immutableIds, spec: { ...spec, ...bad } }))).status).toBe("refused");
+      expect((await ask(system.resources.repository.create({ token, maybeImmutableIds, spec: { ...spec, ...bad } }))).status).toBe("refused");
     }
     expect(github.requests("POST")).toEqual([]);
   });
@@ -236,7 +237,7 @@ describe("repositories.create", () => {
 
 describe("whether a repository is protected", () => {
   const isProtected = async () => {
-    const answer = await ask(system.resources.repository.get({ token, immutableIds, id: "acme/site" }));
+    const answer = await ask(system.resources.repository.get({ token, maybeImmutableIds, id: "acme/site" }));
     return answer.status === "found" ? answer.resource.protected : answer;
   };
   const on = { enabled: true };
@@ -267,7 +268,7 @@ describe("whether a repository is protected", () => {
 
   test("a private repository on the free plan isn't, whatever it has", async () => {
     github.add({ owner: "freebies", name: "site", visibility: "private", rulesets: [PROTECTING] });
-    const answer = await ask(system.resources.repository.get({ token, immutableIds, id: "freebies/site" }));
+    const answer = await ask(system.resources.repository.get({ token, maybeImmutableIds, id: "freebies/site" }));
     expect(answer.status === "found" ? answer.resource.protected : answer).toBe(false);
   });
 });
@@ -276,27 +277,27 @@ describe("repositories.get, list, update and remove", () => {
   test("a renamed repository's old name is missing, and no redirect is followed with the token", async () => {
     github.add({ owner: "acme", name: "new" });
     github.renamed.set("acme/site", "acme/new");
-    expect(await ask(system.resources.repository.get({ token, immutableIds, id: "acme/site" }))).toEqual({ status: "missing" });
+    expect(await ask(system.resources.repository.get({ token, maybeImmutableIds, id: "acme/site" }))).toEqual({ status: "missing" });
     expect(github.requests("GET")).toEqual(["/repos/acme/site"]);
   });
 
   test("a name GitHub answers with another repository is missing, and that one isn't changed", async () => {
     github.answeredAs.set("acme/site", github.add({ owner: "acme", name: "other" }));
-    expect(await ask(system.resources.repository.get({ token, immutableIds, id: "acme/site" }))).toEqual({ status: "missing" });
-    expect(await ask(system.resources.repository.update({ token, immutableIds, id: "acme/site", changes: { name: "x" } }))).toEqual({ status: "missing" });
+    expect(await ask(system.resources.repository.get({ token, maybeImmutableIds, id: "acme/site" }))).toEqual({ status: "missing" });
+    expect(await ask(system.resources.repository.update({ token, maybeImmutableIds, id: "acme/site", changes: { name: "x" } }))).toEqual({ status: "missing" });
     expect(github.requests("PATCH")).toEqual([]);
   });
 
   test("an id that isn't owner/name is missing, and GitHub isn't asked", async () => {
     for (const id of ["acme", "acme/site/x", "acme/..", "../site", "acme/%2e%2e", "", "/", "acme/"]) {
-      expect(await ask(system.resources.repository.get({ token, immutableIds, id }))).toEqual({ status: "missing" });
+      expect(await ask(system.resources.repository.get({ token, maybeImmutableIds, id }))).toEqual({ status: "missing" });
     }
     expect(github.seen).toEqual([]);
   });
 
   test("lists every page", async () => {
     for (let index = 0; index < 101; index += 1) github.add({ owner: "acme", name: `r${index}` });
-    expect((await ask(system.resources.repository.list({ token, immutableIds, parent: { organization: "acme" } }))).length).toBe(101);
+    expect((await ask(system.resources.repository.list({ token, maybeImmutableIds, parent: { organization: "acme" } }))).length).toBe(101);
   });
 
   test("a refusal that isn't the plan's is a failure, never read as unprotected", async () => {
@@ -308,38 +309,38 @@ describe("repositories.get, list, update and remove", () => {
     (limited as any).repository = (_method: string, _repository: unknown, rest: ReadonlyArray<string>) =>
       rest.length === 0 ? Response.json((limited as any).json(limited.repositories[0])) : Response.json({ message: "API rate limit exceeded" }, { status: 403 });
     const other = gitHubSystem(() => ({ api: limited.address, web: limited.address }));
-    expect(await failure(other.resources.repository.get({ token, immutableIds, id: "acme/site" }))).toContain("rate limit");
+    expect(await failure(other.resources.repository.get({ token, maybeImmutableIds, id: "acme/site" }))).toContain("rate limit");
     limited.stop();
   });
 
   test("renames, and answers the new id", async () => {
     github.add({ owner: "acme", name: "site" });
-    const answer = await ask(system.resources.repository.update({ token, immutableIds, id: "acme/site", changes: { name: "Pages" } }));
+    const answer = await ask(system.resources.repository.update({ token, maybeImmutableIds, id: "acme/site", changes: { name: "Pages" } }));
     expect(answer.status === "ready" ? answer.resource.id : answer).toBe("acme/pages");
   });
 
   test("protects when asked", async () => {
     github.add({ owner: "acme", name: "site" });
-    const answer = await ask(system.resources.repository.update({ token, immutableIds, id: "acme/site", changes: { protected: true } }));
+    const answer = await ask(system.resources.repository.update({ token, maybeImmutableIds, id: "acme/site", changes: { protected: true } }));
     expect(answer.status === "ready" ? answer.resource.protected : answer).toBe(true);
   });
 
   test("refuses to make private what the free plan would stop protecting, changing nothing", async () => {
     github.add({ owner: "freebies", name: "site", rulesets: [PROTECTING] });
-    expect((await ask(system.resources.repository.update({ token, immutableIds, id: "freebies/site", changes: { visibility: "private" } }))).status).toBe("refused");
+    expect((await ask(system.resources.repository.update({ token, maybeImmutableIds, id: "freebies/site", changes: { visibility: "private" } }))).status).toBe("refused");
     expect(github.requests("PATCH")).toEqual([]);
   });
 
   test("deleting is a person's, and nothing is sent that deletes", async () => {
     github.add({ owner: "acme", name: "site" });
-    expect(await ask(system.resources.repository.remove({ token, immutableIds, id: "acme/site" }))).toMatchObject({ status: "personNeeded", url: "https://github.com/acme/site/settings" });
+    expect(await ask(system.resources.repository.remove({ token, maybeImmutableIds, id: "acme/site" }))).toMatchObject({ status: "personNeeded", url: "https://github.com/acme/site/settings" });
     expect(github.requests("DELETE")).toEqual([]);
-    expect(await ask(system.resources.repository.remove({ token, immutableIds, id: "acme/gone" }))).toEqual({ status: "missing" });
+    expect(await ask(system.resources.repository.remove({ token, maybeImmutableIds, id: "acme/gone" }))).toEqual({ status: "missing" });
   });
 });
 
 describe("repositories.archiveLink", () => {
-  const link = (ref: string, id = "acme/site") => ask(system.resources.repository.archiveLink({ token, immutableIds, id, ref }));
+  const link = (ref: string, id = "acme/site") => ask(system.resources.repository.archiveLink({ token, maybeImmutableIds, id, ref }));
 
   test("answers the address GitHub redirects to, without requesting it, good for five minutes", async () => {
     github.add({ owner: "acme", name: "site" });
@@ -372,7 +373,7 @@ describe("repositories.archiveLink", () => {
     { name: "a short commit hash", ref: "deadbee" },
   ])("refuses a ref that is $name, and GitHub isn't asked", async ({ ref }) => {
     github.add({ owner: "acme", name: "site" });
-    expect(await failure(system.resources.repository.archiveLink({ token, immutableIds, id: "acme/site", ref }))).toContain("branch, tag or whole commit hash");
+    expect(await failure(system.resources.repository.archiveLink({ token, maybeImmutableIds, id: "acme/site", ref }))).toContain("branch, tag or whole commit hash");
     expect(github.seen).toEqual([]);
   });
 
@@ -404,8 +405,8 @@ describe("repositories.archiveLink", () => {
 describe("repositories.checkRuns", () => {
   const commit = "c".repeat(40);
   const pin = { repositoryImmutableId: "1000", ownerImmutableId: "84" };
-  const runsOf = (input: { readonly ref?: string; readonly pin?: typeof pin; readonly immutableIds?: ReadonlyArray<string> | null } = {}) =>
-    system.resources.repository.checkRuns({ token, id: "acme/site", ref: input.ref ?? commit, immutableIds: input.immutableIds ?? null, ...(input.pin === undefined ? {} : { pin: input.pin }) });
+  const runsOf = (input: { readonly ref?: string; readonly pin?: typeof pin; readonly pinned?: ReadonlyArray<string> } = {}) =>
+    system.resources.repository.checkRuns({ token, id: "acme/site", ref: input.ref ?? commit, maybeImmutableIds: Option.fromUndefinedOr(input.pinned), ...(input.pin === undefined ? {} : { pin: input.pin }) });
   const runs = (count: number) => Array.from({ length: count }, (_, index) => ({ id: 5000 - index, name: `job ${index}`, status: "completed", conclusion: "success" }));
   const listings = () => github.seen.map(({ method, path, query }) => `${method} ${path}${query}`);
 
@@ -487,7 +488,7 @@ describe("repositories.checkRuns", () => {
   test("a pinned read checks GitHub's numbers, owner and name, then reads at that owner and name, never at the number", async () => {
     github.add({ owner: "acme", name: "site" });
     github.checkRuns.set(`acme/site@${commit}`, runs(1));
-    expect(await ask(runsOf({ pin, immutableIds: ["1000"] }))).toMatchObject({ status: "found", runs: [{ name: "job 0" }] });
+    expect(await ask(runsOf({ pin, pinned: ["1000"] }))).toMatchObject({ status: "found", runs: [{ name: "job 0" }] });
     expect(listings()).toEqual(["GET /repositories/1000", `GET /repos/acme/site/commits/${commit}/check-runs?per_page=100&page=1`]);
   });
 
@@ -510,16 +511,16 @@ describe("repositories.checkRuns", () => {
   ])("a pinned repository now with $name is missing, and no check runs are read", async ({ setUp, pinned }) => {
     setUp();
     github.checkRuns.set(`acme/site@${commit}`, runs(1));
-    expect(await ask(runsOf({ pin: pinned, immutableIds: ["1000"] }))).toEqual({ status: "missing" });
+    expect(await ask(runsOf({ pin: pinned, pinned: ["1000"] }))).toEqual({ status: "missing" });
     expect(listings()).toEqual(["GET /repositories/1000"]);
   });
 
   test("a pin under a name grant, a pin its grant doesn't name and a pin that isn't GitHub's numbers are refused before GitHub is asked", async () => {
     github.add({ owner: "acme", name: "site" });
     for (const asked of [
-      { pin, immutableIds: null },
-      { pin, immutableIds: ["1001"] },
-      { pin: { ...pin, ownerImmutableId: "eighty-four" }, immutableIds: ["1000"] },
+      { pin },
+      { pin, pinned: ["1001"] },
+      { pin: { ...pin, ownerImmutableId: "eighty-four" }, pinned: ["1000"] },
     ]) expect(await failure(runsOf(asked))).toContain("requires an immutable ID grant");
     expect(github.seen).toEqual([]);
   });
@@ -529,19 +530,19 @@ describe("repositories.checkRuns", () => {
     github.checkRuns.set(`acme/site@${commit}`, runs(1));
     github.renamed.set("acme/site", "acme/new");
     github.renamedStatus = status;
-    expect(await ask(runsOf({ pin, immutableIds: ["1000"] }))).toEqual({ status: "missing" });
+    expect(await ask(runsOf({ pin, pinned: ["1000"] }))).toEqual({ status: "missing" });
     expect(github.requests("GET")).toEqual(["/repositories/1000", `/repos/acme/site/commits/${commit}/check-runs`]);
   });
 
   test("a pinned repository GitHub no longer has is missing", async () => {
-    expect(await ask(runsOf({ pin, immutableIds: ["1000"] }))).toEqual({ status: "missing" });
+    expect(await ask(runsOf({ pin, pinned: ["1000"] }))).toEqual({ status: "missing" });
     expect(github.requests("GET")).toEqual(["/repositories/1000"]);
   });
 });
 
 test("resource operations refuse a pin even when it matches the repository now", async () => {
   const { id } = github.add({ owner: "acme", name: "site" });
-  const pinned = { token, immutableIds: [String(id)] };
+  const pinned = { token, maybeImmutableIds: Option.some([String(id)]) };
   const repo = { ...pinned, id: "acme/site" };
   const org = { ...pinned, id: "acme" };
   const { organization, repository } = system.resources;
@@ -565,7 +566,7 @@ test("resource operations refuse a pin even when it matches the repository now",
 });
 
 test("an empty pin set grants no resource access", async () => {
-  expect(await failure(system.resources.repository.get({ token, id: "acme/site", immutableIds: [] }))).toContain("immutable ID grant");
+  expect(await failure(system.resources.repository.get({ token, id: "acme/site", maybeImmutableIds: Option.some([]) }))).toContain("immutable ID grant");
   expect(github.seen).toEqual([]);
 });
 
@@ -577,20 +578,20 @@ test("the secrets are the access token and the refresh token, and never an empty
 
 describe("organizations", () => {
   test("creating one is a person's, and one that exists is answered", async () => {
-    expect(await ask(system.resources.organization.create({ token, immutableIds, spec: { name: "new-one" } }))).toMatchObject({ status: "personNeeded", url: "https://github.com/account/organizations/new" });
-    expect(await ask(system.resources.organization.create({ token, immutableIds, spec: { name: "Acme" } }))).toMatchObject({ status: "ready", resource: { id: "acme" } });
+    expect(await ask(system.resources.organization.create({ token, maybeImmutableIds, spec: { name: "new-one" } }))).toMatchObject({ status: "personNeeded", url: "https://github.com/account/organizations/new" });
+    expect(await ask(system.resources.organization.create({ token, maybeImmutableIds, spec: { name: "Acme" } }))).toMatchObject({ status: "ready", resource: { id: "acme" } });
     expect(github.requests("POST")).toEqual([]);
   });
 
   test("get, update and list read them", async () => {
-    expect(await ask(system.resources.organization.get({ token, immutableIds, id: "acme" }))).toMatchObject({ status: "found" });
-    expect(await ask(system.resources.organization.get({ token, immutableIds, id: "nobody" }))).toEqual({ status: "missing" });
-    expect(await ask(system.resources.organization.update({ token, immutableIds, id: "acme" }))).toMatchObject({ status: "ready" });
-    expect((await ask(system.resources.organization.list({ token, immutableIds }))).map(({ id }) => id)).toEqual(["acme", "freebies", "quiet"]);
+    expect(await ask(system.resources.organization.get({ token, maybeImmutableIds, id: "acme" }))).toMatchObject({ status: "found" });
+    expect(await ask(system.resources.organization.get({ token, maybeImmutableIds, id: "nobody" }))).toEqual({ status: "missing" });
+    expect(await ask(system.resources.organization.update({ token, maybeImmutableIds, id: "acme" }))).toMatchObject({ status: "ready" });
+    expect((await ask(system.resources.organization.list({ token, maybeImmutableIds }))).map(({ id }) => id)).toEqual(["acme", "freebies", "quiet"]);
   });
 
   test("deleting one is a person's", async () => {
-    expect(await ask(system.resources.organization.remove({ token, immutableIds, id: "acme" }))).toMatchObject({ status: "personNeeded", url: "https://github.com/organizations/acme/settings/profile" });
+    expect(await ask(system.resources.organization.remove({ token, maybeImmutableIds, id: "acme" }))).toMatchObject({ status: "personNeeded", url: "https://github.com/organizations/acme/settings/profile" });
     expect(github.requests("DELETE")).toEqual([]);
   });
 });
@@ -610,7 +611,7 @@ describe("pullRequests", () => {
   });
 
   test("create opens one from head into base, as asked, and answers its id, state and head commit", async () => {
-    expect(await ask(pullRequests().create({ token, immutableIds, spec: opening }))).toEqual({
+    expect(await ask(pullRequests().create({ token, maybeImmutableIds, spec: opening }))).toEqual({
       status: "ready",
       resource: {
         id: "acme/site/1", organization: "acme", repository: "site", number: 1, title: "Fix links", body: "They were broken.", state: "open",
@@ -624,37 +625,37 @@ describe("pullRequests", () => {
 
   test("create answers one already open from head into base as it is, and opens nothing", async () => {
     open({ title: "Earlier title" });
-    expect(await ask(pullRequests().create({ token, immutableIds, spec: opening }))).toMatchObject({ status: "ready", resource: { id: "acme/site/1", title: "Earlier title" } });
+    expect(await ask(pullRequests().create({ token, maybeImmutableIds, spec: opening }))).toMatchObject({ status: "ready", resource: { id: "acme/site/1", title: "Earlier title" } });
     expect(github.requests("POST")).toEqual([]);
     expect(github.seen.map((one) => Object.fromEntries(new URLSearchParams(one.query)))).toEqual([{ state: "open", head: "acme:fix-links", base: "main", per_page: "100", page: "1" }]);
   });
 
   test("create answers the one another call opened meanwhile", async () => {
     github.pullRequestRace = true;
-    expect(await ask(pullRequests().create({ token, immutableIds, spec: opening }))).toMatchObject({ status: "ready", resource: { id: "acme/site/1" } });
+    expect(await ask(pullRequests().create({ token, maybeImmutableIds, spec: opening }))).toMatchObject({ status: "ready", resource: { id: "acme/site/1" } });
     expect(github.pullRequests).toHaveLength(1);
   });
 
   test("create ignores a matching branch from the same owner's different repository", async () => {
     open({ headRepository: "site-fork", title: "From the fork" });
-    expect(await ask(pullRequests().list({ token, immutableIds, parent: { organization: "acme", repository: "site", head: opening.head } }))).toEqual([]);
-    expect(await ask(pullRequests().create({ token, immutableIds, spec: opening }))).toMatchObject({ status: "ready", resource: { id: "acme/site/2" } });
+    expect(await ask(pullRequests().list({ token, maybeImmutableIds, parent: { organization: "acme", repository: "site", head: opening.head } }))).toEqual([]);
+    expect(await ask(pullRequests().create({ token, maybeImmutableIds, spec: opening }))).toMatchObject({ status: "ready", resource: { id: "acme/site/2" } });
     expect(github.requests("POST")).toHaveLength(1);
   });
 
   test("create refuses success when GitHub returns another branch", async () => {
     github.pullRequestWriteReply = (created) => ({ ...created, base: "other" });
-    expect(await ask(pullRequests().create({ token, immutableIds, spec: opening }))).toMatchObject({ status: "refused" });
+    expect(await ask(pullRequests().create({ token, maybeImmutableIds, spec: opening }))).toMatchObject({ status: "refused" });
   });
 
   test("update refuses success when GitHub returns another pull request number", async () => {
     open();
     github.pullRequestWriteReply = (updated) => ({ ...updated, number: 2 });
-    expect(await ask(pullRequests().update({ token, immutableIds, id: "acme/site/1", changes: { title: "Correct title" } }))).toMatchObject({ status: "refused" });
+    expect(await ask(pullRequests().update({ token, maybeImmutableIds, id: "acme/site/1", changes: { title: "Correct title" } }))).toMatchObject({ status: "refused" });
   });
 
   test("create refuses with GitHub's reason when GitHub won't open it", async () => {
-    expect(await ask(pullRequests().create({ token, immutableIds, spec: { ...opening, head: "no-such-branch" } }))).toEqual({ status: "refused", reason: "GitHub refused to open the pull request: Validation Failed" });
+    expect(await ask(pullRequests().create({ token, maybeImmutableIds, spec: { ...opening, head: "no-such-branch" } }))).toEqual({ status: "refused", reason: "GitHub refused to open the pull request: Validation Failed" });
   });
 
   test.each([
@@ -664,60 +665,60 @@ describe("pullRequests", () => {
     { name: "an empty title", spec: { title: " " } },
     { name: "a repository name GitHub doesn't give", spec: { repository: "a/b" } },
   ])("create refuses $name before GitHub is asked", async ({ spec }) => {
-    expect(await ask(pullRequests().create({ token, immutableIds, spec: { ...opening, ...spec } }))).toMatchObject({ status: "refused" });
+    expect(await ask(pullRequests().create({ token, maybeImmutableIds, spec: { ...opening, ...spec } }))).toMatchObject({ status: "refused" });
     expect(github.seen).toEqual([]);
   });
 
   test("get reads one, open or not, and names a merged one merged and a fork's head with its owner", async () => {
     open({ state: "closed", merged: true });
     open({ head: "fix-links", headOwner: "someone", body: "From a fork" });
-    expect(await ask(pullRequests().get({ token, immutableIds, id: "Acme/Site/1" }))).toMatchObject({ status: "found", resource: { id: "acme/site/1", state: "merged", body: null } });
-    expect(await ask(pullRequests().get({ token, immutableIds, id: "acme/site/2" }))).toMatchObject({ status: "found", resource: { state: "open", head: "someone:fix-links" } });
+    expect(await ask(pullRequests().get({ token, maybeImmutableIds, id: "Acme/Site/1" }))).toMatchObject({ status: "found", resource: { id: "acme/site/1", state: "merged", body: null } });
+    expect(await ask(pullRequests().get({ token, maybeImmutableIds, id: "acme/site/2" }))).toMatchObject({ status: "found", resource: { state: "open", head: "someone:fix-links" } });
   });
 
   test("get answers missing for one that isn't there, a renamed repository's old name, and an id that isn't owner/name/number", async () => {
     open();
     github.renamed.set("acme/old-site", "acme/site");
-    expect(await ask(pullRequests().get({ token, immutableIds, id: "acme/site/9" }))).toEqual({ status: "missing" });
-    expect(await ask(pullRequests().get({ token, immutableIds, id: "acme/old-site/1" }))).toEqual({ status: "missing" });
+    expect(await ask(pullRequests().get({ token, maybeImmutableIds, id: "acme/site/9" }))).toEqual({ status: "missing" });
+    expect(await ask(pullRequests().get({ token, maybeImmutableIds, id: "acme/old-site/1" }))).toEqual({ status: "missing" });
     expect(github.requests("GET")).toEqual(["/repos/acme/site/pulls/9", "/repos/acme/old-site/pulls/1"]);
     github.seen = [];
-    for (const id of ["acme/site", "acme/site/0", "acme/site/1/2", "acme/site/x"]) expect(await ask(pullRequests().get({ token, immutableIds, id }))).toEqual({ status: "missing" });
+    for (const id of ["acme/site", "acme/site/0", "acme/site/1/2", "acme/site/x"]) expect(await ask(pullRequests().get({ token, maybeImmutableIds, id }))).toEqual({ status: "missing" });
     expect(github.seen).toEqual([]);
   });
 
   test("list reads every page of the open ones, only those from head when it is given", async () => {
     for (let number = 1; number <= 101; number += 1) open({ head: number === 101 ? "fix-links" : "main" });
     open({ head: "fix-links", state: "closed" });
-    expect(await ask(pullRequests().list({ token, immutableIds, parent: { organization: "acme", repository: "site" } }))).toHaveLength(101);
-    expect((await ask(pullRequests().list({ token, immutableIds, parent: { organization: "acme", repository: "site", head: "fix-links" } }))).map(({ id }) => id)).toEqual(["acme/site/101"]);
+    expect(await ask(pullRequests().list({ token, maybeImmutableIds, parent: { organization: "acme", repository: "site" } }))).toHaveLength(101);
+    expect((await ask(pullRequests().list({ token, maybeImmutableIds, parent: { organization: "acme", repository: "site", head: "fix-links" } }))).map(({ id }) => id)).toEqual(["acme/site/101"]);
   });
 
   test("update changes the title and description, and closes and reopens", async () => {
     open();
-    expect(await ask(pullRequests().update({ token, immutableIds, id: "acme/site/1", changes: { title: "Fix every link", body: "All of them." } }))).toMatchObject({ status: "ready", resource: { title: "Fix every link", body: "All of them.", state: "open" } });
-    expect(await ask(pullRequests().update({ token, immutableIds, id: "acme/site/1", changes: { state: "closed" } }))).toMatchObject({ status: "ready", resource: { state: "closed" } });
-    expect(await ask(pullRequests().update({ token, immutableIds, id: "acme/site/1", changes: { state: "open" } }))).toMatchObject({ status: "ready", resource: { state: "open" } });
+    expect(await ask(pullRequests().update({ token, maybeImmutableIds, id: "acme/site/1", changes: { title: "Fix every link", body: "All of them." } }))).toMatchObject({ status: "ready", resource: { title: "Fix every link", body: "All of them.", state: "open" } });
+    expect(await ask(pullRequests().update({ token, maybeImmutableIds, id: "acme/site/1", changes: { state: "closed" } }))).toMatchObject({ status: "ready", resource: { state: "closed" } });
+    expect(await ask(pullRequests().update({ token, maybeImmutableIds, id: "acme/site/1", changes: { state: "open" } }))).toMatchObject({ status: "ready", resource: { state: "open" } });
     expect(github.seen.filter((one) => one.method === "PATCH").map((one) => JSON.parse(one.body))).toEqual([{ title: "Fix every link", body: "All of them." }, { state: "closed" }, { state: "open" }]);
   });
 
   test("update refuses to reopen a merged one with GitHub's reason, sends nothing for no change, and a missing one is missing", async () => {
     open({ state: "closed", merged: true });
-    expect(await ask(pullRequests().update({ token, immutableIds, id: "acme/site/1", changes: { state: "open" } }))).toEqual({ status: "refused", reason: "GitHub refused to change the pull request: Validation Failed" });
-    expect(await ask(pullRequests().update({ token, immutableIds, id: "acme/site/1", changes: {} }))).toMatchObject({ status: "ready", resource: { state: "merged" } });
-    expect(await ask(pullRequests().update({ token, immutableIds, id: "acme/site/2", changes: { state: "closed" } }))).toEqual({ status: "missing" });
+    expect(await ask(pullRequests().update({ token, maybeImmutableIds, id: "acme/site/1", changes: { state: "open" } }))).toEqual({ status: "refused", reason: "GitHub refused to change the pull request: Validation Failed" });
+    expect(await ask(pullRequests().update({ token, maybeImmutableIds, id: "acme/site/1", changes: {} }))).toMatchObject({ status: "ready", resource: { state: "merged" } });
+    expect(await ask(pullRequests().update({ token, maybeImmutableIds, id: "acme/site/2", changes: { state: "closed" } }))).toEqual({ status: "missing" });
     expect(github.requests("PATCH")).toEqual(["/repos/acme/site/pulls/1"]);
   });
 
   test("remove refuses, since GitHub deletes no pull request, and sends nothing that changes one", async () => {
     open();
-    expect(await ask(pullRequests().remove({ token, immutableIds, id: "acme/site/1" }))).toMatchObject({ status: "refused", reason: expect.stringContaining("never deletes a pull request") });
-    expect(await ask(pullRequests().remove({ token, immutableIds, id: "acme/site/2" }))).toEqual({ status: "missing" });
+    expect(await ask(pullRequests().remove({ token, maybeImmutableIds, id: "acme/site/1" }))).toMatchObject({ status: "refused", reason: expect.stringContaining("never deletes a pull request") });
+    expect(await ask(pullRequests().remove({ token, maybeImmutableIds, id: "acme/site/2" }))).toEqual({ status: "missing" });
     expect(github.seen.every((one) => one.method === "GET")).toBe(true);
   });
 
   test("a pinned grant is refused before GitHub is asked", async () => {
-    expect(await failure(pullRequests().get({ token, immutableIds: ["1000"], id: "acme/site/1" }))).toContain("immutable ID grant");
+    expect(await failure(pullRequests().get({ token, maybeImmutableIds: Option.some(["1000"]), id: "acme/site/1" }))).toContain("immutable ID grant");
     expect(github.seen).toEqual([]);
   });
 });

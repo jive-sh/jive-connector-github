@@ -1,7 +1,7 @@
 import { Effect, Layer, pipe } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET } from "../../../oauth-app";
-import { GitHubFailure } from "../failure";
+import { GitHubFailure, refusedToken, SIGN_IN_REFUSED_STATUS } from "../failure";
 import { GitHubHttp, type ApiRequest, type GitHubAnswer, type GitHubToken, type IGitHubHttp } from "./interface";
 
 const API_VERSION = "2026-03-10";
@@ -34,10 +34,12 @@ class GitHubHttpImpl implements IGitHubHttp {
       HttpClientRequest.setUrlParams(query ?? {}),
       HttpClientRequest.bearerToken(token.accessToken),
     );
-    return yield* this.send({
+    const named = `${method} /${path.join("/")}`;
+    const answer = yield* this.send({
       request: body === undefined ? request : pipe(request, HttpClientRequest.bodyText(JSON.stringify(body), "application/json")),
-      named: `${method} /${path.join("/")}`,
+      named,
     });
+    return answer.status === SIGN_IN_REFUSED_STATUS ? yield* refusedToken(named) : answer;
   }
 
   *oauthToken(form: Readonly<Record<string, string>>): Effect.fn.Return<GitHubAnswer, GitHubFailure> {

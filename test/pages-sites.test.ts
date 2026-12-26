@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { gzipSync } from "fflate";
-import { Effect, Result } from "effect";
+import { Effect, Option, Result } from "effect";
 import { packTar, type TarHeader } from "modern-tar";
 import { LARGEST_ARCHIVE_BYTES, LARGEST_FILE_BYTES, MOST_FILES, sitePath } from "../src/component/github/pages/archive";
 import { githubPagesSites } from "../src/component/github/pages/sites";
@@ -20,7 +20,7 @@ const sites = () => githubPagesSites(() => ({ api: github.url, web: github.url }
 const token = { accessToken: "gho_connection", refreshToken: null };
 /** The site's code needs nothing of Convex and decides nothing from who calls, so any use of `ctx` fails the test. */
 const unused = () => { throw new Error("the site's code used Convex"); };
-const call = { token, immutableIds: null, parts: { owner: "jive-sh", name: "docs" }, caller: { holder: "repository:test", organization: "test" }, ctx: { runQuery: unused, runMutation: unused, runAction: unused } };
+const call = { token, maybeImmutableIds: Option.none(), parts: { owner: "jive-sh", name: "docs" }, caller: { holder: "repository:test", organization: "test" }, ctx: { runQuery: unused, runMutation: unused, runAction: unused } };
 
 type Entry = { readonly header: Partial<TarHeader> & { name: string }; readonly body?: string | Uint8Array };
 async function archiveOf(entries: ReadonlyArray<Entry>): Promise<Uint8Array<ArrayBuffer>> {
@@ -36,14 +36,14 @@ async function publishBytes(bytes: Uint8Array<ArrayBuffer>, message = "Deploy ji
   const archive = serveArchive(bytes);
   stops.push(archive.stop);
   const result = await Effect.runPromise(Effect.result(sites().publish({ ...call, id, archiveUrl: archive.url, message })));
-  return { answer: Result.isSuccess(result) ? result.success : { status: "failed" as const, reason: result.failure.message }, archive };
+  return { answer: Result.isSuccess(result) ? result.success : { status: "failed" as const, reason: result.failure._tag === "SignInExpired" ? result.failure._tag : result.failure.message }, archive };
 }
 const publish = async (files: Readonly<Record<string, string | Uint8Array>>) => (await publishBytes(await archiveOf(filesOf(files)))).answer;
 const writes = () => github.requests.filter(({ method }) => method !== "GET");
 const branchMoves = () => writes().filter(({ path }) => path.includes("git/refs"));
 
 test("refuses every operation with a pinned grant before reading GitHub's address or making an HTTP request", async () => {
-  const pinned = { ...call, id, immutableIds: ["12345"] };
+  const pinned = { ...call, id, maybeImmutableIds: Option.some(["12345"]) };
   const pages = githubPagesSites(unused);
   const archive = serveArchive(await archiveOf(filesOf(site)));
   stops.push(archive.stop);
@@ -58,14 +58,14 @@ test("refuses every operation with a pinned grant before reading GitHub's addres
   ];
   for (const operation of operations) {
     const result = await Effect.runPromise(Effect.result(operation));
-    expect(Result.isFailure(result) && result.failure.message).toContain("immutable ID grant");
+    expect(Result.isFailure(result) && result.failure).toMatchObject({ message: expect.stringContaining("immutable ID grant") });
   }
   expect(github.requests).toEqual([]);
   expect(archive.authorizations).toEqual([]);
 });
 
 describe("verified repository publishing", () => {
-  const scoped = { ...call, id, immutableIds: ["42"], caller: { ...call.caller, holder: "pages-deploy:1001:42" } };
+  const scoped = { ...call, id, maybeImmutableIds: Option.some(["42"]), caller: { ...call.caller, holder: "pages-deploy:1001:42" } };
   const scopedArchive = async () => {
     const archive = serveArchive(await archiveOf(filesOf(site)));
     stops.push(archive.stop);
@@ -123,8 +123,8 @@ describe("verified repository publishing", () => {
   });
 
   test("refuses a mismatched or unpinned grant before any request", async () => {
-    for (const immutableIds of [null, ["43"], ["42", "43"]]) {
-      await expect(Effect.runPromise(sites().publication({ ...scoped, immutableIds, revision: "rev" }))).rejects.toThrow("immutable ID grant");
+    for (const maybeImmutableIds of [Option.none(), Option.some(["43"]), Option.some(["42", "43"])]) {
+      await expect(Effect.runPromise(sites().publication({ ...scoped, maybeImmutableIds, revision: "rev" }))).rejects.toThrow("immutable ID grant");
     }
     expect(github.requests).toEqual([]);
   });
@@ -270,7 +270,7 @@ describe("the token", () => {
   test("is in no failure's reason", async () => {
     github.token = "another";
     const refused = await publish(site);
-    expect(refused).toEqual({ status: "failed", reason: "GitHub answered repos/jive-sh/docs/pages with HTTP 401: Bad credentials" });
+    expect(refused).toEqual({ status: "failed", reason: "SignInExpired" });
     github.stop();
     const unreachable = await publish(site);
     expect(unreachable.status).toBe("failed");

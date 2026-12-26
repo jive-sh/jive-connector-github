@@ -1,6 +1,6 @@
 import { Duration, Effect, Option, Schema, SchemaIssue, pipe } from "effect";
 import { HttpClient, HttpClientRequest, type HttpClientResponse } from "effect/http";
-import { GitHubFailure } from "../failure";
+import { GitHubFailure, refusedToken, SIGN_IN_REFUSED_STATUS } from "../failure";
 
 /** The repository a site is of. GitHub reads both names ignoring case. */
 export interface Repository {
@@ -306,6 +306,7 @@ export class GitHub {
       // Only the failure's kind: the HTTP client's own text quotes the request.
       Effect.mapError((error) => new GitHubFailure({ message: `GitHub can't be reached (${what}): ${error.reason._tag}` })),
     );
+    if (response.status === SIGN_IN_REFUSED_STATUS) return yield* refusedToken(what);
     const text = yield* pipe(response.text, Effect.mapError(() => new GitHubFailure({ message: `GitHub's answer to ${what} ended early` })));
     return { response, answer: { status: response.status, text } };
   }

@@ -1,8 +1,8 @@
 import { Effect, Layer, Option, pipe } from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
-import type { SystemResource } from "jive-abstract-connector";
+import type { SystemError, SystemResource } from "jive-abstract-connector";
 import type { staticSiteHost } from "jive-resource-provider-static-site-host";
-import { GitHubFailure } from "../failure";
+import { GitHubFailure, ofConnection } from "../failure";
 import { mayReceiveToken, type GitHubAddresses } from "../http/impl";
 import type { GitHubToken } from "../http/interface";
 import { parseRepositoryId } from "../names";
@@ -68,58 +68,58 @@ function* ensureSite(input: { readonly github: GitHub; readonly repository: Repo
  */
 export function githubPagesSites(addresses: () => GitHubAddresses): GitHubPagesSites {
   type Operation<A> = (dependencies: { readonly github: GitHub; readonly client: HttpClient.HttpClient }) => Effect.fn.Return<A, GitHubFailure>;
-  const run = <A>(input: { readonly token: GitHubToken; readonly ownedRepository?: OwnedRepository; readonly operation: Operation<A> }): Effect.Effect<A, GitHubFailure> => {
+  const run = <A>(input: { readonly token: GitHubToken; readonly ownedRepository?: OwnedRepository; readonly operation: Operation<A> }): Effect.Effect<A, SystemError> => {
     const { api } = addresses();
     if (!mayReceiveToken(api)) return Effect.fail(new GitHubFailure({ message: "GitHub's address isn't HTTPS, so nothing was sent" }));
     const fetchClient = input.ownedRepository === undefined
       ? FetchHttpClient.layer
       : FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.RequestInit, { redirect: "manual" })));
-    return pipe(
+    return ofConnection(pipe(
       HttpClient.HttpClient,
       Effect.flatMap((client) => Effect.gen(() => input.operation({
         client,
         github: new GitHub(client, { apiUrl: api, accessToken: input.token.accessToken, ownedRepository: input.ownedRepository }),
       }))),
       Effect.provide(fetchClient),
-    );
+    ));
   };
   const immutableGrantRefused = () => Effect.fail(new GitHubFailure({ message: "GitHub Pages cannot perform site operations using this immutable ID grant" }));
-  const runByName = <A>(token: GitHubToken, immutableIds: ReadonlyArray<string> | null, operation: Operation<A>) =>
-    immutableIds === null ? run({ token, operation }) : immutableGrantRefused();
+  const runByName = <A>(token: GitHubToken, maybeImmutableIds: Option.Option<ReadonlyArray<string>>, operation: Operation<A>) =>
+    Option.isNone(maybeImmutableIds) ? run({ token, operation }) : immutableGrantRefused();
   const runPublication = <A>(input: {
     readonly token: GitHubToken;
-    readonly immutableIds: ReadonlyArray<string> | null;
+    readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
     readonly id: string;
     readonly holder: string;
     readonly operation: (dependencies: { readonly github: GitHub; readonly client: HttpClient.HttpClient; readonly repository: Repository }) => Effect.fn.Return<A, GitHubFailure>;
-  }): Effect.Effect<A, GitHubFailure> => Effect.gen(function* () {
+  }): Effect.Effect<A, SystemError> => Effect.gen(function* () {
     const repository = yield* repositoryOf(input.id);
     // This holder and its exact immutable grant are supplied only by the organization's verified Pages route.
     const binding = /^pages-deploy:([1-9][0-9]*):([1-9][0-9]*)$/.exec(input.holder);
     const operation: Operation<A> = function* (dependencies) {
       return yield* input.operation({ ...dependencies, repository });
     };
-    if (binding === null && !input.holder.startsWith("pages-deploy:")) return yield* runByName(input.token, input.immutableIds, operation);
+    if (binding === null && !input.holder.startsWith("pages-deploy:")) return yield* runByName(input.token, input.maybeImmutableIds, operation);
     const ownerId = binding?.[1];
     const repositoryId = binding?.[2];
     if (ownerId === undefined || repositoryId === undefined ||
-      input.immutableIds?.length !== 1 || input.immutableIds[0] !== repositoryId) {
+      !Option.exists(input.maybeImmutableIds, (pinned) => pinned.length === 1 && pinned[0] === repositoryId)) {
       return yield* immutableGrantRefused();
     }
     return yield* run({ token: input.token, ownedRepository: { ...repository, ownerId, repositoryId }, operation });
   });
   return {
-    create: ({ token, immutableIds, spec }) => runByName(token, immutableIds, function* ({ github }) {
+    create: ({ token, maybeImmutableIds, spec }) => runByName(token, maybeImmutableIds, function* ({ github }) {
       const repository = yield* repositoryOf(`${spec.repository.owner}/${spec.repository.name}`);
       return yield* ensureSite({ github, repository, maybeDomain: Option.fromUndefinedOr(spec.domain) });
     }),
-    get: ({ token, immutableIds, id }) => runByName(token, immutableIds, function* ({ github }) {
+    get: ({ token, maybeImmutableIds, id }) => runByName(token, maybeImmutableIds, function* ({ github }) {
       const repository = yield* repositoryOf(id);
       const maybeSite = yield* github.site(repository);
       if (Option.isNone(maybeSite)) return { status: "missing" as const };
       return { status: "found" as const, resource: yield* resourceOf({ github, repository, site: maybeSite.value }) };
     }),
-    list: ({ token, immutableIds, parent }) => runByName(token, immutableIds, function* ({ github }) {
+    list: ({ token, maybeImmutableIds, parent }) => runByName(token, maybeImmutableIds, function* ({ github }) {
       const resources: Array<SiteResource> = [];
       for (const repository of yield* github.repositoriesWithSites(parent.owner)) {
         const maybeSite = yield* github.site(repository);
@@ -127,7 +127,7 @@ export function githubPagesSites(addresses: () => GitHubAddresses): GitHubPagesS
       }
       return resources;
     }),
-    update: ({ token, immutableIds, id, changes }) => runByName(token, immutableIds, function* ({ github }) {
+    update: ({ token, maybeImmutableIds, id, changes }) => runByName(token, maybeImmutableIds, function* ({ github }) {
       const repository = yield* repositoryOf(id);
       const maybeSite = yield* github.site(repository);
       if (Option.isNone(maybeSite)) return { status: "missing" as const };
@@ -137,17 +137,17 @@ export function githubPagesSites(addresses: () => GitHubAddresses): GitHubPagesS
       yield* github.changeSite({ repository, domain });
       return { status: "ready" as const, resource: yield* resourceOf({ github, repository, site: { ...site, domain } }) };
     }),
-    remove: ({ token, immutableIds, id }) => runByName(token, immutableIds, function* ({ github }) {
+    remove: ({ token, maybeImmutableIds, id }) => runByName(token, maybeImmutableIds, function* ({ github }) {
       return { status: (yield* github.removeSite(yield* repositoryOf(id))) ? "removed" as const : "missing" as const };
     }),
-    publish: ({ token, immutableIds, id, caller, archiveUrl, message }) => runPublication({
-      token, immutableIds, id, holder: caller.holder,
+    publish: ({ token, maybeImmutableIds, id, caller, archiveUrl, message }) => runPublication({
+      token, maybeImmutableIds, id, holder: caller.holder,
       operation: function* ({ github, client, repository }) {
         return yield* publishSite({ github, client, repository, archiveUrl, message });
       },
     }),
-    publication: ({ token, immutableIds, id, caller, revision }) => runPublication({
-      token, immutableIds, id, holder: caller.holder,
+    publication: ({ token, maybeImmutableIds, id, caller, revision }) => runPublication({
+      token, maybeImmutableIds, id, holder: caller.holder,
       operation: function* ({ github, repository }) {
         if (Option.isNone(yield* github.site(repository))) return { status: "missing" as const };
         const build = (yield* github.builds(repository)).find(({ commit }) => commit === revision);

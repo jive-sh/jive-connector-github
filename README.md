@@ -26,6 +26,7 @@ credentials and checks each call's grant.
 ## Install it
 
 Import `githubIdentity` from the package root for the system, display name, and available connect hosts. The browser extension uses the OAuth redirect. The app uses device authorization.
+Its `reach: "repositoryOwner"` tells the organization's server to limit a sign-in to the owner of the organization's repositories. A GitHub name is always inside one owner's account.
 
 `githubIdentity.pipelineIdentity` declares the GitHub Actions OIDC issuer, public signing-key URL and signed claim
 names. A repository read returns the repository's GitHub ID as `immutableId` and its current owner's GitHub ID as
@@ -149,6 +150,10 @@ Connect with it only an account whose owner knows it is Jive signing in.
 
 Where GitHub gives an expiring token, it lasts eight hours, and the component renews it with a refresh token that
 works once and ends after six months without use.
+
+## Account status
+
+`connection.forOrganization` answers each account's `status`: `Connected` or `SignInExpired`. A sign-in expires when GitHub answers a call with HTTP 401 ([GitHub's troubleshooting](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api)), or a renewal with `bad_refresh_token` ([refreshing tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens)). The person signs in again to clear it. A missing permission (403 or 404), a rate limit (403 or 429), an outage or a timeout changes nothing. The status changes when a call finds out: nothing asks GitHub on a schedule.
 
 ## Migrate an existing connection
 

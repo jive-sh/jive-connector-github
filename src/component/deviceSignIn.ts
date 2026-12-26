@@ -1,6 +1,6 @@
 import { v } from "convex/values";
-import { Effect, Result } from "effect";
-import { defineDeviceSignIn, type DeviceSignInAttempt } from "jive-abstract-connector";
+import { Effect, Option, Result } from "effect";
+import { defineDeviceSignIn, DeviceVerification, type DeviceSignInAttempt } from "jive-abstract-connector";
 import { api } from "./_generated/api";
 import { query } from "./_generated/server";
 import { github } from "./connector";
@@ -10,13 +10,14 @@ import { deviceRefusals, verificationUrl } from "./github/signIn";
 const deviceSignIn = defineDeviceSignIn({
   system: "github",
   name: "GitHub",
-  verificationUrl,
-  sealingKey: () => process.env["CONNECTION_KEY"],
+  verification: DeviceVerification.Page({ url: verificationUrl }),
+  maybeSealingKey: () => Option.fromUndefinedOr(process.env["CONNECTION_KEY"]),
   begin: async ({ requested }) => {
     const asked = credentialFor({ requested });
     if (asked.status === "refused") return asked;
     const answer = await Effect.runPromise(Effect.result(github.startDevice({ scopes: asked.scopes })));
-    return Result.isSuccess(answer) ? answer.success : null;
+    if (Result.isFailure(answer)) return { status: "failed" };
+    return { status: "granted", grant: { ...answer.success, maybeVerificationUrl: Option.none(), maybeVerificationUrlComplete: Option.none() } };
   },
   approve: async (ctx, { owner, organization, uses, deviceCode, requested }): Promise<DeviceSignInAttempt> => {
     const blob = JSON.stringify({ deviceCode });
@@ -26,8 +27,8 @@ const deviceSignIn = defineDeviceSignIn({
       ? await ctx.runAction(api.connection.connect, { organization, reach: use.reach, requested, blob })
       : await ctx.runAction(api.connection.connectShared, { owner, uses, requested, blob });
     if (answer.status === "connected") return {
-      status: "connected", account: answer.account.name, connectionId: answer.connection,
-      ...("previousNotEnded" in answer && typeof answer.previousNotEnded === "string" ? { previousNotEnded: answer.previousNotEnded } : {}),
+      status: "connected", account: answer.account.name, maybeConnectionId: Option.some(answer.connection),
+      maybePreviousNotEnded: "previousNotEnded" in answer && typeof answer.previousNotEnded === "string" ? Option.some(answer.previousNotEnded) : Option.none(),
     };
     switch (answer.reason) {
       case `connecting failed: ${deviceRefusals.pending}`: return { status: "retry", extraMs: 0 };

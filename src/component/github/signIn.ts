@@ -9,7 +9,7 @@ import { GitHubHttp, type GitHubToken } from "./http/interface";
 
 export interface Credential {
   readonly blob: string;
-  readonly expiresAt: number | null;
+  readonly maybeExpiresAt: Option.Option<number>;
   readonly refreshable: boolean;
 }
 
@@ -129,7 +129,10 @@ function* askForToken(input: { readonly doing: string; readonly scopes: Readonly
     if (code !== undefined) return yield* new GitHubFailure({ message: deviceRefusals[code], code });
   }
   if (body.error !== undefined || body.access_token === undefined || body.token_type?.toLowerCase() !== "bearer") {
-    return yield* new GitHubFailure({ message: `${doing}: GitHub refused (${body.error ?? "no token in its answer"}); connect GitHub again` });
+    return yield* new GitHubFailure({
+      message: `${doing}: GitHub refused (${body.error ?? "no token in its answer"}); connect GitHub again`,
+      ...(body.error === "bad_refresh_token" ? { signInExpired: true as const } : {}),
+    });
   }
   const token = { accessToken: body.access_token, refreshToken: body.refresh_token ?? null };
   if (!sameScopes({ granted: namesOf(body.scope ?? ""), asked: input.scopes })) {
@@ -140,7 +143,7 @@ function* askForToken(input: { readonly doing: string; readonly scopes: Readonly
     token,
     credential: {
       blob: JSON.stringify({ ...token, scopes: input.scopes }),
-      expiresAt: body.expires_in === undefined ? null : askedAt + body.expires_in * 1000,
+      maybeExpiresAt: Option.map(Option.fromUndefinedOr(body.expires_in), (seconds) => askedAt + seconds * 1000),
       refreshable: body.refresh_token !== undefined,
     },
   };

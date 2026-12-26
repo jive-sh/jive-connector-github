@@ -98,22 +98,22 @@ function* listed({ token, repository, ref }: {
  * owner and name, must still be the pin's and the id's before the runs are read at that owner and name. Otherwise it
  * answers missing, as `archiveLink` does.
  */
-export function* checkRuns({ token, id, ref, pin, immutableIds }: {
+export function* checkRuns({ token, id, ref, pin, maybeImmutableIds }: {
   readonly token: GitHubToken;
   readonly id: string;
   readonly ref: string;
   readonly pin?: RepositoryPin;
-  readonly immutableIds: ReadonlyArray<string> | null;
+  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<Found | Missing, GitHubFailure, GitHubHttp> {
   const maybeName = parseRepositoryId(id);
   if (Option.isNone(maybeName)) return { status: "missing" };
   if (!isArchiveRef(ref)) return yield* new GitHubFailure({ message: "The ref must be a branch, tag or whole commit hash of the repository" });
   const repository = maybeName.value;
   if (pin === undefined) {
-    if (immutableIds !== null) return yield* new GitHubFailure({ message: "An immutable ID grant requires a repository and owner pin" });
+    if (Option.isSome(maybeImmutableIds)) return yield* new GitHubFailure({ message: "An immutable ID grant requires a repository and owner pin" });
     return yield* listed({ token, repository, ref });
   }
-  if (!isNumericId(pin.repositoryImmutableId) || !isNumericId(pin.ownerImmutableId) || !immutableIds?.includes(pin.repositoryImmutableId)) {
+  if (!isNumericId(pin.repositoryImmutableId) || !isNumericId(pin.ownerImmutableId) || !Option.exists(maybeImmutableIds, (pinned) => pinned.includes(pin.repositoryImmutableId))) {
     return yield* new GitHubFailure({ message: "The check runs pin requires an immutable ID grant on this repository" });
   }
   const doing = "verifying the pinned repository";

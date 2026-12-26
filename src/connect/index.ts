@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
 import type { Connect, ConnectFailed, ConnectHost } from "jive-abstract-connector";
 import { credentialFor, EVERY_RESOURCE_TYPE, scopeParameter, type RequestedResource } from "../component/github/credential";
 import { OAUTH_CLIENT_ID } from "../oauth-app";
@@ -61,7 +61,7 @@ function* signIn(host: ConnectHost, requested: ReadonlyArray<RequestedResource>)
 export const connect = {
   hosts: ["extension"],
   run: (host: ConnectHost, requested = EVERY_RESOURCE_TYPE) =>
-    Effect.map(Effect.gen(() => signIn(host, requested)), (blob) => ({ blob, expiresAt: null, refreshable: false })),
+    Effect.map(Effect.gen(() => signIn(host, requested)), (blob) => ({ blob, maybeExpiresAt: Option.none(), refreshable: false })),
 } satisfies Connect;
 
 export default connect;
