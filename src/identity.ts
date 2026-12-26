@@ -1,5 +1,5 @@
 import type { ConnectorIdentity } from "jive-abstract-connector";
-import type { GitHostPipelineIdentity } from "jive-abstract-resource-provider-git-host";
+import type { GitHostPipelineIdentity } from "jive-resource-provider-git-host";
 
 /** The app uses device authorization. The extension uses the browser authorization redirect. */
 export const githubIdentity = {

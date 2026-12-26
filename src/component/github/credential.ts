@@ -1,6 +1,6 @@
 import type { ResourceTypeRef } from "jive-abstract-connector";
-import { gitHost } from "jive-abstract-resource-provider-git-host";
-import { staticSiteHost } from "jive-abstract-resource-provider-static-site-host";
+import { gitHost } from "jive-resource-provider-git-host";
+import { staticSiteHost } from "jive-resource-provider-static-site-host";
 import { EXPIRING_TOKEN_SCOPE } from "../../oauth-app";
 
 /**

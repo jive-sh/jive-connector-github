@@ -18,8 +18,8 @@ const link = await ctx.runAction(components.github.repositories.archiveLink, {
 // { status: "refused", reason: "repository:1234 has no grant of \"read\" on the repository \"acme/site\"" }
 ```
 
-The [git-host provider](https://github.com/jive-sh/jive-abstract-resource-provider-git-host) defines the organization,
-repository and pull request functions. The [static-site-host provider](https://github.com/jive-sh/jive-abstract-resource-provider-static-site-host)
+The [git-host provider](https://github.com/jive-sh/jive-resource-provider-git-host) defines the organization,
+repository and pull request functions. The [static-site-host provider](https://github.com/jive-sh/jive-resource-provider-static-site-host)
 defines the site functions. [jive-abstract-connector](https://github.com/jive-sh/jive-abstract-connector) seals
 credentials and checks each call's grant.
 

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { gitHost } from "jive-abstract-resource-provider-git-host";
-import { staticSiteHost } from "jive-abstract-resource-provider-static-site-host";
+import { gitHost } from "jive-resource-provider-git-host";
+import { staticSiteHost } from "jive-resource-provider-static-site-host";
 import { credentialFor, EVERY_RESOURCE_TYPE, LEGACY_RESOURCE_TYPES, resourceTypesCoveredBy } from "../src/component/github/credential";
 
 const organization = { provider: "git-host", resourceType: "organization" };

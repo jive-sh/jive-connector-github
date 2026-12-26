@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
-import { gitHost } from "jive-abstract-resource-provider-git-host";
-import { staticSiteHost } from "jive-abstract-resource-provider-static-site-host";
+import { gitHost } from "jive-resource-provider-git-host";
+import { staticSiteHost } from "jive-resource-provider-static-site-host";
 import { EVERY_RESOURCE_TYPE } from "../src/component/github/credential";
 import schema from "../src/component/schema";
 import { CODE, DEVICE_CODE, FakeGitHub, REDIRECT, SOURCE_COMMIT, SOURCE_HEAD, USER_CODE, VERIFIER } from "./fake-github";
@@ -605,5 +605,23 @@ describe("the credential", () => {
   test("isn't connected from a code GitHub refuses", async () => {
     const refused = await run("connection:connectShared", { owner: "another-owner", uses: [{ organization: "other", reach: ["acme"] }], requested: EVERY_RESOURCE_TYPE, blob: JSON.stringify({ code: "no", codeVerifier: VERIFIER, redirectUri: REDIRECT }) });
     expect(refused).toMatchObject({ status: "refused" });
+  });
+
+  test("connection.schema describes the git-host and static-site-host providers", async () => {
+    const providers = await t.query(makeFunctionReference<"query">("connection:schema"), {});
+    expect(providers).toEqual([
+      expect.objectContaining({
+        provider: "git-host",
+        resourceTypes: [
+          expect.objectContaining({ name: "organization", module: "organizations" }),
+          expect.objectContaining({ name: "repository", module: "repositories" }),
+          expect.objectContaining({ name: "pullRequest", module: "pullRequests" }),
+        ],
+      }),
+      expect.objectContaining({
+        provider: "static-site-host",
+        resourceTypes: [expect.objectContaining({ name: "site", module: "sites" })],
+      }),
+    ]);
   });
 });
