@@ -4,6 +4,7 @@ import type { gitHost } from "jive-resource-provider-git-host";
 import { githubIdentity } from "../../identity";
 import { checkRuns } from "./checkRuns";
 import { credentialFor, LEGACY_RESOURCE_TYPES, resourceTypesCoveredBy, type RequestedResource } from "./credential";
+import { issuePagesDeployKey, revokeTrackedDeployKey } from "./deployKeys";
 import { gitHubFailure, ofConnection, type GitHubFailure } from "./failure";
 import { gitHubHttpLayer, type GitHubAddresses } from "./http/impl";
 import type { GitHubHttp, GitHubToken } from "./http/interface";
@@ -14,7 +15,6 @@ import * as repositories from "./repositories";
 import * as signIn from "./signIn";
 import { commitSource, dispatchLockPreparation, sourceWriteAccess, type SourceCommit } from "./sourceCommit";
 
-const NO_NARROWER_CREDENTIAL = "GitHub makes no narrower credential from this sign-in; a job fetches source by repositories.archiveLink";
 const PIN_UNSUPPORTED = "This GitHub connector cannot perform resource operations using an immutable ID grant";
 
 /** A read of a repository as the component hands it over: with the pin its caller may give, in Convex's form. */
@@ -53,7 +53,8 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
       return { request: { scopes: [...asked.scopes], parameters: {} }, warning: asked.warning };
     },
     legacyResources: LEGACY_RESOURCE_TYPES,
-    issue: () => Effect.succeed({ status: "refused" as const, reason: NO_NARROWER_CREDENTIAL }),
+    issue: (input: Parameters<typeof issuePagesDeployKey>[0]) => ofConnection(run(() => issuePagesDeployKey(input))),
+    revokeDeployKey: (input: Parameters<typeof revokeTrackedDeployKey>[0]) => ofConnection(run(() => revokeTrackedDeployKey(input))),
     resources: {
       organization: {
         create: byName(organizations.create),

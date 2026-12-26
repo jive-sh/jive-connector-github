@@ -8,7 +8,7 @@ export interface GitHubToken {
 }
 
 /** A path as segments, each escaped on its own, so no value in one can reach another part of GitHub's API. */
-interface ApiCall {
+export interface ApiCall {
   readonly token: GitHubToken;
   readonly path: ReadonlyArray<string>;
 }
@@ -33,6 +33,7 @@ export interface GitHubAnswer {
 export interface IGitHubHttp {
   read(request: ApiRead): Effect.fn.Return<GitHubAnswer, GitHubFailure>;
   write(request: ApiWrite): Effect.fn.Return<GitHubAnswer, GitHubFailure>;
+  remove(request: ApiCall): Effect.fn.Return<GitHubAnswer, GitHubFailure>;
   /** GitHub's OAuth token endpoint, authenticated as the OAuth app. */
   oauthToken(form: Readonly<Record<string, string>>): Effect.fn.Return<GitHubAnswer, GitHubFailure>;
   deviceCode(scope: string): Effect.fn.Return<GitHubAnswer, GitHubFailure>;

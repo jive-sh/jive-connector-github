@@ -10,10 +10,12 @@
 
 import type * as connection from "../connection.js";
 import type * as connector from "../connector.js";
+import type * as deployKeys from "../deployKeys.js";
 import type * as deviceSignIn from "../deviceSignIn.js";
 import type * as github_answers from "../github/answers.js";
 import type * as github_checkRuns from "../github/checkRuns.js";
 import type * as github_credential from "../github/credential.js";
+import type * as github_deployKeys from "../github/deployKeys.js";
 import type * as github_failure from "../github/failure.js";
 import type * as github_http_impl from "../github/http/impl.js";
 import type * as github_http_interface from "../github/http/interface.js";
@@ -29,6 +31,7 @@ import type * as github_pullRequests from "../github/pullRequests.js";
 import type * as github_repositories from "../github/repositories.js";
 import type * as github_signIn from "../github/signIn.js";
 import type * as github_sourceCommit from "../github/sourceCommit.js";
+import type * as github_sshKey from "../github/sshKey.js";
 import type * as github_system from "../github/system.js";
 import type * as organizations from "../organizations.js";
 import type * as pullRequests from "../pullRequests.js";
@@ -45,10 +48,12 @@ import { anyApi, componentsGeneric } from "convex/server";
 const fullApi: ApiFromModules<{
   connection: typeof connection;
   connector: typeof connector;
+  deployKeys: typeof deployKeys;
   deviceSignIn: typeof deviceSignIn;
   "github/answers": typeof github_answers;
   "github/checkRuns": typeof github_checkRuns;
   "github/credential": typeof github_credential;
+  "github/deployKeys": typeof github_deployKeys;
   "github/failure": typeof github_failure;
   "github/http/impl": typeof github_http_impl;
   "github/http/interface": typeof github_http_interface;
@@ -64,6 +69,7 @@ const fullApi: ApiFromModules<{
   "github/repositories": typeof github_repositories;
   "github/signIn": typeof github_signIn;
   "github/sourceCommit": typeof github_sourceCommit;
+  "github/sshKey": typeof github_sshKey;
   "github/system": typeof github_system;
   organizations: typeof organizations;
   pullRequests: typeof pullRequests;

@@ -61,7 +61,7 @@ const publish = async (files: Readonly<Record<string, string | Uint8Array>>) => 
 const writes = () => github.requests.filter(({ method }) => method !== "GET");
 const branchMoves = () => writes().filter(({ path }) => path.includes("git/refs"));
 
-test("refuses every operation with a pinned grant before reading GitHub's address or making an HTTP request", async () => {
+test("refuses every non-publication operation with a pinned grant, and publication with an invalid pin, before reading GitHub's address or making an HTTP request", async () => {
   const pinned = { ...call, id, maybeImmutableIds: Option.some(["12345"]) };
   const pages = githubPagesSites(unused);
   const archive = serveArchive(await archiveOf(filesOf(site)));
@@ -74,7 +74,8 @@ test("refuses every operation with a pinned grant before reading GitHub's addres
     pages.update({ ...pinned, changes: withoutDomain }),
     pages.remove(pinned),
     pages.publish({ ...pinned, archiveUrl: archive.url, message: "Deploy" }),
-    pages.publication({ ...pinned, revision: "a".repeat(40) }),
+    pages.publication({ ...pinned, maybeImmutableIds: Option.some([]), revision: "a".repeat(40) }),
+    pages.publication({ ...pinned, maybeImmutableIds: Option.some(["not-a-number"]), revision: "a".repeat(40) }),
   ];
   for (const operation of operations) {
     const result = await Effect.runPromise(Effect.result<unknown, unknown, never>(operation));

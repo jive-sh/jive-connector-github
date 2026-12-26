@@ -50,6 +50,11 @@ const RepositoryIdentity = Schema.Struct({
   owner: Schema.Struct({ id: Schema.Number, login: Schema.String }),
 });
 
+const PinnedRepositoryIdentity = Schema.Struct({
+  id: Schema.Number,
+  full_name: Schema.String,
+});
+
 export interface OwnedRepository extends Repository {
   readonly repositoryId: string;
   readonly ownerId: string;
@@ -171,6 +176,20 @@ export class GitHub {
     if (answer.status === 404) return [];
     const builds = yield* this.decode({ answer, path, schema: Schema.Array(BuildResponse), expected: 200 });
     return builds.map(buildOf);
+  }
+
+  /** Verifies that `GET /repos/{owner}/{name}` resolves directly (no redirect) to a repository matching `pinned`. */
+  *verifyPinnedRepository(input: { readonly repository: Repository; readonly pinned: ReadonlyArray<string> }): Effect.fn.Return<void, GitHubFailure> {
+    const { repository, pinned } = input;
+    const path = `repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.name)}`;
+    const answer = yield* this.send(HttpClientRequest.get(path));
+    if (answer.status === 404 || (answer.status >= 300 && answer.status < 400)) {
+      return yield* gitHubFailure(`GitHub repository "${repositoryName(repository)}" was not found`);
+    }
+    const found = yield* this.decode({ answer, path, schema: PinnedRepositoryIdentity, expected: 200 });
+    if (found.full_name.toLowerCase() !== repositoryName(repository).toLowerCase() || !pinned.includes(String(found.id))) {
+      return yield* gitHubFailure("GitHub's repository no longer matches the pinned site grant");
+    }
   }
 
   /** The commit a branch is at, or none when there is no such branch. */

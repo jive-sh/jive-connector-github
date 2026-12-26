@@ -141,8 +141,46 @@ describe("the sign-in", () => {
     expect(github.requests("DELETE").every((path) => path === "/applications/178c6fc778ccc68e1d6a/token")).toBe(true);
   });
 
-  test("a job gets no credential", async () => {
-    expect((await ask(system.issue())).status).toBe("refused");
+  test("a job gets no credential for non-site or non-publish grants, and cleans up if recording fails", async () => {
+    const unused = () => {
+      throw new Error("Convex should not be called");
+    };
+    const baseCall = {
+      token,
+      maybeImmutableIds,
+      connection: "conn",
+      caller: { holder: "repository:1000", organization: "org" },
+      ctx: { runQuery: unused, runMutation: unused, runAction: unused },
+      job: { repository: { id: "1000", owner: "acme", name: "site" }, environment: "Production", step: "deploy" as const, idToken: JSON.parse("null") },
+    };
+    for (const grant of [
+      { resourceType: "repository", instance: "acme/site", permission: "read" },
+      { resourceType: "site", instance: "acme/site", permission: "administer" },
+    ]) {
+      expect((await ask(system.issue({ ...baseCall, grant }))).status).toBe("refused");
+    }
+    expect(github.seen).toEqual([]);
+
+    const repo = github.add({ owner: "acme", name: "site" });
+    const failingCtx = {
+      runQuery: async () => [],
+      runMutation: async () => {
+        throw new Error("database unavailable");
+      },
+      runAction: unused,
+    };
+    expect(
+      await failure(
+        system.issue({
+          ...baseCall,
+          ctx: failingCtx,
+          grant: { resourceType: "site", instance: "acme/site", permission: "publish" },
+        }),
+      ),
+    ).toContain("Could not record the GitHub Pages deploy key");
+    expect(repo.deployKeys).toEqual([]);
+    expect(github.requests("POST")).toEqual(["/repos/acme/site/keys"]);
+    expect(github.requests("DELETE")).toEqual(["/repos/acme/site/keys/500"]);
   });
 
   test("no failure's message carries a code, verifier, token or secret", async () => {

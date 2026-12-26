@@ -91,20 +91,27 @@ declared site to its GitHub repository via `sites.setup` without GitHub-specific
 | `repositories.remove` | Nothing: answers `personNeeded` with its settings page. Deleting needs a scope no connection asks for | `administer` |
 | `organizations.get`, `list` | Reads the organizations the account belongs to | `read` |
 | `organizations.create`, `remove` | Nothing: answers `personNeeded` with GitHub's page. GitHub creates organizations only in a browser | `administer` |
-| `sites.create`, `update`, `remove` | Sets up a Pages site from `gh-pages`, changes its domain, or removes the site | `administer` |
-| `sites.setup` | Idempotently configures a Pages site from `gh-pages` for its linked GitHub `repository` (refusing mismatched or non-GitHub references) and sets or clears its optional `domain` (omitting `domain` leaves it unchanged) | `administer` |
+| `sites.create`, `update`, `remove` | Sets up a Pages site from `gh-pages` (`build_type: "legacy"`, `source: { branch: "gh-pages", path: "/" }`), changes its domain, or removes the site | `administer` |
+| `sites.setup` | Idempotently ensures the `gh-pages` branch exists, configures GitHub Pages from `gh-pages` at `/` for its linked GitHub `repository` (refusing mismatched or non-GitHub references), and sets or clears its optional `domain` (omitting `domain` leaves it unchanged) | `administer` |
 | `sites.list` | Lists Pages sites for a GitHub owner | `administer` |
 | `sites.get`, `publish`, `publication` | Reads the site, publishes a gzipped tar archive to `gh-pages`, or checks the build status | `publish` |
-| `connection.issue` | Refuses. GitHub can't make a narrower token from this sign-in, and the connection's own token is given to nobody | |
+| `connection.issue` | For `static-site-host.site` `"publish"`, generates a fresh Ed25519 SSH deploy key (`read_only: false`), registers it strictly on that single verified repository with a 10-minute TTL, schedules automatic revocation (plus opportunistic reaping on subsequent issuances), and returns `GITHUB_PAGES_DEPLOY_KEY`, `GITHUB_PAGES_REPOSITORY`, and `GITHUB_PAGES_BRANCH` with `expiresAt`. Refuses all other resource types and permissions without leaking the connection's OAuth token. | `publish` on `site` |
 
 **A protected default branch** refuses force pushes and deletion to everyone, administrators included. It is a
 repository ruleset with nobody on its bypass list, which adds to the rules a repository already has. GitHub's free
 organization plan doesn't protect a private repository, so creating one there is refused before anything is created.
 
-**A Pages publication** writes one commit to the current head of `gh-pages`. The archive must contain
-`index.html` and `.nojekyll` at its root. A site's custom domain must match the archive's `CNAME`. The connector
-accepts at most 20 MiB compressed, 100 MiB unpacked, 8 MiB per file, and 5,000 files. If the branch moves during
-publication, its newer contents are preserved.
+**A Pages publication** pushes directly to the repository's `gh-pages` branch served by GitHub Pages (`build_type: "legacy"`,
+`source: { branch: "gh-pages", path: "/" }`). A deploy job with a `static-site-host.site` `"publish"` grant calls
+`connection.issue` to obtain an ephemeral single-repository Ed25519 SSH deploy key (`GITHUB_PAGES_DEPLOY_KEY`,
+`GITHUB_PAGES_REPOSITORY`, `GITHUB_PAGES_BRANCH`, 10-minute TTL) and pushes the built site directly to `gh-pages`
+without Convex `_storage`. The connector registers the key only on that one repository (`POST /repos/{owner}/{repo}/keys`,
+`read_only: false`, titled `jive-pages-deploy:<expiresAtIso>`), stores only non-secret metadata in its internal
+`deployKeys` table, schedules automatic revocation at `expiresAt` through `maintainStoredResource` (treating HTTP 404 as
+already revoked and keeping rows on transient errors for retry), and opportunistically reaps expired keys on subsequent
+issuances. Pinned `immutableId` grants verify both the calling job's repository ID (before contacting GitHub) and
+GitHub's live repository ID (before creating the key). The legacy archive-based `sites.publish` path remains available
+for callers using `archiveUrl` (at most 20 MiB compressed, 100 MiB unpacked, 8 MiB per file, and 5,000 files).
 
 **An id is `owner/name`, and GitHub ignores its case.** A renamed repository's old name is missing, although GitHub
 itself would redirect it. Each repository result includes GitHub's numeric repository ID as `immutableId`.

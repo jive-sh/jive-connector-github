@@ -38,16 +38,33 @@ export interface FakePages {
   readonly maybeDomain: Option.Option<string>;
 }
 
+export interface FakeDeployKey {
+  readonly id: number;
+  readonly title: string;
+  readonly key: string;
+  readonly read_only: boolean;
+}
+
+export interface FakePagesBuild {
+  readonly status: string;
+  readonly commit: string;
+  readonly maybeError: Option.Option<string>;
+}
+
 export interface FakeRepository {
   id: number;
   owner: string;
   name: string;
   visibility: string;
   default_branch: string;
+  archived: boolean;
+  ownerId: number;
   rulesets: ReadonlyArray<FakeRuleset>;
   maybeClassic: Option.Option<{ readonly enforce_admins: Enabled; readonly allow_force_pushes: Enabled; readonly allow_deletions: Enabled }>;
   maybeGhPagesHead: Option.Option<string>;
   maybePages: Option.Option<FakePages>;
+  pagesBuilds: Array<FakePagesBuild>;
+  deployKeys: Array<FakeDeployKey>;
 }
 
 export interface FakeCheckRun {
@@ -130,6 +147,7 @@ const ChangedPages = Schema.Struct({
   cname: Schema.OptionFromOptionalKey(Schema.OptionFromNullOr(Schema.String)),
 });
 const NewRef = Schema.Struct({ ref: Schema.String, sha: Schema.String });
+const NewDeployKey = Schema.Struct({ title: Schema.String, key: Schema.String, read_only: Schema.Boolean });
 const ChangedPullRequest = Schema.Struct({
   title: Schema.OptionFromOptionalKey(Schema.String),
   body: Schema.OptionFromOptionalKey(Schema.String),
@@ -188,6 +206,11 @@ export class FakeGitHub {
   rulesetIgnored = false;
   /** What GitHub answers every call about a repository but the read of the repository itself with. */
   maybeRepositoryRefusal: Option.Option<{ readonly status: number; readonly message: string }> = Option.none();
+  /** What GitHub answers deploy key creation with when set. */
+  maybeDeployKeyCreateRefusal: Option.Option<{ readonly status: number; readonly message: string }> = Option.none();
+  /** What GitHub answers deploy key deletion with when set. */
+  maybeDeployKeyDeleteRefusal: Option.Option<{ readonly status: number; readonly message: string }> = Option.none();
+  private nextDeployKeyId = 500;
   archiveLocation = (owner: string, name: string, ref: string): string => `https://codeload.github.com/${owner}/${name}/legacy.tar.gz/${ref}?token=ARCHIVE`;
   /** Each ref's check runs, newest first as GitHub lists them, by `owner/name@ref`. A ref with none names no commit. */
   checkRuns = new Map<string, Array<FakeCheckRun>>();
@@ -225,10 +248,14 @@ export class FakeGitHub {
       name,
       visibility: "public",
       default_branch: "main",
+      archived: false,
+      ownerId: 84,
       rulesets: [],
       maybeClassic: Option.none(),
       maybeGhPagesHead: Option.none(),
       maybePages: Option.none(),
+      pagesBuilds: [],
+      deployKeys: [],
     };
     this.repositories.push(added);
     return added;
@@ -265,10 +292,10 @@ export class FakeGitHub {
       private: repository.visibility !== "public",
       visibility: repository.visibility,
       node_id: `repo-${repository.id}`,
-      owner: { id: 84, login: repository.owner, type: "Organization" },
+      owner: { id: repository.ownerId, login: repository.owner, type: "Organization" },
       default_branch: repository.default_branch,
       html_url: `https://github.com/${repository.owner}/${repository.name}`,
-      archived: false,
+      archived: repository.archived,
       permissions: { push: this.sourceWritable },
     };
   }
@@ -426,6 +453,12 @@ export class FakeGitHub {
       return json({}, 201);
     }
     if (rest === "pages") return this.pages(method, repository, body);
+    if (method === "GET" && rest === "pages/builds") {
+      return Option.isNone(repository.maybePages)
+        ? notFound()
+        : json(repository.pagesBuilds.map(({ status, commit, maybeError }) => ({ status, commit, error: { message: maybeError } })));
+    }
+    if (path.is(0, "keys")) return this.deployKeys(method, repository, path, body);
     if (method === "POST" && rest === "actions/workflows/pipeline.yml/dispatches") {
       return bodyOf(Dispatch, body).return_run_details ? json({ workflow_run_id: 321 }) : empty(204);
     }
@@ -506,6 +539,32 @@ export class FakeGitHub {
         source: Option.getOrElse(changes.source, () => current.source),
         maybeDomain: Option.getOrElse(changes.cname, () => current.maybeDomain),
       });
+      return empty(204);
+    }
+    return notFound();
+  }
+
+  private deployKeys(method: string, repository: FakeRepository, path: Segments, body: string): Response {
+    if (path.count === 1 && method === "GET") {
+      return json(repository.deployKeys);
+    }
+    if (path.count === 1 && method === "POST") {
+      if (Option.isSome(this.maybeDeployKeyCreateRefusal)) {
+        return json({ message: this.maybeDeployKeyCreateRefusal.value.message }, this.maybeDeployKeyCreateRefusal.value.status);
+      }
+      const { title, key, read_only } = bodyOf(NewDeployKey, body);
+      const created: FakeDeployKey = { id: this.nextDeployKeyId++, title, key, read_only };
+      repository.deployKeys.push(created);
+      return json(created, 201);
+    }
+    if (path.count === 2 && method === "DELETE") {
+      if (Option.isSome(this.maybeDeployKeyDeleteRefusal)) {
+        return json({ message: this.maybeDeployKeyDeleteRefusal.value.message }, this.maybeDeployKeyDeleteRefusal.value.status);
+      }
+      const keyId = Number(path.at(1));
+      const index = repository.deployKeys.findIndex((one) => one.id === keyId);
+      if (index === -1) return notFound();
+      repository.deployKeys.splice(index, 1);
       return empty(204);
     }
     return notFound();

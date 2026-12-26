@@ -7,7 +7,7 @@ import { githubIdentity } from "../../../identity";
 import { gitHubFailure, ofConnection, type GitHubFailure } from "../failure";
 import { mayReceiveToken, type GitHubAddresses } from "../http/impl";
 import type { GitHubToken } from "../http/interface";
-import { parseRepositoryId, repositoryId } from "../names";
+import { isNumericId, parseRepositoryId, repositoryId } from "../names";
 import { GitHub, repositoryName, type OwnedRepository, type PagesSite, type Repository } from "./client";
 import { PUBLISHING_BRANCH, PUBLISHING_PATH, publishSite, sourceProblem } from "./publishing";
 
@@ -137,13 +137,15 @@ export function githubPagesSites(addresses: () => GitHubAddresses): GitHubPagesS
   const run = <A>(input: {
     readonly token: GitHubToken;
     readonly maybeOwnedRepository: Option.Option<OwnedRepository>;
+    readonly manualRedirect: boolean;
     readonly operation: Operation<A>;
   }): Effect.Effect<A, SystemError> => {
     const { api } = addresses();
     if (!mayReceiveToken(api)) return Effect.fail(gitHubFailure("GitHub's address isn't HTTPS, so nothing was sent"));
-    const fetchClient = Option.isNone(input.maybeOwnedRepository)
-      ? FetchHttpClient.layer
-      : FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.RequestInit, { redirect: "manual" })));
+    const fetchClient =
+      Option.isNone(input.maybeOwnedRepository) && !input.manualRedirect
+        ? FetchHttpClient.layer
+        : FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.RequestInit, { redirect: "manual" })));
     return ofConnection(
       pipe(
         HttpClient.HttpClient,
@@ -161,12 +163,13 @@ export function githubPagesSites(addresses: () => GitHubAddresses): GitHubPagesS
   };
   const immutableGrantRefused = () => Effect.fail(gitHubFailure("GitHub Pages cannot perform site operations using this immutable ID grant"));
   const runByName = <A>(token: GitHubToken, maybeImmutableIds: Option.Option<ReadonlyArray<string>>, operation: Operation<A>) =>
-    Option.isNone(maybeImmutableIds) ? run({ token, maybeOwnedRepository: Option.none(), operation }) : immutableGrantRefused();
+    Option.isNone(maybeImmutableIds) ? run({ token, maybeOwnedRepository: Option.none(), manualRedirect: false, operation }) : immutableGrantRefused();
   const runPublication = <A>(input: {
     readonly token: GitHubToken;
     readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
     readonly id: string;
     readonly holder: string;
+    readonly allowPinnedByName: boolean;
     readonly operation: (dependencies: {
       readonly github: GitHub;
       readonly client: HttpClient.HttpClient;
@@ -175,16 +178,29 @@ export function githubPagesSites(addresses: () => GitHubAddresses): GitHubPagesS
   }): Effect.Effect<A, SystemError> =>
     Effect.gen(function* () {
       const repository = yield* repositoryOf(input.id);
-      // This holder and its exact immutable grant are supplied only by the organization's verified Pages route.
       const operation: Operation<A> = function* (dependencies) {
         return yield* input.operation({ ...dependencies, repository });
       };
-      if (!input.holder.startsWith(PAGES_DEPLOY)) return yield* runByName(input.token, input.maybeImmutableIds, operation);
-      const maybeDeploy = Option.filter(pagesDeployOf(input.holder), ({ repositoryId }) =>
-        Option.exists(input.maybeImmutableIds, (pinned) => pinned.length === 1 && pinned.includes(repositoryId)),
-      );
-      if (Option.isNone(maybeDeploy)) return yield* immutableGrantRefused();
-      return yield* run({ token: input.token, maybeOwnedRepository: Option.some({ ...repository, ...maybeDeploy.value }), operation });
+      if (input.holder.startsWith(PAGES_DEPLOY)) {
+        // This holder and its exact immutable grant are supplied only by the organization's verified Pages route.
+        const maybeDeploy = Option.filter(pagesDeployOf(input.holder), ({ repositoryId }) =>
+          Option.exists(input.maybeImmutableIds, (pinned) => pinned.length === 1 && pinned.includes(repositoryId)),
+        );
+        if (Option.isNone(maybeDeploy)) return yield* immutableGrantRefused();
+        return yield* run({ token: input.token, maybeOwnedRepository: Option.some({ ...repository, ...maybeDeploy.value }), manualRedirect: true, operation });
+      }
+      if (Option.isNone(input.maybeImmutableIds)) return yield* runByName(input.token, input.maybeImmutableIds, operation);
+      const pinned = input.maybeImmutableIds.value;
+      if (!input.allowPinnedByName || pinned.length === 0 || !pinned.every(isNumericId)) return yield* immutableGrantRefused();
+      return yield* run({
+        token: input.token,
+        maybeOwnedRepository: Option.none(),
+        manualRedirect: true,
+        operation: function* (dependencies) {
+          yield* dependencies.github.verifyPinnedRepository({ repository, pinned });
+          return yield* operation(dependencies);
+        },
+      });
     });
   return {
     create: ({ token, maybeImmutableIds, spec }) =>
@@ -246,6 +262,7 @@ export function githubPagesSites(addresses: () => GitHubAddresses): GitHubPagesS
         maybeImmutableIds,
         id,
         holder: caller.holder,
+        allowPinnedByName: false,
         operation: function* ({ github, client, repository }) {
           const outcome = yield* publishSite({ github, client, repository, archiveUrl, message });
           // The component answers a failure as a refusal with this reason, which is what a caller reads.
@@ -258,6 +275,7 @@ export function githubPagesSites(addresses: () => GitHubAddresses): GitHubPagesS
         maybeImmutableIds,
         id,
         holder: caller.holder,
+        allowPinnedByName: true,
         operation: function* ({ github, repository }) {
           if (Option.isNone(yield* github.site(repository))) return { status: "missing" as const };
           const maybeBuild = Arr.findFirst(yield* github.builds(repository), ({ commit }) => commit === revision);
