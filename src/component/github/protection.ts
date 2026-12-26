@@ -1,4 +1,4 @@
-import { Schema, type Effect } from "effect";
+import { Array as Arr, Option, Schema, type Effect } from "effect";
 import { decoded, reasonOf, succeeded, unexpected } from "./answers";
 import type { GitHubFailure } from "./failure";
 import { GitHubHttp, type GitHubAnswer, type GitHubToken } from "./http/interface";
@@ -13,9 +13,9 @@ const RULESET_NAME = "protect default branch";
 /** GitHub's rule types for the two protections. */
 const RULES = ["deletion", "non_fast_forward"] as const;
 
-const BranchRules = Schema.fromJsonString(Schema.Array(Schema.Struct({ type: Schema.String, ruleset_id: Schema.optionalKey(Schema.Number) })));
+const BranchRules = Schema.fromJsonString(Schema.Array(Schema.Struct({ type: Schema.String, ruleset_id: Schema.OptionFromOptionalKey(Schema.Number) })));
 /** `bypass_actors` is only in the answer to someone who may change the ruleset. */
-const Ruleset = Schema.fromJsonString(Schema.Struct({ enforcement: Schema.String, bypass_actors: Schema.optionalKey(Schema.Array(Schema.Unknown)) }));
+const Ruleset = Schema.fromJsonString(Schema.Struct({ enforcement: Schema.String, bypass_actors: Schema.OptionFromOptionalKey(Schema.Array(Schema.Unknown)) }));
 const BranchProtection = Schema.fromJsonString(Schema.Struct({
   enforce_admins: Schema.Struct({ enabled: Schema.Boolean }),
   allow_force_pushes: Schema.Struct({ enabled: Schema.Boolean }),
@@ -28,11 +28,6 @@ export interface ProtectedBranch {
   readonly branch: string;
 }
 
-function* ask(input: { readonly token: GitHubToken; readonly path: ReadonlyArray<string>; readonly query?: Readonly<Record<string, string>> }): Effect.fn.Return<GitHubAnswer, GitHubFailure, GitHubHttp> {
-  const http = yield* GitHubHttp;
-  return yield* http.api({ ...input, method: "GET" });
-}
-
 /** A plan without the feature ("Upgrade to GitHub Pro or make this repository public"), not any other 403. */
 export const isPlanRefusal = (answer: GitHubAnswer): boolean => answer.status === 403 && /\bupgrade\b/i.test(reasonOf(answer));
 
@@ -41,25 +36,27 @@ const protectsNothing = (answer: GitHubAnswer): boolean => answer.status === 404
 
 function* rulesetsProtect({ token, repository: { owner, name }, branch }: ProtectedBranch): Effect.fn.Return<boolean, GitHubFailure, GitHubHttp> {
   const doing = "reading the branch's rules";
-  const answer = yield* ask({ token, path: ["repos", owner, name, "rules", "branches", branch], query: { per_page: "100" } });
+  const http = yield* GitHubHttp;
+  const answer = yield* http.read({ token, path: ["repos", owner, name, "rules", "branches", branch], query: { per_page: "100" } });
   if (protectsNothing(answer)) return false;
   if (!succeeded(answer)) return yield* unexpected({ answer, doing });
   const rules = yield* decoded({ schema: BranchRules, answer, doing });
-  const candidates = new Set(rules.flatMap((rule) => RULES.some((type) => type === rule.type) && rule.ruleset_id !== undefined ? [rule.ruleset_id] : []));
+  const candidates = new Set(Arr.getSomes(rules.filter((rule) => RULES.some((type) => type === rule.type)).map((rule) => rule.ruleset_id)));
   const withoutBypass = new Set<number>();
   for (const id of candidates) {
-    const ruleset = yield* ask({ token, path: ["repos", owner, name, "rulesets", String(id)] });
+    const ruleset = yield* http.read({ token, path: ["repos", owner, name, "rulesets", String(id)], query: {} });
     if (protectsNothing(ruleset)) continue;
     if (!succeeded(ruleset)) return yield* unexpected({ answer: ruleset, doing });
     const { enforcement, bypass_actors } = yield* decoded({ schema: Ruleset, answer: ruleset, doing });
-    if (enforcement === "active" && bypass_actors !== undefined && bypass_actors.length === 0) withoutBypass.add(id);
+    if (enforcement === "active" && Option.exists(bypass_actors, (actors) => actors.length === 0)) withoutBypass.add(id);
   }
-  return RULES.every((type) => rules.some((rule) => rule.type === type && rule.ruleset_id !== undefined && withoutBypass.has(rule.ruleset_id)));
+  return RULES.every((type) => rules.some((rule) => rule.type === type && Option.exists(rule.ruleset_id, (id) => withoutBypass.has(id))));
 }
 
 function* branchProtectionProtects({ token, repository: { owner, name }, branch }: ProtectedBranch): Effect.fn.Return<boolean, GitHubFailure, GitHubHttp> {
   const doing = "reading the branch's protection";
-  const answer = yield* ask({ token, path: ["repos", owner, name, "branches", branch, "protection"] });
+  const http = yield* GitHubHttp;
+  const answer = yield* http.read({ token, path: ["repos", owner, name, "branches", branch, "protection"], query: {} });
   if (protectsNothing(answer)) return false;
   if (!succeeded(answer)) return yield* unexpected({ answer, doing });
   const protection = yield* decoded({ schema: BranchProtection, answer, doing });
@@ -79,7 +76,7 @@ export function* protect(target: ProtectedBranch): Effect.fn.Return<Protected, G
   if (yield* isProtected(target)) return { status: "protected" };
   const { token, repository: { owner, name } } = target;
   const http = yield* GitHubHttp;
-  const answer = yield* http.api({
+  const answer = yield* http.write({
     token,
     method: "POST",
     path: ["repos", owner, name, "rulesets"],

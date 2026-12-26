@@ -1,8 +1,8 @@
 import { Effect, Layer, pipe } from "effect";
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from "effect/http";
 import { OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET } from "../../../oauth-app";
-import { GitHubFailure, refusedToken, SIGN_IN_REFUSED_STATUS } from "../failure";
-import { GitHubHttp, type ApiRequest, type GitHubAnswer, type GitHubToken, type IGitHubHttp } from "./interface";
+import { gitHubFailure, refusedToken, SIGN_IN_REFUSED_STATUS, type GitHubFailure } from "../failure";
+import { GitHubHttp, type ApiRead, type ApiWrite, type GitHubAnswer, type GitHubToken, type IGitHubHttp } from "./interface";
 
 const API_VERSION = "2026-03-10";
 const TIMEOUT = "20 seconds";
@@ -27,18 +27,27 @@ class GitHubHttpImpl implements IGitHubHttp {
     private readonly addresses: GitHubAddresses,
   ) {}
 
-  *api({ token, method, path, query, body }: ApiRequest): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
-    const address = `${this.addresses.api}/${path.map(encodeURIComponent).join("/")}`;
-    const request = pipe(
-      HttpClientRequest.make(method)(address),
-      HttpClientRequest.setUrlParams(query ?? {}),
-      HttpClientRequest.bearerToken(token.accessToken),
-    );
-    const named = `${method} /${path.join("/")}`;
-    const answer = yield* this.send({
-      request: body === undefined ? request : pipe(request, HttpClientRequest.bodyText(JSON.stringify(body), "application/json")),
-      named,
-    });
+  *read({ token, path, query }: ApiRead): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
+    return yield* this.api({ token, path, request: pipe(HttpClientRequest.get(this.addressOf(path)), HttpClientRequest.setUrlParams(query)) });
+  }
+
+  *write({ token, method, path, body }: ApiWrite): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
+    const request = pipe(HttpClientRequest.make(method)(this.addressOf(path)), HttpClientRequest.bodyText(JSON.stringify(body), "application/json"));
+    return yield* this.api({ token, path, request });
+  }
+
+  private addressOf(path: ReadonlyArray<string>): string {
+    return `${this.addresses.api}/${path.map(encodeURIComponent).join("/")}`;
+  }
+
+  /** Sends a request with the connection's token, and says so when GitHub no longer accepts it. */
+  private *api({ token, path, request }: {
+    readonly token: GitHubToken;
+    readonly path: ReadonlyArray<string>;
+    readonly request: HttpClientRequest.HttpClientRequest;
+  }): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
+    const named = `${request.method} /${path.join("/")}`;
+    const answer = yield* this.send({ request: HttpClientRequest.bearerToken(request, token.accessToken), named });
     return answer.status === SIGN_IN_REFUSED_STATUS ? yield* refusedToken(named) : answer;
   }
 
@@ -86,20 +95,20 @@ class GitHubHttpImpl implements IGitHubHttp {
 
   private *send({ request, named }: { readonly request: HttpClientRequest.HttpClientRequest; readonly named: string }): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
     if (!mayReceiveToken(this.addresses.api) || !mayReceiveToken(this.addresses.web)) {
-      return yield* new GitHubFailure({ message: "GitHub's address isn't HTTPS, so nothing was sent" });
+      return yield* gitHubFailure("GitHub's address isn't HTTPS, so nothing was sent");
     }
     const exchange = Effect.gen({ self: this }, function* () {
       const response = yield* this.client.execute(pipe(
         request,
         HttpClientRequest.setHeaders({ accept: "application/json", "x-github-api-version": API_VERSION, "user-agent": "jive-connector" }),
       ));
-      return { status: response.status, location: response.headers["location"] ?? null, text: yield* response.text };
+      return { status: response.status, maybeLocation: Headers.get(response.headers, "location"), text: yield* response.text };
     });
     return yield* pipe(
       exchange,
       Effect.timeout(TIMEOUT),
       // The cause is dropped: an HTTP client's error can print its request, headers included.
-      Effect.mapError(() => new GitHubFailure({ message: `GitHub didn't answer ${named}` })),
+      Effect.mapError(() => gitHubFailure(`GitHub didn't answer ${named}`)),
     );
   }
 }

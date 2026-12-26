@@ -1,3 +1,4 @@
+import { Array as Arr, Option } from "effect";
 import type { ResourceTypeRef } from "jive-abstract-connector";
 import { gitHost } from "jive-resource-provider-git-host";
 import { staticSiteHost } from "jive-resource-provider-static-site-host";
@@ -61,9 +62,9 @@ export const credentialFor = ({ requested }: { readonly requested: ReadonlyArray
   if (requested.length === 0) return { status: "refused", reason: "no resource is checked" };
   const scopes = new Set<Scope>();
   for (const { provider, resourceType } of requested) {
-    const known = SCOPES_OF_TYPE.find((entry) => entry.provider === provider && entry.resourceType === resourceType);
-    if (known === undefined) return { status: "refused", reason: `GitHub offers no ${provider} resource type "${resourceType}"` };
-    for (const scope of known.scopes) scopes.add(scope);
+    const maybeKnown = Arr.findFirst(SCOPES_OF_TYPE, (entry) => entry.provider === provider && entry.resourceType === resourceType);
+    if (Option.isNone(maybeKnown)) return { status: "refused", reason: `GitHub offers no ${provider} resource type "${resourceType}"` };
+    for (const scope of maybeKnown.value.scopes) scopes.add(scope);
   }
   const asked = ordered(scopes);
   const abilities = asked.map((scope) => CAN_DO[scope]);

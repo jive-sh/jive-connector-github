@@ -1,4 +1,4 @@
-import { Option } from "effect";
+import { Array as Arr, Option, pipe } from "effect";
 
 /** GitHub's own rules for what it names, checked before a name reaches an address. */
 
@@ -22,10 +22,15 @@ export const isRepositoryName = (name: string): boolean => REPOSITORY.test(name)
 /** GitHub's own lasting number for a repository or an account, which a grant pins. */
 export const isNumericId = (id: string): boolean => NUMERIC_ID.test(id);
 
+/** Whether the text has one of ASCII's control characters: U+0000 to U+001F, or U+007F. */
+export const hasControlCharacter = (text: string): boolean => [...text].some((character) => character < " " || character === "\x7f");
+
 export const parseRepositoryId = (id: string): Option.Option<RepositoryName> => {
-  const [owner, name, ...rest] = id.split("/");
-  if (owner === undefined || name === undefined || rest.length > 0) return Option.none();
-  return isOrganizationName(owner) && isRepositoryName(name) ? Option.some({ owner, name }) : Option.none();
+  const parts = id.split("/");
+  return pipe(
+    Option.all({ owner: Arr.get(parts, 0), name: Arr.get(parts, 1) }),
+    Option.filter(({ owner, name }) => parts.length === 2 && isOrganizationName(owner) && isRepositoryName(name)),
+  );
 };
 
 /** The id grants and calls name a repository by. GitHub ignores the case of both parts. */

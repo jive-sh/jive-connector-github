@@ -1,9 +1,10 @@
 import { Effect, Layer, Option, pipe } from "effect";
-import type { SystemError } from "jive-abstract-connector";
+import type { OperationArgs, SystemError } from "jive-abstract-connector";
+import type { gitHost } from "jive-resource-provider-git-host";
 import { githubIdentity } from "../../identity";
 import { checkRuns } from "./checkRuns";
 import { credentialFor, LEGACY_RESOURCE_TYPES, resourceTypesCoveredBy, type RequestedResource } from "./credential";
-import { GitHubFailure, ofConnection } from "./failure";
+import { gitHubFailure, ofConnection, type GitHubFailure } from "./failure";
 import { gitHubHttpLayer, type GitHubAddresses } from "./http/impl";
 import type { GitHubHttp, GitHubToken } from "./http/interface";
 import * as organizations from "./organizations";
@@ -16,6 +17,9 @@ import { commitSource, dispatchLockPreparation, sourceWriteAccess, type SourceCo
 const NO_NARROWER_CREDENTIAL = "GitHub makes no narrower credential from this sign-in; a job fetches source by repositories.archiveLink";
 const PIN_UNSUPPORTED = "This GitHub connector cannot perform resource operations using an immutable ID grant";
 
+/** A read of a repository as the component hands it over: with the pin its caller may give, in Convex's form. */
+type Pinnable<Input> = Omit<Input, "maybePin"> & Pick<OperationArgs<typeof gitHost.resourceTypes.repository.operations.archiveLink>, "pin">;
+
 /**
  * GitHub as a connector's system: what `defineConnector` runs, each function after the grant it needs was checked. The
  * token is only ever in memory, and no function answers with it.
@@ -26,7 +30,7 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
     (input: Input & { readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>> }): Effect.Effect<A, SystemError> =>
       Option.isNone(input.maybeImmutableIds)
         ? ofConnection(run(() => step(input)))
-        : Effect.fail(new GitHubFailure({ message: PIN_UNSUPPORTED }));
+        : Effect.fail(gitHubFailure(PIN_UNSUPPORTED));
   return {
     system: githubIdentity.system,
     refusals: signIn.deviceRefusals,
@@ -37,7 +41,7 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
       readonly requested: ReadonlyArray<RequestedResource>;
     }) => run(function* () {
       const asked = credentialFor({ requested });
-      if (asked.status === "refused") return yield* new GitHubFailure({ message: asked.reason });
+      if (asked.status === "refused") return yield* gitHubFailure(asked.reason);
       const exchanged = yield* signIn.exchange({ blob, scopes: asked.scopes });
       return { ...exchanged, covers: [...resourceTypesCoveredBy(signIn.scopesOf(exchanged.credential.blob))] };
     }),
@@ -66,8 +70,8 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
         list: byName(repositories.list),
         update: byName(repositories.update),
         remove: byName(repositories.remove),
-        archiveLink: (input: Parameters<typeof repositories.archiveLink>[0]) => ofConnection(run(() => repositories.archiveLink(input))),
-        checkRuns: (input: Parameters<typeof checkRuns>[0]) => ofConnection(run(() => checkRuns(input))),
+        archiveLink: (input: Pinnable<Parameters<typeof repositories.archiveLink>[0]>) => ofConnection(run(() => repositories.archiveLink({ ...input, maybePin: Option.fromUndefinedOr(input.pin) }))),
+        checkRuns: (input: Pinnable<Parameters<typeof checkRuns>[0]>) => ofConnection(run(() => checkRuns({ ...input, maybePin: Option.fromUndefinedOr(input.pin) }))),
         sourceWriteAccess: (input: Parameters<typeof sourceWriteAccess>[0]) => ofConnection(run(() => sourceWriteAccess(input))),
         dispatchLockPreparation: (input: Parameters<typeof dispatchLockPreparation>[0]) => ofConnection(run(() => dispatchLockPreparation(input))),
         commitSource: (input: SourceCommit) => ofConnection(run(() => commitSource(input))),

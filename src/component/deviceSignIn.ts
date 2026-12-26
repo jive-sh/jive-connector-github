@@ -1,5 +1,5 @@
 import { v } from "convex/values";
-import { Effect, Option, Result } from "effect";
+import { Array as Arr, Effect, Option, Result, Schema } from "effect";
 import { defineDeviceSignIn, DeviceVerification, type DeviceSignInAttempt } from "jive-abstract-connector";
 import { api } from "./_generated/api";
 import { query } from "./_generated/server";
@@ -21,10 +21,11 @@ const deviceSignIn = defineDeviceSignIn({
   },
   approve: async (ctx, { owner, organization, uses, deviceCode, requested }): Promise<DeviceSignInAttempt> => {
     const blob = JSON.stringify({ deviceCode });
-    const [use] = uses;
     // An unconfigured reach belongs only to the organization that started the sign-in.
-    const answer = uses.length === 1 && use?.organization === organization && use.reach.length === 1 && use.reach[0] === "*"
-      ? await ctx.runAction(api.connection.connect, { organization, reach: use.reach, requested, blob })
+    const maybeUnconfigured = Option.filter(Arr.head(uses), (use) =>
+      uses.length === 1 && use.organization === organization && use.reach.length === 1 && use.reach.includes("*"));
+    const answer = Option.isSome(maybeUnconfigured)
+      ? await ctx.runAction(api.connection.connect, { organization, reach: maybeUnconfigured.value.reach, requested, blob })
       : await ctx.runAction(api.connection.connectShared, { owner, uses, requested, blob });
     if (answer.status === "connected") return {
       status: "connected", account: answer.account.name, maybeConnectionId: Option.some(answer.connection),
@@ -42,14 +43,24 @@ const deviceSignIn = defineDeviceSignIn({
 
 export const { start, reserve, cancelStart, activate, poll, claim, finishPoll, present } = deviceSignIn;
 
+/** Where a sign-in is, with null for what its state doesn't have. */
+const encodeDiagnostic = Schema.encodeSync(Schema.Struct({
+  createdAt: Schema.Number,
+  expiresAt: Schema.Number,
+  state: Schema.Literals(["starting", "waiting", "finished"]),
+  result: Schema.OptionFromNullOr(Schema.Literals(["connected", "denied", "expired", "refused"])),
+  pollAt: Schema.OptionFromNullOr(Schema.Number),
+  intervalMs: Schema.OptionFromNullOr(Schema.Number),
+}));
+
 /** Recent states only. The organization can diagnose a sign-in without opening its code or credential. */
 export const diagnostics = query({
   args: { organization: v.string() },
   handler: async (ctx, { organization }) => (await ctx.db.query("deviceSignIns")
-    .filter((q) => q.eq(q.field("organization"), organization)).order("desc").take(20)).map(({ _creationTime, expiresAt, state }) => ({
+    .filter((q) => q.eq(q.field("organization"), organization)).order("desc").take(20)).map(({ _creationTime, expiresAt, state }) => encodeDiagnostic({
       createdAt: _creationTime, expiresAt, state: state.status,
-      result: state.status === "finished" ? state.result.status : null,
-      pollAt: state.status === "waiting" ? state.pollAt : null,
-      intervalMs: state.status === "waiting" ? state.intervalMs : null,
+      result: state.status === "finished" ? Option.some(state.result.status) : Option.none(),
+      pollAt: state.status === "waiting" ? Option.some(state.pollAt) : Option.none(),
+      intervalMs: state.status === "waiting" ? Option.some(state.intervalMs) : Option.none(),
     })),
 });

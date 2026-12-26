@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Option } from "effect";
 import { packTar } from "modern-tar";
 import { siteFiles } from "../src/component/github/pages/archive";
 
@@ -8,7 +9,7 @@ const files = { "index.html": "<h1>docs</h1>", ".nojekyll": "", "a/b.js": "x".re
 
 async function archive(): Promise<Uint8Array<ArrayBuffer>> {
   const bytes = new TextEncoder();
-  return Bun.gzipSync(await packTar(Object.entries(files).map(([name, text]) => ({ header: { name, size: bytes.encode(text).byteLength }, body: bytes.encode(text) })))) as Uint8Array<ArrayBuffer>;
+  return new Uint8Array(Bun.gzipSync(await packTar(Object.entries(files).map(([name, text]) => ({ header: { name, size: bytes.encode(text).byteLength }, body: bytes.encode(text) })))));
 }
 
 /** The bytes in chunks of `size`, each given only when it is asked for, as a fetch's body does. */
@@ -35,6 +36,12 @@ describe("siteFiles", () => {
       expect(await read(inChunks(await archive(), size))).toEqual(files);
     }, 4000);
   }
+
+  test("reads one of thousands of files, more than its decoder holds at once", async () => {
+    const names = Array.from({ length: 3000 }, (_, index) => `page-${index}.html`);
+    const bytes = new Uint8Array(Bun.gzipSync(await packTar(names.map((name) => ({ header: { name, size: 0 }, body: new Uint8Array(0) })))));
+    expect(Object.keys(await read(inChunks(bytes, bytes.byteLength)))).toEqual(names);
+  }, 10_000);
 
   test("reads one with empty chunks in it", async () => {
     const bytes = await archive();
@@ -67,14 +74,14 @@ describe("siteFiles", () => {
 
   test("a refusal doesn't wait for a download whose cancel never finishes", async () => {
     const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
-      pull(controller) { controller.enqueue(new TextEncoder().encode("this is not gzip, whatever else it is") as Uint8Array<ArrayBuffer>); },
-      cancel: () => new Promise(() => undefined),
+      pull(controller) { controller.enqueue(new TextEncoder().encode("this is not gzip, whatever else it is")); },
+      cancel: () => new Promise(() => {}),
     });
     await expect(read(stream)).rejects.toThrow("isn't gzip");
   }, 4000);
 
   test("reads a multi-megabyte archive with pauses between files when WritableStreamDefaultController.signal is unsupported (Convex)", async () => {
-    const descriptor = Object.getOwnPropertyDescriptor(WritableStreamDefaultController.prototype, "signal");
+    const maybeDescriptor = Option.fromUndefinedOr(Object.getOwnPropertyDescriptor(WritableStreamDefaultController.prototype, "signal"));
     Object.defineProperty(WritableStreamDefaultController.prototype, "signal", {
       configurable: true,
       get() { throw new TypeError("WritableStreamDefaultController.prototype.signal is not supported"); },
@@ -94,7 +101,7 @@ describe("siteFiles", () => {
         header: { name, size: encoder.encode(text).byteLength },
         body: encoder.encode(text),
       })));
-      const bytes = Bun.gzipSync(tar) as Uint8Array<ArrayBuffer>;
+      const bytes = new Uint8Array(Bun.gzipSync(tar));
       const found: Record<string, string> = {};
       for await (const file of siteFiles(inChunks(bytes, 16_384))) {
         found[file.path] = new TextDecoder().decode(file.bytes);
@@ -102,8 +109,8 @@ describe("siteFiles", () => {
       }
       expect(found).toEqual(entries);
     } finally {
-      if (descriptor !== undefined) Object.defineProperty(WritableStreamDefaultController.prototype, "signal", descriptor);
-      else Reflect.deleteProperty(WritableStreamDefaultController.prototype, "signal");
+      Reflect.deleteProperty(WritableStreamDefaultController.prototype, "signal");
+      if (Option.isSome(maybeDescriptor)) Object.defineProperty(WritableStreamDefaultController.prototype, "signal", maybeDescriptor.value);
     }
   }, 10_000);
 });

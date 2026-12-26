@@ -1,38 +1,41 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { Effect, Result } from "effect";
+import { Array as Arr, Effect, Option, Result } from "effect";
 import type { ConnectFailed, ConnectHost, ConnectPage } from "jive-abstract-connector";
 import { githubIdentity } from "../src/client/index";
 import connect from "../src/connect/index";
 
 const VERIFIER = "verifier-".padEnd(43, "x");
 
+const onlyPage = (opened: ReadonlyArray<URL>): URL => Option.getOrThrow(Arr.head(opened));
+const redirectOf = (opened: URL): string => Option.getOrThrow(Option.fromNullOr(opened.searchParams.get("redirect_uri")));
+
 /** The extension, as far as this code uses it: it opens one page, and GitHub then sends the browser somewhere. */
-const host = (redirect: (opened: URL) => string, options: { readonly kind?: "extension" | "app"; readonly random?: ReadonlyArray<string> } = {}) => {
+const host = (redirect: (opened: URL) => string, kind: "extension" | "app" = "extension", given: ReadonlyArray<string> = ["state-value", VERIFIER]) => {
   const opened: Array<URL> = [];
   const filled: Array<unknown> = [];
-  const random = [...(options.random ?? ["state-value", VERIFIER])];
+  const random = [...given];
   const page: ConnectPage = {
     redirectTo: (match) => {
-      const url = new URL(redirect(opened[0]!));
+      const url = new URL(redirect(onlyPage(opened)));
       return match(url) ? Effect.succeed(url) : Effect.fail({ _tag: "ConnectFailed", reason: "never came back" } satisfies ConnectFailed);
     },
     fill: (fields) => Effect.sync(() => { filled.push(fields); }),
     read: () => Effect.succeed(""),
   };
   const value: ConnectHost = {
-    kind: options.kind ?? "extension",
+    kind,
     canReadPages: true,
     open: (url) => Effect.sync(() => { opened.push(new URL(url)); return page; }),
-    random: () => Effect.sync(() => random.shift() ?? ""),
+    random: () => Effect.sync(() => Option.getOrElse(Option.fromUndefinedOr(random.shift()), () => "")),
   };
   return { value, opened, filled };
 };
 const run = async (value: ConnectHost) => {
   const result = await Effect.runPromise(Effect.result(connect.run(value)));
-  return Result.isSuccess(result) ? { credential: result.success } : { failure: result.failure.reason };
+  return Result.mapError(result, ({ reason }) => reason);
 };
-const answered = (opened: URL, parameters: Readonly<Record<string, string>>) => `${opened.searchParams.get("redirect_uri")}?${new URLSearchParams(parameters)}`;
+const answered = (opened: URL, parameters: Readonly<Record<string, string>>) => `${redirectOf(opened)}?${new URLSearchParams(parameters).toString()}`;
 
 describe("the GitHub sign-in page", () => {
   test("declares the extension redirect flow and the app device flow", () => {
@@ -65,10 +68,10 @@ describe("the GitHub sign-in page", () => {
     const { value, opened } = host((page) => answered(page, { code: "c", state: "state-value" }));
     await run(value);
     expect(opened.length).toBe(1);
-    const page = opened[0]!;
+    const page = onlyPage(opened);
     expect(page.origin + page.pathname).toBe("https://github.com/login/oauth/authorize");
-    const { redirect_uri, ...rest } = Object.fromEntries(page.searchParams);
-    expect(rest).toEqual({
+    expect(Object.fromEntries(page.searchParams)).toEqual({
+      redirect_uri: "http://127.0.0.1:51739/callback",
       client_id: "178c6fc778ccc68e1d6a",
       scope: "repo read:org offline_access",
       state: "state-value",
@@ -77,20 +80,19 @@ describe("the GitHub sign-in page", () => {
       prompt: "select_account",
       allow_signup: "false",
     });
-    expect(redirect_uri).toBe("http://127.0.0.1:51739/callback");
   });
 
   test("brings back the one-time code with its verifier, and no token", async () => {
     const { value, opened, filled } = host((page) => answered(page, { code: "the-code", state: "state-value" }));
-    const { credential } = await run(value);
-    expect(JSON.parse(credential!.blob)).toEqual({ code: "the-code", codeVerifier: VERIFIER, redirectUri: opened[0]!.searchParams.get("redirect_uri") });
+    const { blob } = Result.getOrThrow(await run(value));
+    expect(blob).toBe(JSON.stringify({ code: "the-code", codeVerifier: VERIFIER, redirectUri: redirectOf(onlyPage(opened)) }));
     expect(filled).toEqual([]);
   });
 
   test("requests only read:org when the extension selects organizations", async () => {
     const { value, opened } = host((page) => answered(page, { code: "c", state: "state-value" }));
     await Effect.runPromise(connect.run(value, [{ provider: "git-host", resourceType: "organization" }]));
-    expect(opened[0]?.searchParams.get("scope")).toBe("read:org offline_access");
+    expect(onlyPage(opened).searchParams.getAll("scope")).toEqual(["read:org offline_access"]);
   });
 
   test.each<{ readonly name: string; readonly answer: Readonly<Record<string, string>>; readonly reason: string }>([
@@ -99,9 +101,10 @@ describe("the GitHub sign-in page", () => {
     { name: "a decline", answer: { error: "access_denied", state: "state-value" }, reason: "declined" },
     { name: "another refusal", answer: { error: "application_suspended", state: "state-value" }, reason: "application_suspended" },
     { name: "no code", answer: { state: "state-value" }, reason: "no code" },
+    { name: "an empty code", answer: { code: "", state: "state-value" }, reason: "no code" },
   ])("stops on $name", async ({ answer, reason }) => {
     const { value } = host((page) => answered(page, answer));
-    expect((await run(value)).failure).toContain(reason);
+    expect(await run(value)).toEqual(Result.fail(expect.stringContaining(reason)));
   });
 
   test.each([
@@ -109,8 +112,8 @@ describe("the GitHub sign-in page", () => {
     { name: "another host", address: "http://127.0.0.1.example.com/callback?code=c&state=state-value" },
     { name: "another path", address: "" },
   ])("takes no code from $name", async ({ address }) => {
-    const { value } = host((page) => address === "" ? `${new URL(page.searchParams.get("redirect_uri")!).origin}/other?code=c&state=state-value` : address);
-    expect((await run(value)).failure).toBe("never came back");
+    const { value } = host((page) => address === "" ? `${new URL(redirectOf(page)).origin}/other?code=c&state=state-value` : address);
+    expect(await run(value)).toEqual(Result.fail("never came back"));
   });
 
   test.each([
@@ -118,14 +121,14 @@ describe("the GitHub sign-in page", () => {
     { name: "empty", random: [] },
     { name: "the same as the state", random: [VERIFIER, VERIFIER] },
   ])("stops, opening nothing, when the verifier is $name", async ({ random }) => {
-    const { value, opened } = host(() => "", { random });
-    expect((await run(value)).failure).toContain("random");
+    const { value, opened } = host(() => "", "extension", random);
+    expect(await run(value)).toEqual(Result.fail(expect.stringContaining("random")));
     expect(opened).toEqual([]);
   });
 
   test("stops, opening nothing, in the app, which can't read the address GitHub answers with", async () => {
-    const { value, opened } = host(() => "", { kind: "app" });
-    expect((await run(value)).failure).toContain("extension");
+    const { value, opened } = host(() => "", "app");
+    expect(await run(value)).toEqual(Result.fail(expect.stringContaining("extension")));
     expect(opened).toEqual([]);
   });
 });

@@ -50,12 +50,15 @@ function* signIn(host: ConnectHost, requested: ReadonlyArray<RequestedResource>)
 
   const page = yield* host.open(address.href);
   const answer = yield* page.redirectTo((url) => `${url.origin}${url.pathname}` === REDIRECT_URI);
-  if (answer.searchParams.get("state") !== state) return yield* Effect.fail(failed("the answer isn't for this sign-in, so it wasn't used"));
-  const refusal = answer.searchParams.get("error");
-  if (refusal !== null) return yield* Effect.fail(failed(refusal === "access_denied" ? "the sign-in was declined on GitHub's page" : `GitHub refused the sign-in (${refusal})`));
-  const code = answer.searchParams.get("code");
-  if (code === null || code === "") return yield* Effect.fail(failed("GitHub sent no code back"));
-  return JSON.stringify({ code, codeVerifier, redirectUri: REDIRECT_URI });
+  const parameter = (name: string) => Option.fromNullOr(answer.searchParams.get(name));
+  if (!Option.contains(parameter("state"), state)) return yield* Effect.fail(failed("the answer isn't for this sign-in, so it wasn't used"));
+  const maybeRefusal = parameter("error");
+  if (Option.isSome(maybeRefusal)) {
+    return yield* Effect.fail(failed(maybeRefusal.value === "access_denied" ? "the sign-in was declined on GitHub's page" : `GitHub refused the sign-in (${maybeRefusal.value})`));
+  }
+  const maybeCode = Option.filter(parameter("code"), (code) => code !== "");
+  if (Option.isNone(maybeCode)) return yield* Effect.fail(failed("GitHub sent no code back"));
+  return JSON.stringify({ code: maybeCode.value, codeVerifier, redirectUri: REDIRECT_URI });
 }
 
 export const connect = {

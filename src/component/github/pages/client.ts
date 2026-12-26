@@ -1,6 +1,7 @@
-import { Duration, Effect, Option, Schema, SchemaIssue, pipe } from "effect";
-import { HttpClient, HttpClientRequest, type HttpClientResponse } from "effect/http";
-import { GitHubFailure, refusedToken, SIGN_IN_REFUSED_STATUS } from "../failure";
+import { Duration, Effect, Equal, Option, Schema, SchemaIssue, pipe } from "effect";
+import { Headers, HttpClient, HttpClientRequest, type HttpClientResponse } from "effect/http";
+import { ErrorBody } from "../answers";
+import { gitHubFailure, refusedToken, SIGN_IN_REFUSED_STATUS, type GitHubFailure } from "../failure";
 
 /** The repository a site is of. GitHub reads both names ignoring case. */
 export interface Repository {
@@ -11,16 +12,16 @@ export interface Repository {
 export const repositoryName = ({ owner, name }: Repository): string => `${owner}/${name}`;
 
 export interface PagesSite {
-  readonly buildType: Option.Option<"legacy" | "workflow">;
-  readonly source: Option.Option<{ readonly branch: string; readonly path: string }>;
-  readonly domain: Option.Option<string>;
+  readonly maybeBuildType: Option.Option<"legacy" | "workflow">;
+  readonly maybeSource: Option.Option<{ readonly branch: string; readonly path: string }>;
+  readonly maybeDomain: Option.Option<string>;
   readonly url: string;
 }
 
 export interface PagesBuild {
   readonly status: string;
   readonly commit: string;
-  readonly error: Option.Option<string>;
+  readonly maybeError: Option.Option<string>;
 }
 
 export interface TreeFile {
@@ -69,7 +70,7 @@ const BuildResponse = Schema.Struct({
   error: Schema.Struct({ message: Schema.OptionFromNullOr(Schema.String) }),
 });
 
-const buildOf = ({ status, commit, error }: typeof BuildResponse.Type): PagesBuild => ({ status, commit, error: error.message });
+const buildOf = ({ status, commit, error }: typeof BuildResponse.Type): PagesBuild => ({ status, commit, maybeError: error.message });
 
 const RefResponse = Schema.Struct({ object: Sha });
 const CommitResponse = Schema.Struct({ tree: Sha });
@@ -84,6 +85,9 @@ const REPOSITORIES_PAGE = 100;
 /** How many of a site's builds GitHub lists at most in one answer. */
 const BUILDS_PAGE = 100;
 
+/** A change of a site's domain as GitHub takes it: null for none. */
+const encodeDomain = Schema.encodeSync(Schema.Struct({ cname: Schema.OptionFromNullOr(Schema.String) }));
+
 /** One answer of GitHub's, its body read once. */
 interface Answer {
   readonly status: number;
@@ -91,22 +95,20 @@ interface Answer {
 }
 
 /** GitHub's own reason, which names the missing permission or scope when that is the cause. */
-function reasonOf({ text }: Answer): string {
-  const maybeBody = Option.liftThrowable((value: string): unknown => JSON.parse(value))(text);
-  return Option.match(maybeBody, {
-    onNone: () => "no reason given",
-    onSome: (body) => typeof body === "object" && body !== null && "message" in body && typeof body.message === "string" ? body.message : "no reason given",
-  });
-}
+const reasonOf = ({ text }: Answer): string =>
+  Option.match(Schema.decodeUnknownOption(ErrorBody)(text), { onNone: () => "no reason given", onSome: ({ message }) => message });
 
 /** How long to wait before asking again, or none when the answer isn't a throttle (https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api). */
 function throttleWait(response: HttpClientResponse.HttpClientResponse, answer: Answer): Option.Option<Duration.Duration> {
   if (answer.status !== 403 && answer.status !== 429) return Option.none();
-  const retryAfter = Number(response.headers["retry-after"]);
-  if (Number.isFinite(retryAfter) && retryAfter > 0) return Option.some(Duration.seconds(retryAfter));
-  if (response.headers["x-ratelimit-remaining"] === "0") {
-    const wait = Number(response.headers["x-ratelimit-reset"]) * 1000 - Date.now();
-    return Option.some(Duration.millis(Number.isFinite(wait) ? Math.max(wait, 1000) : Duration.toMillis(DEFAULT_THROTTLE_WAIT)));
+  const numberIn = (header: string) => pipe(Headers.get(response.headers, header), Option.map(Number), Option.filter(Number.isFinite));
+  const maybeRetryAfter = Option.filter(numberIn("retry-after"), (seconds) => seconds > 0);
+  if (Option.isSome(maybeRetryAfter)) return Option.some(Duration.seconds(maybeRetryAfter.value));
+  if (Option.contains(Headers.get(response.headers, "x-ratelimit-remaining"), "0")) {
+    return Option.some(Option.match(numberIn("x-ratelimit-reset"), {
+      onNone: () => DEFAULT_THROTTLE_WAIT,
+      onSome: (reset) => Duration.millis(Math.max(reset * 1000 - Date.now(), 1000)),
+    }));
   }
   return answer.status === 429 || /secondary rate limit|abuse/i.test(reasonOf(answer)) ? Option.some(DEFAULT_THROTTLE_WAIT) : Option.none();
 }
@@ -118,7 +120,7 @@ function throttleWait(response: HttpClientResponse.HttpClientResponse, answer: A
 export class GitHub {
   constructor(
     private readonly client: HttpClient.HttpClient,
-    private readonly input: { readonly apiUrl: string; readonly accessToken: string; readonly ownedRepository?: OwnedRepository },
+    private readonly input: { readonly apiUrl: string; readonly accessToken: string; readonly maybeOwnedRepository: Option.Option<OwnedRepository> },
   ) {}
 
   /** The site, or none when the repository has no GitHub Pages site (or the account can't see the repository). */
@@ -126,8 +128,8 @@ export class GitHub {
     const path = this.path(repository, "pages");
     const answer = yield* this.send(HttpClientRequest.get(path));
     if (answer.status === 404) return Option.none();
-    const site = yield* this.decode({ answer, path, schema: SiteResponse });
-    return Option.some({ buildType: site.build_type, source: site.source, domain: site.cname, url: site.html_url });
+    const site = yield* this.decode({ answer, path, schema: SiteResponse, expected: 200 });
+    return Option.some({ maybeBuildType: site.build_type, maybeSource: site.source, maybeDomain: site.cname, url: site.html_url });
   }
 
   /** Makes the repository's site, served from `branch` at `path`. */
@@ -138,16 +140,18 @@ export class GitHub {
     if (answer.status !== 201 && answer.status !== 409) return yield* this.refusal({ answer, what: `POST ${path}` });
   }
 
-  *changeSite(input: {
-    readonly repository: Repository;
-    readonly source?: { readonly branch: string; readonly path: string };
-    readonly domain?: Option.Option<string>;
-  }): Effect.fn.Return<void, GitHubFailure> {
-    const path = this.path(input.repository, "pages");
-    const body = {
-      ...(input.source === undefined ? {} : { build_type: "legacy", source: input.source }),
-      ...(input.domain === undefined ? {} : { cname: Option.getOrNull(input.domain) }),
-    };
+  /** Serves the site from `branch` at `path`. */
+  *changeSource(input: { readonly repository: Repository; readonly branch: string; readonly path: string }): Effect.fn.Return<void, GitHubFailure> {
+    yield* this.changeSite(input.repository, { build_type: "legacy", source: { branch: input.branch, path: input.path } });
+  }
+
+  /** Serves the site at the domain, or at none of its own. */
+  *changeDomain(input: { readonly repository: Repository; readonly maybeDomain: Option.Option<string> }): Effect.fn.Return<void, GitHubFailure> {
+    yield* this.changeSite(input.repository, encodeDomain({ cname: input.maybeDomain }));
+  }
+
+  private *changeSite(repository: Repository, body: unknown): Effect.fn.Return<void, GitHubFailure> {
+    const path = this.path(repository, "pages");
     const answer = yield* this.send(this.withBody(HttpClientRequest.put(path), body));
     if (answer.status !== 204 && answer.status !== 200) return yield* this.refusal({ answer, what: `PUT ${path}` });
   }
@@ -165,7 +169,7 @@ export class GitHub {
     const path = this.path(repository, `pages/builds?per_page=${BUILDS_PAGE}`);
     const answer = yield* this.send(HttpClientRequest.get(path));
     if (answer.status === 404) return [];
-    const builds = yield* this.decode({ answer, path, schema: Schema.Array(BuildResponse) });
+    const builds = yield* this.decode({ answer, path, schema: Schema.Array(BuildResponse), expected: 200 });
     return builds.map(buildOf);
   }
 
@@ -174,20 +178,20 @@ export class GitHub {
     const path = this.path(input.repository, `git/ref/heads/${input.branch}`);
     const answer = yield* this.send(HttpClientRequest.get(path));
     if (answer.status === 404) return Option.none();
-    const { object } = yield* this.decode({ answer, path, schema: RefResponse });
+    const { object } = yield* this.decode({ answer, path, schema: RefResponse, expected: 200 });
     return Option.some(object.sha);
   }
 
   *commitTree(input: { readonly repository: Repository; readonly commit: string }): Effect.fn.Return<string, GitHubFailure> {
     const path = this.path(input.repository, `git/commits/${input.commit}`);
-    const { tree } = yield* this.decode({ answer: yield* this.send(HttpClientRequest.get(path)), path, schema: CommitResponse });
+    const { tree } = yield* this.decode({ answer: yield* this.send(HttpClientRequest.get(path)), path, schema: CommitResponse, expected: 200 });
     return tree.sha;
   }
 
   /** Every file of a tree; `complete` is false when GitHub shortened the list, as it does past 100,000 entries or 7 MB. */
   *treeFiles(input: { readonly repository: Repository; readonly tree: string }): Effect.fn.Return<{ readonly files: ReadonlyArray<TreeFile>; readonly complete: boolean }, GitHubFailure> {
     const path = this.path(input.repository, `git/trees/${input.tree}?recursive=1`);
-    const tree = yield* this.decode({ answer: yield* this.send(HttpClientRequest.get(path)), path, schema: TreeResponse });
+    const tree = yield* this.decode({ answer: yield* this.send(HttpClientRequest.get(path)), path, schema: TreeResponse, expected: 200 });
     return { files: tree.tree.filter(({ type }) => type === "blob").map(({ path: file, sha }) => ({ path: file, sha })), complete: !tree.truncated };
   }
 
@@ -228,7 +232,7 @@ export class GitHub {
     // GitHub answers 422 to a refused move and to other invalid requests alike, so where the branch is now decides.
     if (answer.status === 409 || answer.status === 422) {
       const maybeNow = yield* this.branchHead({ repository, branch });
-      if (Option.getOrNull(maybeNow) !== Option.getOrNull(input.maybeFrom)) return false;
+      if (!Equal.equals(maybeNow, input.maybeFrom)) return false;
     }
     return yield* this.refusal({ answer, what: `moving ${repositoryName(repository)}'s ${branch}` });
   }
@@ -245,7 +249,7 @@ export class GitHub {
         path = `${account}/repos?per_page=${REPOSITORIES_PAGE}&page=${page}`;
         answer = yield* this.send(HttpClientRequest.get(path));
       }
-      const repositories = yield* this.decode({ answer, path, schema: RepositoriesResponse });
+      const repositories = yield* this.decode({ answer, path, schema: RepositoriesResponse, expected: 200 });
       found.push(...repositories.filter(({ has_pages }) => has_pages).map((repository) => ({ owner: repository.owner.login, name: repository.name })));
       if (repositories.length < REPOSITORIES_PAGE) return found;
     }
@@ -258,7 +262,7 @@ export class GitHub {
    * outside the verified owner.
    */
   private path({ owner, name }: Repository, rest: string): string {
-    const target = this.input.ownedRepository ?? { owner, name };
+    const target = Option.getOrElse(this.input.maybeOwnedRepository, () => ({ owner, name }));
     return `repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.name)}/${rest}`;
   }
 
@@ -270,13 +274,13 @@ export class GitHub {
   private *send(request: HttpClientRequest.HttpClientRequest): Effect.fn.Return<Answer, GitHubFailure> {
     const what = `${request.method} ${request.url}`;
     for (let retries = 0; ; retries += 1) {
-      const owned = this.input.ownedRepository;
-      if (owned !== undefined) yield* this.verifyOwner(owned);
+      const { maybeOwnedRepository } = this.input;
+      if (Option.isSome(maybeOwnedRepository)) yield* this.verifyOwner(maybeOwnedRepository.value);
       const { response, answer } = yield* this.request(request);
       const maybeWait = throttleWait(response, answer);
       if (Option.isNone(maybeWait)) return answer;
       if (retries >= THROTTLED_RETRIES || Duration.toMillis(maybeWait.value) > Duration.toMillis(LONGEST_THROTTLE_WAIT)) {
-        return yield* new GitHubFailure({ message: `GitHub is limiting this account's requests (${what}): ${reasonOf(answer)}; try again in ${Duration.format(maybeWait.value)}` });
+        return yield* gitHubFailure(`GitHub is limiting this account's requests (${what}): ${reasonOf(answer)}; try again in ${Duration.format(maybeWait.value)}`);
       }
       yield* Effect.sleep(maybeWait.value);
     }
@@ -286,10 +290,10 @@ export class GitHub {
   private *verifyOwner(owned: OwnedRepository): Effect.fn.Return<void, GitHubFailure> {
     const path = `repositories/${owned.repositoryId}`;
     const { answer } = yield* this.request(HttpClientRequest.get(path));
-    const repository = yield* this.decode({ answer, path, schema: RepositoryIdentity });
+    const repository = yield* this.decode({ answer, path, schema: RepositoryIdentity, expected: 200 });
     if (String(repository.id) !== owned.repositoryId || String(repository.owner.id) !== owned.ownerId ||
       repository.owner.login.toLowerCase() !== owned.owner || repository.name.toLowerCase() !== owned.name) {
-      return yield* new GitHubFailure({ message: "GitHub's repository or owner no longer matches the verified Pages deploy" });
+      return yield* gitHubFailure("GitHub's repository or owner no longer matches the verified Pages deploy");
     }
   }
 
@@ -304,10 +308,10 @@ export class GitHub {
     const response = yield* pipe(
       this.client.execute(authorized),
       // Only the failure's kind: the HTTP client's own text quotes the request.
-      Effect.mapError((error) => new GitHubFailure({ message: `GitHub can't be reached (${what}): ${error.reason._tag}` })),
+      Effect.mapError((error) => gitHubFailure(`GitHub can't be reached (${what}): ${error.reason._tag}`)),
     );
     if (response.status === SIGN_IN_REFUSED_STATUS) return yield* refusedToken(what);
-    const text = yield* pipe(response.text, Effect.mapError(() => new GitHubFailure({ message: `GitHub's answer to ${what} ended early` })));
+    const text = yield* pipe(response.text, Effect.mapError(() => gitHubFailure(`GitHub's answer to ${what} ended early`)));
     return { response, answer: { status: response.status, text } };
   }
 
@@ -315,19 +319,19 @@ export class GitHub {
     readonly answer: Answer;
     readonly path: string;
     readonly schema: S;
-    readonly expected?: number;
+    readonly expected: 200 | 201;
   }): Effect.fn.Return<S["Type"], GitHubFailure> {
     const { answer, path } = input;
-    if (answer.status !== (input.expected ?? 200)) return yield* this.refusal({ answer, what: path });
+    if (answer.status !== input.expected) return yield* this.refusal({ answer, what: path });
     const maybeBody = Option.liftThrowable((value: string): unknown => JSON.parse(value))(answer.text);
-    if (Option.isNone(maybeBody)) return yield* new GitHubFailure({ message: `GitHub answered ${path} with a body that isn't JSON` });
+    if (Option.isNone(maybeBody)) return yield* gitHubFailure(`GitHub answered ${path} with a body that isn't JSON`);
     return yield* pipe(
       Schema.decodeUnknownEffect(input.schema)(maybeBody.value),
-      Effect.mapError((error) => new GitHubFailure({ message: `GitHub's answer to ${path} isn't in the shape this connector reads: ${formatIssue(error.issue)}` })),
+      Effect.mapError((error) => gitHubFailure(`GitHub's answer to ${path} isn't in the shape this connector reads: ${formatIssue(error.issue)}`)),
     );
   }
 
   private *refusal(input: { readonly answer: Answer; readonly what: string }): Effect.fn.Return<never, GitHubFailure> {
-    return yield* new GitHubFailure({ message: `GitHub answered ${input.what} with HTTP ${input.answer.status}: ${reasonOf(input.answer)}` });
+    return yield* gitHubFailure(`GitHub answered ${input.what} with HTTP ${input.answer.status}: ${reasonOf(input.answer)}`);
   }
 }

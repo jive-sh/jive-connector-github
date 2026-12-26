@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { Option, Schema, pipe } from "effect";
+import { bodyOf, empty, json, segmentsOf } from "./json";
 
 /**
  * GitHub's REST API as this connector calls it, with git's own semantics: a blob, tree and commit are content-addressed,
@@ -18,14 +20,51 @@ interface Commit {
 export interface FakeBuild {
   status: string;
   commit: string;
-  error: { message: string | null };
+  maybeError: Option.Option<string>;
 }
 
+/** A Pages site. What it has none of, GitHub sends as null; `source` is left out instead. */
 interface Pages {
-  build_type: "legacy" | "workflow" | null;
-  source: { branch: string; path: string } | undefined;
-  cname: string | null;
+  readonly maybeBuildType: Option.Option<"legacy" | "workflow">;
+  readonly maybeSource: Option.Option<{ readonly branch: string; readonly path: string }>;
+  readonly maybeDomain: Option.Option<string>;
 }
+
+/** The site jive-sh/docs has: served from gh-pages, with no domain of its own. */
+export const SERVED: Pages = {
+  maybeBuildType: Option.some("legacy"),
+  maybeSource: Option.some({ branch: "gh-pages", path: "/" }),
+  maybeDomain: Option.none(),
+};
+
+interface Asked {
+  readonly method: string;
+  readonly path: string;
+  readonly maybeAuthorization: Option.Option<string>;
+  /** The body's text, "" for a request without one. */
+  readonly body: string;
+}
+
+const Source = Schema.Struct({ branch: Schema.String, path: Schema.String });
+const NewSite = Schema.Struct({ build_type: Schema.Literals(["legacy", "workflow"]), source: Source });
+/** A null domain clears it, and a missing one leaves it as it is. */
+const ChangedSite = Schema.Struct({
+  build_type: Schema.OptionFromOptionalKey(Schema.Literals(["legacy", "workflow"])),
+  source: Schema.OptionFromOptionalKey(Source),
+  cname: Schema.OptionFromOptionalKey(Schema.OptionFromNullOr(Schema.String)),
+});
+const NewBlob = Schema.Struct({ content: Schema.String, encoding: Schema.Literals(["base64", "utf-8"]) });
+export const NewTree = Schema.Struct({
+  tree: Schema.Array(Schema.Struct({ path: Schema.String, sha: Schema.OptionFromOptionalKey(Schema.String), content: Schema.OptionFromOptionalKey(Schema.String) })),
+});
+const NewCommit = Schema.Struct({ tree: Schema.String, parents: Schema.Array(Schema.String), message: Schema.String });
+const NewRef = Schema.Struct({ ref: Schema.String, sha: Schema.String });
+const MovedRef = Schema.Struct({ sha: Schema.String, force: Schema.Boolean });
+
+/** What follows `prefix` in `text`, or none when it starts otherwise. */
+const after = (text: string, prefix: string): Option.Option<string> => (text.startsWith(prefix) ? Option.some(text.slice(prefix.length)) : Option.none());
+/** What a map holds for a key the test knows it has. */
+const held = <A>(map: ReadonlyMap<string, A>, key: string): A => Option.getOrThrowWith(Option.fromUndefinedOr(map.get(key)), () => new Error(`the fake has no ${key}`));
 
 export class FakeGitHub {
   readonly blobs = new Map<string, Uint8Array>();
@@ -33,48 +72,62 @@ export class FakeGitHub {
   readonly trees = new Map<string, ReadonlyMap<string, string>>();
   readonly commits = new Map<string, Commit>();
   readonly refs = new Map<string, string>();
-  readonly requests: Array<{ readonly method: string; readonly path: string; readonly authorization: string | null; readonly body: any }> = [];
+  readonly requests: Array<Asked> = [];
   builds: Array<FakeBuild> = [];
-  pages: Pages | null = { build_type: "legacy", source: { branch: "gh-pages", path: "/" }, cname: null };
+  maybePages: Option.Option<Pages> = Option.some(SERVED);
   /** Called as a request arrives, before it is answered: how a test makes something else happen meanwhile. */
-  onRequest: (request: { readonly method: string; readonly path: string }) => void = () => undefined;
+  onRequest: (request: Asked) => void = () => {};
   /** Answers given instead of the API's own, in order, to requests the test names. */
-  intercept: (request: { readonly method: string; readonly path: string }) => Response | null = () => null;
+  intercept: (request: Asked) => Option.Option<Response> = () => Option.none();
   token = "gho_connection";
   identity = { id: 42, name: "docs", owner: { id: 1001, login: "jive-sh" }, default_branch: "main" };
-  private readonly server: ReturnType<typeof Bun.serve>;
-
-  constructor() {
-    this.server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request) => this.handle(request) });
-  }
+  private readonly server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request) => this.handle(request) });
 
   get url(): string {
-    return `http://127.0.0.1:${this.server.port}`;
+    return this.server.url.origin;
   }
 
   stop(): void {
-    this.server.stop(true);
+    this.server.stop(true).catch(() => {});
+  }
+
+  /** The commit a branch the test made is at. */
+  head(branch: string): string {
+    return held(this.refs, branch);
+  }
+
+  /** The commit a branch the test made is at, with its parents, tree and message. */
+  headCommit(branch: string): Commit {
+    return held(this.commits, this.head(branch));
+  }
+
+  treeOf(branch: string): ReadonlyMap<string, string> {
+    return held(this.trees, this.headCommit(branch).tree);
   }
 
   /** Puts files on a branch as one commit, as someone pushing would. */
-  push(input: { readonly branch: string; readonly files: Readonly<Record<string, string | Uint8Array>>; readonly build?: string }): string {
+  push(input: { readonly branch: string; readonly files: Readonly<Record<string, string | Uint8Array>> }): string {
     const files = new Map(Object.entries(input.files).map(([path, value]) => {
       const bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
       const sha = gitBlobSha(bytes);
       this.blobs.set(sha, bytes);
       return [path, sha] as const;
     }));
-    const parent = this.refs.get(input.branch);
-    const commit = this.addCommit({ tree: this.addTree(files), parents: parent === undefined ? [] : [parent], message: "pushed" });
+    const commit = this.addCommit({ tree: this.addTree(files), parents: Option.toArray(Option.fromUndefinedOr(this.refs.get(input.branch))), message: "pushed" });
     this.refs.set(input.branch, commit);
-    if (input.build !== undefined) this.builds.unshift({ status: input.build, commit, error: { message: input.build === "errored" ? "Page build failed." : null } });
+    return commit;
+  }
+
+  /** The same, and GitHub's build of the commit as it is now. */
+  pushBuilt(input: { readonly branch: string; readonly files: Readonly<Record<string, string | Uint8Array>>; readonly build: string }): string {
+    const commit = this.push(input);
+    this.builds.unshift({ status: input.build, commit, maybeError: input.build === "errored" ? Option.some("Page build failed.") : Option.none() });
     return commit;
   }
 
   /** The files a branch holds, by path, as text. */
   filesOf(branch: string): Record<string, string> {
-    const commit = this.commits.get(this.refs.get(branch)!)!;
-    return Object.fromEntries([...this.trees.get(commit.tree)!].map(([path, sha]) => [path, new TextDecoder().decode(this.blobs.get(sha)!)]));
+    return Object.fromEntries([...this.treeOf(branch)].map(([path, sha]) => [path, new TextDecoder().decode(held(this.blobs, sha))]));
   }
 
   private addTree(files: ReadonlyMap<string, string>): string {
@@ -91,108 +144,134 @@ export class FakeGitHub {
 
   private descends(commit: string, ancestor: string): boolean {
     if (commit === ancestor) return true;
-    return this.commits.get(commit)!.parents.some((parent) => this.descends(parent, ancestor));
+    return held(this.commits, commit).parents.some((parent) => this.descends(parent, ancestor));
   }
 
   private async handle(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-    const path = url.pathname.slice(1);
-    const body: any = request.method === "GET" || request.method === "DELETE" ? null : await request.json();
-    this.requests.push({ method: request.method, path, authorization: request.headers.get("authorization"), body });
-    this.onRequest({ method: request.method, path });
-    const intercepted = this.intercept({ method: request.method, path });
-    if (intercepted !== null) return intercepted;
-    const json = (status: number, value: unknown) => Response.json(value, { status });
-    if (request.headers.get("authorization") !== `Bearer ${this.token}`) return json(401, { message: "Bad credentials" });
-    const at = (prefix: string): string | null => path.startsWith(prefix) ? path.slice(prefix.length) : null;
-    if (path === "repositories/42") return json(200, this.identity);
-    const numeric = at("repositories/42/");
-    if (numeric !== null) return this.handleSite({ method: request.method, rest: numeric, body, json });
-    const repository = /^repos\/([^/]+)\/([^/]+)\//.exec(path);
-    if (repository === null) {
-      if (/^orgs\/jive-sh\/repos$/.test(path)) return json(200, [{ name: "docs", owner: { login: "jive-sh" }, has_pages: this.pages !== null }, { name: "jive", owner: { login: "jive-sh" }, has_pages: false }]);
-      return json(404, { message: "Not Found" });
+    const path = new URL(request.url).pathname.slice(1);
+    const asked = { method: request.method, path, maybeAuthorization: Option.fromNullOr(request.headers.get("authorization")), body: await request.text() };
+    this.requests.push(asked);
+    this.onRequest(asked);
+    const maybeIntercepted = this.intercept(asked);
+    if (Option.isSome(maybeIntercepted)) return maybeIntercepted.value;
+    if (!Option.contains(asked.maybeAuthorization, `Bearer ${this.token}`)) return json({ message: "Bad credentials" }, 401);
+    if (path === "repositories/42") return json(this.identity);
+    if (path === "orgs/jive-sh/repos") {
+      return json([{ name: "docs", owner: { login: "jive-sh" }, has_pages: Option.isSome(this.maybePages) }, { name: "jive", owner: { login: "jive-sh" }, has_pages: false }]);
     }
-    if (`${repository[1]}/${repository[2]}`.toLowerCase() !== "jive-sh/docs") return json(404, { message: "Not Found" });
-    return this.handleSite({ method: request.method, rest: at(repository[0])!, body, json });
+    const segments = segmentsOf(path);
+    if (segments.is(0, "repositories") && segments.is(1, "42")) return this.handleSite(asked, segments.after(2).text);
+    if (!segments.is(0, "repos") || `${segments.at(1)}/${segments.at(2)}`.toLowerCase() !== "jive-sh/docs") return json({ message: "Not Found" }, 404);
+    return this.handleSite(asked, segments.after(3).text);
   }
 
-  private handleSite({ method, rest, body, json }: { method: string; rest: string; body: any; json: (status: number, value: unknown) => Response }): Response {
-    if (rest === "pages") {
-      if (method === "POST") {
-        if (this.pages !== null) return json(409, { message: "GitHub Pages is already enabled." });
-        if (!this.refs.has(body.source.branch)) return json(422, { message: "The gh-pages branch must exist before GitHub Pages can be built." });
-        this.pages = { build_type: body.build_type, source: body.source, cname: null };
-        return json(201, this.siteAnswer());
-      }
-      if (this.pages === null) return json(404, { message: "Not Found" });
-      if (method === "DELETE") { this.pages = null; return new Response(null, { status: 204 }); }
-      if (method === "PUT") {
-        if (body.source !== undefined) { this.pages.source = body.source; this.pages.build_type = body.build_type; }
-        if (body.cname !== undefined) this.pages.cname = body.cname;
-        return new Response(null, { status: 204 });
-      }
-      return json(200, this.siteAnswer());
+  private handleSite({ method, body }: Asked, rest: string): Response {
+    if (rest === "pages") return this.handlePages(method, body);
+    if (rest === "pages/builds") {
+      return json(this.builds.map(({ status, commit, maybeError }) => ({ url: "", pusher: Option.none(), duration: 0, created_at: "", updated_at: "", status, commit, error: { message: maybeError } })));
     }
-    if (rest === "pages/builds") return json(200, this.builds.map((build) => ({ url: "", pusher: null, duration: 0, created_at: "", updated_at: "", ...build })));
-    const refRead = rest.startsWith("git/ref/heads/") ? rest.slice("git/ref/heads/".length) : null;
-    if (refRead !== null) return this.refs.has(refRead) ? json(200, { ref: `refs/heads/${refRead}`, object: { sha: this.refs.get(refRead), type: "commit" } }) : json(404, { message: "Not Found" });
-    const commitRead = /^git\/commits\/(.+)$/.exec(rest);
-    if (commitRead !== null) return json(200, { sha: commitRead[1], tree: { sha: this.commits.get(commitRead[1]!)!.tree } });
-    const treeRead = /^git\/trees\/(.+)$/.exec(rest);
-    if (treeRead !== null) return json(200, { sha: treeRead[1], truncated: false, tree: [...this.trees.get(treeRead[1]!)!].map(([file, sha]) => ({ path: file, type: "blob", mode: "100644", sha })) });
+    const maybeRefRead = after(rest, "git/ref/heads/");
+    if (Option.isSome(maybeRefRead)) {
+      const branch = maybeRefRead.value;
+      return this.refs.has(branch) ? json({ ref: `refs/heads/${branch}`, object: { sha: this.head(branch), type: "commit" } }) : json({ message: "Not Found" }, 404);
+    }
+    const maybeCommitRead = after(rest, "git/commits/");
+    if (Option.isSome(maybeCommitRead)) return json({ sha: maybeCommitRead.value, tree: { sha: held(this.commits, maybeCommitRead.value).tree } });
+    const maybeTreeRead = after(rest, "git/trees/");
+    if (Option.isSome(maybeTreeRead)) {
+      return json({ sha: maybeTreeRead.value, truncated: false, tree: [...held(this.trees, maybeTreeRead.value)].map(([file, sha]) => ({ path: file, type: "blob", mode: "100644", sha })) });
+    }
     if (rest === "git/blobs") {
-      const bytes = new Uint8Array(Buffer.from(body.content, body.encoding === "base64" ? "base64" : "utf8"));
+      const { content, encoding } = bodyOf(NewBlob, body);
+      const bytes = new Uint8Array(Buffer.from(content, encoding));
       const sha = gitBlobSha(bytes);
       this.blobs.set(sha, bytes);
-      return json(201, { sha });
+      return json({ sha }, 201);
     }
-    if (rest === "git/trees") {
-      const files = new Map<string, string>();
-      for (const entry of body.tree) {
-        if (entry.sha !== undefined && entry.content !== undefined) return json(422, { message: "sha and content" });
-        if (entry.content !== undefined) {
-          const bytes = new TextEncoder().encode(entry.content);
-          const sha = gitBlobSha(bytes);
-          this.blobs.set(sha, bytes);
-          files.set(entry.path, sha);
-        } else {
-          if (!this.blobs.has(entry.sha)) return json(422, { message: `tree.sha ${entry.sha} is not a valid blob` });
-          files.set(entry.path, entry.sha);
-        }
-      }
-      return json(201, { sha: this.addTree(files) });
-    }
-    if (rest === "git/commits") return json(201, { sha: this.addCommit({ tree: body.tree, parents: body.parents, message: body.message }) });
+    if (rest === "git/trees") return this.handleTree(body);
+    if (rest === "git/commits") return json({ sha: this.addCommit(bodyOf(NewCommit, body)) }, 201);
     if (rest === "git/refs") {
-      const branch = body.ref.slice("refs/heads/".length);
-      if (this.refs.has(branch)) return json(422, { message: "Reference already exists" });
-      this.moved({ branch, commit: body.sha });
-      return json(201, {});
+      const { ref, sha } = bodyOf(NewRef, body);
+      const branch = ref.slice("refs/heads/".length);
+      if (this.refs.has(branch)) return json({ message: "Reference already exists" }, 422);
+      this.moved({ branch, commit: sha });
+      return json({}, 201);
     }
-    const refWrite = /^git\/refs\/heads\/(.+)$/.exec(rest);
-    if (refWrite !== null && method === "PATCH") {
-      const branch = refWrite[1]!;
-      if (body.force !== true && !this.descends(body.sha, this.refs.get(branch)!)) return json(422, { message: "Update is not a fast forward" });
-      this.moved({ branch, commit: body.sha });
-      return json(200, {});
+    const maybeRefWrite = method === "PATCH" ? after(rest, "git/refs/heads/") : Option.none();
+    if (Option.isSome(maybeRefWrite)) {
+      const branch = maybeRefWrite.value;
+      const { sha, force } = bodyOf(MovedRef, body);
+      if (!force && !this.descends(sha, this.head(branch))) return json({ message: "Update is not a fast forward" }, 422);
+      this.moved({ branch, commit: sha });
+      return json({});
     }
-    return json(404, { message: `the fake has no ${method} ${rest}` });
+    return json({ message: `the fake has no ${method} ${rest}` }, 404);
+  }
+
+  private handleTree(body: string): Response {
+    const files = new Map<string, string>();
+    for (const { path, sha: maybeSha, content: maybeContent } of bodyOf(NewTree, body).tree) {
+      if (Option.isSome(maybeSha) === Option.isSome(maybeContent)) return json({ message: "one of sha and content" }, 422);
+      if (Option.isSome(maybeSha) && !this.blobs.has(maybeSha.value)) return json({ message: `tree.sha ${maybeSha.value} is not a valid blob` }, 422);
+      const sha = Option.getOrElse(maybeSha, () => {
+        const bytes = new TextEncoder().encode(Option.getOrThrow(maybeContent));
+        this.blobs.set(gitBlobSha(bytes), bytes);
+        return gitBlobSha(bytes);
+      });
+      files.set(path, sha);
+    }
+    return json({ sha: this.addTree(files) }, 201);
+  }
+
+  private handlePages(method: string, body: string): Response {
+    if (method === "POST") {
+      if (Option.isSome(this.maybePages)) return json({ message: "GitHub Pages is already enabled." }, 409);
+      const { build_type, source } = bodyOf(NewSite, body);
+      if (!this.refs.has(source.branch)) return json({ message: "The gh-pages branch must exist before GitHub Pages can be built." }, 422);
+      const made = { maybeBuildType: Option.some(build_type), maybeSource: Option.some(source), maybeDomain: Option.none() };
+      this.maybePages = Option.some(made);
+      return json(this.siteAnswer(made), 201);
+    }
+    if (Option.isNone(this.maybePages)) return json({ message: "Not Found" }, 404);
+    const pages = this.maybePages.value;
+    if (method === "DELETE") {
+      this.maybePages = Option.none();
+      return empty(204);
+    }
+    if (method !== "PUT") return json(this.siteAnswer(pages));
+    const changes = bodyOf(ChangedSite, body);
+    this.maybePages = Option.some({
+      maybeBuildType: Option.orElse(changes.build_type, () => pages.maybeBuildType),
+      maybeSource: Option.orElse(changes.source, () => pages.maybeSource),
+      maybeDomain: Option.getOrElse(changes.cname, () => pages.maybeDomain),
+    });
+    return empty(204);
   }
 
   private moved(input: { readonly branch: string; readonly commit: string }): void {
     this.refs.set(input.branch, input.commit);
-    if (this.pages?.source?.branch === input.branch) this.builds.unshift({ status: "building", commit: input.commit, error: { message: null } });
+    const isServed = pipe(this.maybePages, Option.flatMap(({ maybeSource }) => maybeSource), Option.exists(({ branch }) => branch === input.branch));
+    if (isServed) this.builds.unshift({ status: "building", commit: input.commit, maybeError: Option.none() });
   }
 
-  private siteAnswer(): unknown {
-    return { url: "", status: "built", cname: this.pages!.cname, html_url: this.pages!.cname === null ? "https://jive-sh.github.io/docs/" : `https://${this.pages!.cname}/`, build_type: this.pages!.build_type, source: this.pages!.source, public: true };
+  private siteAnswer({ maybeBuildType, maybeSource, maybeDomain }: Pages) {
+    return {
+      url: "", status: "built", cname: maybeDomain, build_type: maybeBuildType, public: true,
+      html_url: Option.match(maybeDomain, { onNone: () => "https://jive-sh.github.io/docs/", onSome: (domain) => `https://${domain}/` }),
+      ...Option.match(maybeSource, { onNone: () => ({}), onSome: (source) => ({ source }) }),
+    };
   }
 }
 
 /** Serves one archive, as the server's storage does. */
-export function serveArchive(bytes: Uint8Array<ArrayBuffer>): { readonly url: string; readonly authorizations: Array<string | null>; stop(): void } {
-  const authorizations: Array<string | null> = [];
-  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request) => { authorizations.push(request.headers.get("authorization")); return new Response(bytes); } });
-  return { url: `http://127.0.0.1:${server.port}/archive`, authorizations, stop: () => void server.stop(true) };
+export function serveArchive(bytes: Uint8Array<ArrayBuffer>) {
+  /** The `Authorization` header of each request, or none when it had none. */
+  const authorizations: Array<Option.Option<string>> = [];
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request) => {
+    authorizations.push(Option.fromNullOr(request.headers.get("authorization")));
+    return new Response(bytes);
+  } });
+  return { url: `${server.url.origin}/archive`, authorizations, stop: (): void => {
+    server.stop(true).catch(() => {});
+  } };
 }

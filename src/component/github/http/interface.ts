@@ -1,31 +1,38 @@
-import { Context, type Effect } from "effect";
+import { Context, type Effect, type Option } from "effect";
 import type { GitHubFailure } from "../failure";
 
 export interface GitHubToken {
   readonly accessToken: string;
   /** Only so an answer holding it is refused; no call of GitHub's API carries it. */
-  readonly refreshToken: string | null;
+  readonly maybeRefreshToken: Option.Option<string>;
 }
 
 /** A path as segments, each escaped on its own, so no value in one can reach another part of GitHub's API. */
-export interface ApiRequest {
+interface ApiCall {
   readonly token: GitHubToken;
-  readonly method: "GET" | "POST" | "PATCH";
   readonly path: ReadonlyArray<string>;
-  readonly query?: Readonly<Record<string, string>>;
-  readonly body?: Readonly<Record<string, unknown>>;
+}
+
+export interface ApiRead extends ApiCall {
+  readonly query: Readonly<Record<string, string>>;
+}
+
+export interface ApiWrite extends ApiCall {
+  readonly method: "POST" | "PATCH";
+  readonly body: Readonly<Record<string, unknown>>;
 }
 
 export interface GitHubAnswer {
   readonly status: number;
   /** The `Location` header, whose address is never requested here. */
-  readonly location: string | null;
+  readonly maybeLocation: Option.Option<string>;
   readonly text: string;
 }
 
 /** GitHub over HTTPS. No redirect is followed, so a token reaches only the host a request names. */
 export interface IGitHubHttp {
-  api(request: ApiRequest): Effect.fn.Return<GitHubAnswer, GitHubFailure>;
+  read(request: ApiRead): Effect.fn.Return<GitHubAnswer, GitHubFailure>;
+  write(request: ApiWrite): Effect.fn.Return<GitHubAnswer, GitHubFailure>;
   /** GitHub's OAuth token endpoint, authenticated as the OAuth app. */
   oauthToken(form: Readonly<Record<string, string>>): Effect.fn.Return<GitHubAnswer, GitHubFailure>;
   deviceCode(scope: string): Effect.fn.Return<GitHubAnswer, GitHubFailure>;

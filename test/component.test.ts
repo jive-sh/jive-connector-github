@@ -1,11 +1,12 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
+import { Option, Schema } from "effect";
 import { gitHost } from "jive-resource-provider-git-host";
 import { staticSiteHost } from "jive-resource-provider-static-site-host";
 import { EVERY_RESOURCE_TYPE } from "../src/component/github/credential";
 import schema from "../src/component/schema";
-import { CODE, DEVICE_CODE, FakeGitHub, REDIRECT, SOURCE_COMMIT, SOURCE_HEAD, USER_CODE, VERIFIER } from "./fake-github";
+import { CHECK_RUN, CODE, DEVICE_CODE, FakeGitHub, PULL_REQUEST as PULL_REQUEST_7, REDIRECT, SOURCE_COMMIT, SOURCE_HEAD, USER_CODE, VERIFIER } from "./fake-github";
 
 /** The component's own functions on an in-memory Convex: the check in front of GitHub, and GitHub behind it. */
 
@@ -19,7 +20,7 @@ const modules = {
   "/convex/sites.ts": () => import("../src/component/sites"),
 };
 const ENVIRONMENT = ["CONNECTION_KEY", "GITHUB_API_URL", "GITHUB_WEB_URL"] as const;
-const before = new Map(ENVIRONMENT.map((name) => [name, process.env[name]]));
+const before = ENVIRONMENT.map((name) => ({ name, maybeValue: Option.fromUndefinedOr(process.env[name]) }));
 const JOB = { holder: "repository:1", organization: "org" };
 const BROUGHT = JSON.stringify({ code: CODE, codeVerifier: VERIFIER, redirectUri: REDIRECT });
 const ORGANIZATION = { provider: "git-host", resourceType: "organization" };
@@ -31,12 +32,18 @@ let github: FakeGitHub;
 let t: TestConvex<typeof schema>;
 let connection: string;
 
-const run = (name: string, args: Record<string, unknown>) => t.action(makeFunctionReference<"action">(name), args);
-const allow = (grants: ReadonlyArray<{ readonly instance: string; readonly permission: string; readonly resourceType?: string; readonly immutableId?: string }>) =>
+const run = (name: string, args: Readonly<Record<string, unknown>>): Promise<unknown> => t.action(makeFunctionReference<"action">(name), args);
+const ask = (name: string, args: Readonly<Record<string, unknown>>): Promise<unknown> => t.query(makeFunctionReference<"query">(name), args);
+/** Reads what a test needs from an answer, which fails when the answer is another. */
+const connected = Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("connected"), connection: Schema.String }));
+const started = Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("started"), requestId: Schema.String }));
+const issued = Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("issued"), url: Schema.String, expiresAt: Schema.Number }));
+const statuses = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ status: Schema.String })));
+/** Grants on repositories, unless one names another type. */
+const allow = (grants: ReadonlyArray<Readonly<Record<string, string>>>) =>
   t.mutation(makeFunctionReference<"mutation">("connection:allow"), { connection, organization: "org", holder: JOB.holder, grants: grants.map((grant) => ({ resourceType: "repository", ...grant })) });
 
 beforeEach(async () => {
-  github?.stop();
   github = new FakeGitHub();
   process.env["CONNECTION_KEY"] = `1:${btoa(String.fromCharCode(...new Uint8Array(32).fill(7)))}`;
   process.env["GITHUB_API_URL"] = github.address;
@@ -48,42 +55,48 @@ beforeEach(async () => {
     blob: BROUGHT,
     requested: EVERY_RESOURCE_TYPE,
   });
-  if (answer.status !== "connected") throw new Error(JSON.stringify(answer));
-  connection = answer.connection;
+  connection = connected(answer).connection;
   github.seen = [];
 });
+afterEach(() => github.stop());
 afterAll(() => {
-  github?.stop();
-  for (const [name, value] of before) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+  for (const { name, maybeValue } of before) {
+    delete process.env[name];
+    if (Option.isSome(maybeValue)) process.env[name] = maybeValue.value;
+  }
 });
 
 describe("GitHub device authorization", () => {
   const start = (organization = "org", requested = EVERY_RESOURCE_TYPE) => run("deviceSignIn:start", { owner: "owner", organization, requested });
   const uses = [{ organization: "org", reach: ["acme"] }, { organization: "org2", reach: ["freebies"] }];
-  const poll = (requestId: string, owner = "owner", available = uses) => run("deviceSignIn:poll", { owner, requestId, uses: available });
+  const poll = (requestId: string, owner = "owner", available: ReadonlyArray<{ readonly organization: string; readonly reach: ReadonlyArray<string> }> = uses) => run("deviceSignIn:poll", { owner, requestId, uses: available });
   const permitPoll = () => t.run(async ({ db }) => {
-    const row = await db.query("deviceSignIns").unique();
-    if (row?.state.status !== "waiting") throw new Error("Expected pending authorization");
-    await db.patch(row._id, { state: { ...row.state, pollAt: Date.now() - 1 } });
+    const { _id, state } = Option.getOrThrow(Option.fromNullOr(await db.query("deviceSignIns").unique()));
+    if (state.status !== "waiting") throw new Error("Expected pending authorization");
+    await db.patch(_id, { state: { ...state, pollAt: Date.now() - 1 } });
   });
+  /** The scopes of each request for a device code. */
+  const scopesAsked = () => github.seen.filter(({ path }) => path === "/login/device/code").flatMap(({ body }) => new URLSearchParams(body).getAll("scope"));
 
   test("shows only the user code, binds polling to the starting account and organization, and seals approval once", async () => {
-    const begun = await start();
-    expect(begun).toMatchObject({ status: "started", userCode: USER_CODE, verificationUrl: "https://github.com/login/device", pollAfterMs: 5000 });
-    expect(JSON.stringify(begun)).not.toContain(DEVICE_CODE);
-    const row = await t.run(({ db }) => db.query("deviceSignIns").unique());
-    expect(JSON.stringify(row)).not.toContain(DEVICE_CODE);
+    const answer = await start();
+    expect(answer).toMatchObject({ status: "started", userCode: USER_CODE, verificationUrl: "https://github.com/login/device", pollAfterMs: 5000 });
+    expect(JSON.stringify(answer)).not.toContain(DEVICE_CODE);
+    const begun = started(answer);
+    const rows = await t.run(({ db }) => db.query("deviceSignIns").collect());
+    expect(rows).toHaveLength(1);
+    expect(JSON.stringify(rows)).not.toContain(DEVICE_CODE);
     expect(await start()).toMatchObject({ status: "started", requestId: begun.requestId });
     expect(await start("org2")).toMatchObject({ status: "refused" });
     expect(await poll(begun.requestId, "different-owner")).toMatchObject({ status: "refused" });
     expect(await poll(begun.requestId, "owner", uses.slice(1))).toMatchObject({ status: "refused" });
-    const present = (organization: string) => t.query(makeFunctionReference<"query">("deviceSignIn:present"), { owner: "owner", organization, requestId: begun.requestId });
+    const present = (organization: string) => ask("deviceSignIn:present", { owner: "owner", organization, requestId: begun.requestId });
     expect(await present("org")).toMatchObject({ status: "started", userCode: USER_CODE });
     expect(await present("org2")).toBeNull();
     expect(await run("deviceSignIn:poll", { owner: "owner", organization: "org2", requestId: begun.requestId, uses })).toMatchObject({ status: "refused" });
     expect(await poll(begun.requestId)).toMatchObject({ status: "pending" });
     expect(github.requests("POST")).toEqual(["/login/device/code"]);
-    expect(new URLSearchParams(github.seen[0]?.body).get("scope")).toBe("repo read:org offline_access");
+    expect(scopesAsked()).toEqual(["repo read:org offline_access"]);
 
     await permitPoll();
     expect(await poll(begun.requestId)).toEqual({ status: "pending", pollAfterMs: 5000 });
@@ -97,11 +110,11 @@ describe("GitHub device authorization", () => {
     github.deviceResult = "approved";
     const concurrent = await Promise.all([poll(begun.requestId), poll(begun.requestId)]);
     expect(concurrent).toContainEqual(expect.objectContaining({ status: "connected", account: "Person", connectionId: expect.any(String) }));
-    expect(concurrent.every(({ status }) => status === "connected" || status === "pending")).toBe(true);
+    expect(statuses(concurrent).every(({ status }) => status === "connected" || status === "pending")).toBe(true);
     expect(await poll(begun.requestId)).toEqual(expect.objectContaining({ status: "connected", account: "Person", connectionId: expect.any(String) }));
-    const recorded = await t.run(async ({ db }) => ({ request: await db.query("deviceSignIns").unique(), uses: await db.query("connectionUses").collect() }));
+    const recorded = await t.run(async ({ db }) => ({ requests: await db.query("deviceSignIns").collect(), uses: await db.query("connectionUses").collect() }));
     expect(recorded.uses.map(({ organization }) => organization).sort()).toEqual(["org", "org2"]);
-    expect(recorded.request?.state).toEqual({ status: "finished", result: { status: "connected", account: "Person", connectionId: expect.any(String) } });
+    expect(recorded.requests.map(({ state }) => state)).toEqual([{ status: "finished", result: { status: "connected", account: "Person", connectionId: expect.any(String) } }]);
     expect(github.requests("POST").filter((path) => path === "/login/oauth/access_token")).toHaveLength(3);
     expect(github.ended).toEqual(["issued-token-1"]);
   });
@@ -110,7 +123,7 @@ describe("GitHub device authorization", () => {
     ["access_denied", "denied"],
     ["expired_token", "expired"],
   ] as const)("reports GitHub %s without replacing a connection", async (gitHubAnswer, expected) => {
-    const begun = await start();
+    const begun = started(await start());
     await permitPoll();
     github.deviceResult = gitHubAnswer;
     expect(await poll(begun.requestId)).toMatchObject({ status: expected });
@@ -120,14 +133,13 @@ describe("GitHub device authorization", () => {
   test("refuses a verification page outside GitHub", async () => {
     github.deviceVerificationUrl = "https://example.test/login/device";
     expect(await start()).toMatchObject({ status: "refused" });
-    expect(await t.run(({ db }) => db.query("deviceSignIns").unique())).toBeNull();
+    expect(await t.run(({ db }) => db.query("deviceSignIns").collect())).toEqual([]);
   });
 
   test("connects a fresh organization with wildcard reach and only its requested resources", async () => {
     t = convexTest(schema, modules);
-    const begun = await start("fresh", [SITE]);
-    expect(begun.status).toBe("started");
-    expect(new URLSearchParams(github.seen[0]?.body).get("scope")).toBe("repo offline_access");
+    const begun = started(await start("fresh", [SITE]));
+    expect(scopesAsked()).toEqual(["repo offline_access"]);
     await permitPoll();
     const freshUse = [{ organization: "fresh", reach: ["*"] }];
     expect(await poll(begun.requestId, "owner", freshUse)).toEqual({ status: "pending", pollAfterMs: 5000 });
@@ -137,15 +149,16 @@ describe("GitHub device authorization", () => {
     github.grantedScope = "repo";
     const result = await poll(begun.requestId, "owner", freshUse);
     expect(result).toEqual({ status: "connected", account: "Person", connectionId: expect.any(String) });
-    const list = makeFunctionReference<"query">("connection:forOrganization");
-    expect(await t.query(list, { organization: "fresh" })).toEqual([
-      expect.objectContaining({ connection: result.connectionId, resources: [SITE] }),
+    const { connectionId } = Schema.decodeUnknownSync(Schema.Struct({ connectionId: Schema.String }))(result);
+    const list = "connection:forOrganization";
+    expect(await ask(list, { organization: "fresh" })).toEqual([
+      expect.objectContaining({ connection: connectionId, resources: [SITE] }),
     ]);
     for (const organization of ["other", "account:owner"]) {
-      expect(await t.query(list, { organization })).toEqual([]);
+      expect(await ask(list, { organization })).toEqual([]);
     }
     await t.run(async ({ db }) => {
-      expect(await db.query("connections").unique()).toMatchObject({ organization: "fresh", reach: ["*"] });
+      expect(await db.query("connections").collect()).toEqual([expect.objectContaining({ organization: "fresh", reach: ["*"] })]);
       expect(await db.query("connectionUses").collect()).toEqual([]);
     });
   });
@@ -155,7 +168,7 @@ describe("GitHub device authorization", () => {
     { name: "multiple organizations", available: [{ organization: "org", reach: ["*"] }, { organization: "org2", reach: ["freebies"] }] },
     { name: "wildcard mixed with a name", available: [{ organization: "org", reach: ["*", "acme"] }] },
   ])("refuses wildcard device sign-in for $name before exchanging the code", async ({ available }) => {
-    const begun = await start();
+    const begun = started(await start());
     await permitPoll();
     github.deviceResult = "approved";
     expect(await poll(begun.requestId, "owner", available)).toMatchObject({ status: "refused" });
@@ -164,26 +177,25 @@ describe("GitHub device authorization", () => {
   });
 
   test("requests repo for Pages and enables only Pages even though repo covers repositories", async () => {
-    const begun = await start("org", [SITE]);
-    expect(begun.status).toBe("started");
-    expect(new URLSearchParams(github.seen[0]?.body).get("scope")).toBe("repo offline_access");
+    const begun = started(await start("org", [SITE]));
+    expect(scopesAsked()).toEqual(["repo offline_access"]);
     await permitPoll();
     github.deviceResult = "approved";
     github.grantedScope = "repo";
     expect(await poll(begun.requestId)).toMatchObject({ status: "connected", connectionId: connection });
-    const connected = await t.query(makeFunctionReference<"query">("connection:forOrganization"), { organization: "org" });
-    expect(connected).toEqual([expect.objectContaining({ connection, resources: [SITE] })]);
+    expect(await ask("connection:forOrganization", { organization: "org" })).toEqual([expect.objectContaining({ connection, resources: [SITE] })]);
   });
 });
 
 describe("the replacement warning", () => {
-  const request = makeFunctionReference<"query">("connection:request");
+  const Asked = Schema.Struct({ status: Schema.Literal("ready"), request: Schema.Struct({ scopes: Schema.Array(Schema.String), parameters: Schema.Struct({}) }), warning: Schema.String });
+  const request = async (args: Readonly<Record<string, unknown>>) => Schema.decodeUnknownSync(Asked, { onExcessProperty: "error" })(await ask("connection:request", args));
   const replacing = () => ({ connection, organization: "org" });
 
   test("names every enabled type omitted from the selection, even when it uses the same GitHub scope", async () => {
     const selected = { requested: [SITE] };
-    const first = await t.query(request, selected);
-    const replacement = await t.query(request, { ...selected, replacing: replacing() });
+    const first = await request(selected);
+    const replacement = await request({ ...selected, replacing: replacing() });
     expect(first).toMatchObject({ status: "ready", request: { scopes: ["repo"], parameters: {} } });
     expect(replacement).toEqual({
       ...first,
@@ -193,13 +205,13 @@ describe("the replacement warning", () => {
 
   test("adds no warning when all enabled types are selected again", async () => {
     const selected = { requested: EVERY_RESOURCE_TYPE };
-    expect(await t.query(request, { ...selected, replacing: replacing() })).toEqual(await t.query(request, selected));
+    expect(await request({ ...selected, replacing: replacing() })).toEqual(await request(selected));
   });
 
   test("names Pages sites when they are omitted, even though repositories also use repo", async () => {
     const selected = { requested: [ORGANIZATION, REPOSITORY, PULL_REQUEST] };
-    const first = await t.query(request, selected);
-    const replacement = await t.query(request, { ...selected, replacing: replacing() });
+    const first = await request(selected);
+    const replacement = await request({ ...selected, replacing: replacing() });
     expect(replacement).toEqual({
       ...first,
       warning: `${first.warning} If you replace this sign-in, you’ll lose access to ${staticSiteHost.resourceTypes.site.label}.`,
@@ -216,8 +228,8 @@ describe("the replacement warning", () => {
     });
     expect(replaced).toMatchObject({ status: "connected", connection });
     const selected = { requested: [REPOSITORY] };
-    const first = await t.query(request, selected);
-    const replacement = await t.query(request, { ...selected, replacing: replacing() });
+    const first = await request(selected);
+    const replacement = await request({ ...selected, replacing: replacing() });
     expect(replacement).toEqual({
       ...first,
       warning: `${first.warning} If you replace this sign-in, you’ll lose access to ${staticSiteHost.resourceTypes.site.label}.`,
@@ -226,7 +238,8 @@ describe("the replacement warning", () => {
 });
 
 describe("a job", () => {
-  const files = [{ path: "package.json", contents: "e30K" }, { path: "bun.lock", contents: "e30K" }];
+  const file = { path: "package.json", contents: "e30K" };
+  const files = [file, { path: "bun.lock", contents: "e30K" }];
   const sourceArgs = { id: "acme/site", repositoryImmutableId: "1000", ownerImmutableId: "84", branch: "main", expectedHead: SOURCE_HEAD, title: "Install a workflow", files };
   const commitSource = (changes: Record<string, unknown> = {}) =>
     run("repositories:commitSource", { connection, caller: JOB, ...sourceArgs, ...changes });
@@ -241,15 +254,15 @@ describe("a job", () => {
     await allow([{ instance: "acme/site", permission: "write-source", immutableId: "1000" }]);
     expect(await commitSource()).toEqual({ status: "committed", commit: SOURCE_COMMIT });
     expect(github.requests("POST")).toEqual(["/graphql", "/graphql"]);
-    const write = JSON.parse(github.seen.at(-1)!.body);
-    expect(write.variables.input).toEqual({
+    expect(github.bodies("POST").at(-1)).toMatchObject({ variables: { input: {
       branch: { id: "branch-1000" }, expectedHeadOid: SOURCE_HEAD, message: { headline: "Install a workflow" },
       fileChanges: { additions: files },
-    });
+    } } });
   });
 
   test("a reused repository name or changed immutable owner stops before the branch request", async () => {
-    const replacement = github.add({ owner: "acme", name: "site", id: 1001 });
+    const replacement = github.add({ owner: "acme", name: "site" });
+    replacement.id = 1001;
     await allow([{ instance: "acme/site", permission: "write-source", immutableId: "1000" }]);
     expect(await commitSource()).toEqual({ status: "missing" });
     replacement.id = 1000;
@@ -291,7 +304,7 @@ describe("a job", () => {
   test("invalid additions are refused without sending source to GitHub", async () => {
     github.add({ owner: "acme", name: "site" });
     await allow([{ instance: "acme/site", permission: "write-source", immutableId: "1000" }]);
-    for (const invalid of [[files[0], files[0]], [{ ...files[0], path: "../package.json" }], [{ ...files[0], contents: "not-base64" }]]) {
+    for (const invalid of [[file, file], [{ ...file, path: "../package.json" }], [{ ...file, contents: "not-base64" }]]) {
       expect(await commitSource({ files: invalid })).toMatchObject({ status: "refused" });
     }
     expect(github.seen).toEqual([]);
@@ -311,10 +324,11 @@ describe("a job", () => {
   test("with a read grant gets the check runs of that repository, and no other", async () => {
     github.add({ owner: "acme", name: "site" });
     github.add({ owner: "acme", name: "other" });
-    github.checkRuns.set("acme/site@main", [{ id: 1, name: "build", status: "completed", conclusion: "success" }]);
+    github.checkRuns.set("acme/site@main", [CHECK_RUN]);
     await allow([{ instance: "acme/site", permission: "read" }]);
     const runsOf = (id: string) => run("repositories:checkRuns", { connection, caller: JOB, id, ref: "main" });
-    expect(await runsOf("Acme/Site")).toEqual({ status: "found", runs: [{ name: "build", status: "completed", conclusion: "success", title: null, summary: null }] });
+    // Convex answers an object's keys in the order of their names.
+    expect(JSON.stringify(await runsOf("Acme/Site"))).toBe('{"runs":[{"conclusion":"success","name":"build","status":"completed","summary":null,"title":null}],"status":"found"}');
     github.seen = [];
     expect(await runsOf("acme/other")).toMatchObject({ status: "refused" });
     expect(github.seen).toEqual([]);
@@ -347,7 +361,7 @@ describe("a job", () => {
   });
 
   test("that may provision can't make a repository public or rename it", async () => {
-    github.add({ owner: "acme", name: "site", visibility: "private" });
+    github.add({ owner: "acme", name: "site" }).visibility = "private";
     await allow([{ instance: "*", permission: "provision" }, { instance: "*", permission: "read" }]);
     for (const changes of [{ visibility: "public" }, { name: "other" }]) {
       expect(await run("repositories:update", { connection, caller: JOB, id: "acme/site", changes })).toMatchObject({ status: "refused" });
@@ -359,7 +373,7 @@ describe("a job", () => {
     await allow([{ instance: "acme/site", permission: "read" }]);
     expect(await run("connection:issue", {
       connection, caller: JOB, grant: { resourceType: "repository", instance: "acme/site", permission: "read" },
-      job: { repository: { id: "1", owner: "acme", name: "site" }, environment: "latest", step: "build", idToken: null },
+      job: { repository: { id: "1", owner: "acme", name: "site" }, environment: "latest", step: "build", idToken: JSON.parse("null") },
     })).toMatchObject({ status: "refused" });
     expect(github.seen).toEqual([]);
   });
@@ -416,7 +430,7 @@ describe("pull requests", () => {
 
   test("reads, lists and closes with the grants each needs", async () => {
     github.add({ owner: "acme", name: "site" });
-    github.pullRequests.push({ number: 7, owner: "acme", name: "site", state: "open", merged: false, title: "Fix links", body: null, draft: false, head: "fix-links", base: "main" });
+    github.pullRequests.push({ ...PULL_REQUEST_7, number: 7 });
     await allow([pullRequestGrant("acme/site/7", "read"), pullRequestGrant("acme/site/7", "write-source")]);
     expect(await run("pullRequests:get", { connection, caller: JOB, id: "Acme/Site/7" })).toMatchObject({ status: "found", resource: { id: "acme/site/7" } });
     expect(await run("pullRequests:list", { connection, caller: JOB, parent: { organization: "acme", repository: "site" } })).toMatchObject({ status: "refused" });
@@ -429,8 +443,7 @@ describe("pull requests", () => {
     t = convexTest(schema, modules);
     github.add({ owner: "acme", name: "site" });
     github.grantedScope = "repo";
-    const answer = await run("connection:connectShared", { owner: "owner", uses: [{ organization: "org", reach: ["acme"] }], blob: BROUGHT, requested: [REPOSITORY] });
-    if (answer.status !== "connected") throw new Error(JSON.stringify(answer));
+    const answer = connected(await run("connection:connectShared", { owner: "owner", uses: [{ organization: "org", reach: ["acme"] }], blob: BROUGHT, requested: [REPOSITORY] }));
     await t.mutation(makeFunctionReference<"mutation">("connection:allow"), { connection: answer.connection, organization: "org", holder: JOB.holder, grants: [pullRequestGrant("acme/site", "write-source")] });
     github.seen = [];
     expect(await run("pullRequests:create", { connection: answer.connection, caller: JOB, spec: opening }))
@@ -462,7 +475,7 @@ describe("immutable ID grants", () => {
   const grantRead = (immutableId: string) => allow([{ instance: "acme/site", permission: "read", immutableId }]);
 
   test("issues only a five-minute private archive for the verified pin and commit", async () => {
-    github.add({ owner: "acme", name: "site", visibility: "private" });
+    github.add({ owner: "acme", name: "site" }).visibility = "private";
     await grantRead("1000");
     const before = Date.now();
     const answer = await pinnedLink();
@@ -470,8 +483,8 @@ describe("immutable ID grants", () => {
       status: "issued", url: `https://codeload.github.com/acme/site/legacy.tar.gz/${SOURCE_HEAD}?token=ARCHIVE`,
       expiresAt: expect.any(Number),
     });
-    expect(answer.expiresAt).toBeGreaterThanOrEqual(before + 300_000);
-    expect(answer.expiresAt).toBeLessThanOrEqual(Date.now() + 300_000);
+    expect(issued(answer).expiresAt).toBeGreaterThanOrEqual(before + 300_000);
+    expect(issued(answer).expiresAt).toBeLessThanOrEqual(Date.now() + 300_000);
     expect(github.requests("GET")).toEqual(["/repositories/1000", `/repositories/1000/commits/${SOURCE_HEAD}`, `/repositories/1000/tarball/${SOURCE_HEAD}`]);
   });
 
@@ -488,7 +501,7 @@ describe("immutable ID grants", () => {
   });
 
   test("a branch, absent commit or redirect for a different commit never issues a pinned archive", async () => {
-    github.add({ owner: "acme", name: "site", visibility: "private" });
+    github.add({ owner: "acme", name: "site" }).visibility = "private";
     await grantRead("1000");
     expect(await pinnedLink("main")).toMatchObject({ status: "refused" });
     expect(github.seen).toEqual([]);
@@ -499,7 +512,7 @@ describe("immutable ID grants", () => {
   });
 
   test("a pinned private archive needs a download token and never returns the connector bearer", async () => {
-    github.add({ owner: "acme", name: "site", visibility: "private" });
+    github.add({ owner: "acme", name: "site" }).visibility = "private";
     await grantRead("1000");
     const url = `https://codeload.github.com/acme/site/legacy.tar.gz/${SOURCE_HEAD}`;
     github.archiveLocation = () => url;
@@ -516,25 +529,24 @@ describe("immutable ID grants", () => {
       { instance: "acme/site", permission: "read", immutableId: "999" },
       { instance: "acme/site", permission: "read" },
     ]);
-    expect((await link()).status).toBe("issued");
+    expect(await link()).toMatchObject({ status: "issued" });
   });
 
   test("read check runs only with the pin the grant names, at the repository's owner and name", async () => {
     github.add({ owner: "acme", name: "site" });
-    github.checkRuns.set(`acme/site@${SOURCE_HEAD}`, [{ id: 1, name: "build", status: "completed", conclusion: "success" }]);
+    github.checkRuns.set(`acme/site@${SOURCE_HEAD}`, [CHECK_RUN]);
     await grantRead("1000");
-    const runsOf = (pin?: { readonly repositoryImmutableId: string; readonly ownerImmutableId: string }) =>
-      run("repositories:checkRuns", { connection, caller: JOB, id: "acme/site", ref: SOURCE_HEAD, ...(pin === undefined ? {} : { pin }) });
-    expect(await runsOf()).toMatchObject({ status: "refused", reason: expect.stringContaining("immutable ID grant") });
+    const read = { connection, caller: JOB, id: "acme/site", ref: SOURCE_HEAD };
+    expect(await run("repositories:checkRuns", read)).toMatchObject({ status: "refused", reason: expect.stringContaining("immutable ID grant") });
     expect(github.seen).toEqual([]);
-    expect(await runsOf({ repositoryImmutableId: "1000", ownerImmutableId: "84" })).toMatchObject({ status: "found", runs: [{ name: "build" }] });
+    expect(await run("repositories:checkRuns", { ...read, pin: { repositoryImmutableId: "1000", ownerImmutableId: "84" } })).toMatchObject({ status: "found", runs: [{ name: "build" }] });
     expect(github.requests("GET")).toEqual(["/repositories/1000", `/repos/acme/site/commits/${SOURCE_HEAD}/check-runs`]);
   });
 
   test("a pinned repository now under another owner is missing, and no check runs are read at its old name", async () => {
     github.add({ owner: "other", name: "site" });
     github.add({ owner: "acme", name: "site" });
-    github.checkRuns.set(`acme/site@${SOURCE_HEAD}`, [{ id: 1, name: "build", status: "completed", conclusion: "success" }]);
+    github.checkRuns.set(`acme/site@${SOURCE_HEAD}`, [CHECK_RUN]);
     await grantRead("1000");
     const pin = { repositoryImmutableId: "1000", ownerImmutableId: "84" };
     expect(await run("repositories:checkRuns", { connection, caller: JOB, id: "acme/site", ref: SOURCE_HEAD, pin })).toEqual({ status: "missing" });
@@ -561,7 +573,7 @@ describe("the credential", () => {
     const stored = await t.run(async (ctx) => await ctx.db.query("connections").collect());
     expect(JSON.stringify(stored)).not.toContain("issued-token");
     expect(JSON.stringify(stored)).not.toContain("refresh-token");
-    expect(JSON.stringify(await t.query(makeFunctionReference<"query">("connection:status"), { connection, organization: "org" }))).not.toContain("token");
+    expect(JSON.stringify(await ask("connection:status", { connection, organization: "org" }))).not.toContain("token");
   });
 
   test("due to end is renewed once, whoever asks at the same time", async () => {
@@ -569,7 +581,7 @@ describe("the credential", () => {
     await allow([{ instance: "acme/site", permission: "read" }]);
     await t.run(async (ctx) => { for (const one of await ctx.db.query("connections").collect()) await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 }); });
     const answers = await Promise.all(["main", "v1", "v2"].map((ref) => run("repositories:archiveLink", { connection, caller: JOB, id: "acme/site", ref })));
-    expect(answers.map(({ status }) => status)).toEqual(["issued", "issued", "issued"]);
+    expect(statuses(answers).map(({ status }) => status)).toEqual(["issued", "issued", "issued"]);
     expect(github.requests("POST")).toEqual(["/login/oauth/access_token"]);
   });
 
@@ -595,11 +607,11 @@ describe("the credential", () => {
     });
     github.grantedScope = "repo,read:org,delete_repo";
     const answer = await run("repositories:archiveLink", { connection, caller: JOB, id: "acme/site", ref: "main" });
-    expect(answer.status).toBe("refused");
+    expect(answer).toMatchObject({ status: "refused" });
     expect(JSON.stringify(answer)).not.toContain("issued-token");
     expect(JSON.stringify(answer)).not.toContain("refresh-token");
     const stored = await t.run(async (ctx) => await ctx.db.query("connections").collect());
-    expect(stored[0]!.refreshLockedUntil).toBe(0);
+    expect(stored).toEqual([expect.objectContaining({ refreshLockedUntil: 0 })]);
     expect(github.requests("GET")).toEqual([]);
   });
 
@@ -609,7 +621,8 @@ describe("the credential", () => {
   });
 
   describe("the account's status", () => {
-    const status = async () => (await t.query(makeFunctionReference<"query">("connection:forOrganization"), { organization: "org" }))[0].status;
+    const Accounts = Schema.Tuple([Schema.Struct({ status: Schema.Unknown })]);
+    const status = async () => Schema.decodeUnknownSync(Accounts)(await ask("connection:forOrganization", { organization: "org" }))[0].status;
     const read = () => run("repositories:archiveLink", { connection, caller: JOB, id: "acme/site", ref: "main" });
     const signInAgain = () => run("connection:connectShared", {
       owner: "owner", uses: [{ organization: "org", reach: ["acme"] }], blob: BROUGHT, requested: EVERY_RESOURCE_TYPE,
@@ -650,9 +663,21 @@ describe("the credential", () => {
       { name: "a rate limit", answer: () => Response.json({ message: "API rate limit exceeded" }, { status: 429, headers: { "retry-after": "3600" } }) },
       { name: "an outage", answer: () => new Response("Unicorn!", { status: 503 }) },
     ])("stays connected after $name", async ({ answer }) => {
-      github.everyCall = answer;
-      expect((await read()).status).not.toBe("issued");
+      github.maybeEveryCall = Option.some(answer);
+      expect(await read()).not.toMatchObject({ status: "issued" });
       await run("sites:get", { connection, caller: JOB, id: "acme/site" });
+      expect(await status()).toEqual({ _tag: "Connected" });
+    });
+
+    test("stays connected when a site is refused, and the caller reads why", async () => {
+      github.maybeEveryCall = Option.some(() => Response.json({ html_url: "https://acme.github.io/site/", build_type: "workflow" }));
+      const publish = () => run("sites:publish", { connection, caller: JOB, id: "acme/site", archiveUrl: "http://127.0.0.1:1/archive", message: "Deploy" });
+      expect(await publish()).toEqual({
+        status: "refused",
+        reason: `acme/site's GitHub Pages would not serve what this publishes: its Pages source is GitHub Actions, not the branch gh-pages at /. Set it to "Deploy from a branch", gh-pages, / at https://github.com/acme/site/settings/pages`,
+      });
+      github.maybeEveryCall = Option.some(() => Response.json({ message: "Server Error" }, { status: 500 }));
+      expect(await publish()).toEqual({ status: "refused", reason: "GitHub answered repos/acme/site/pages with HTTP 500: Server Error" });
       expect(await status()).toEqual({ _tag: "Connected" });
     });
 
@@ -666,8 +691,7 @@ describe("the credential", () => {
   });
 
   test("connection.schema describes the git-host and static-site-host providers", async () => {
-    const providers = await t.query(makeFunctionReference<"query">("connection:schema"), {});
-    expect(providers).toEqual([
+    expect(await ask("connection:schema", {})).toEqual([
       expect.objectContaining({
         provider: "git-host",
         resourceTypes: [

@@ -10,7 +10,7 @@ const WEB = "https://github.com";
 const Organization = Schema.fromJsonString(Schema.Struct({
   login: Schema.String,
   /** Only in the answer to a member. */
-  plan: Schema.optionalKey(Schema.Struct({ name: Schema.String })),
+  plan: Schema.OptionFromOptionalKey(Schema.Struct({ name: Schema.String })),
 }));
 const Memberships = Schema.fromJsonString(Schema.Array(Schema.Struct({ login: Schema.String })));
 
@@ -28,16 +28,16 @@ export interface NamedOrganization {
 const organizationOf = (login: string): Organization => ({ id: login.toLowerCase(), name: login, url: `${WEB}/${login}` });
 
 /** The organization and its plan's name, when GitHub shows this account one; none when there is no such organization. */
-export function* found({ token, id }: NamedOrganization): Effect.fn.Return<Option.Option<{ readonly organization: Organization; readonly plan: string | null }>, GitHubFailure, GitHubHttp> {
+export function* found({ token, id }: NamedOrganization): Effect.fn.Return<Option.Option<{ readonly organization: Organization; readonly maybePlan: Option.Option<string> }>, GitHubFailure, GitHubHttp> {
   const doing = "reading the organization";
   if (!isOrganizationName(id)) return Option.none();
   const http = yield* GitHubHttp;
-  const answer = yield* http.api({ token, method: "GET", path: ["orgs", id] });
+  const answer = yield* http.read({ token, path: ["orgs", id], query: {} });
   if (isMissing(answer)) return Option.none();
   if (!succeeded(answer)) return yield* unexpected({ answer, doing });
   const { login, plan } = yield* decoded({ schema: Organization, answer, doing });
   if (login.toLowerCase() !== id.toLowerCase()) return Option.none();
-  return Option.some({ organization: organizationOf(login), plan: plan?.name ?? null });
+  return Option.some({ organization: organizationOf(login), maybePlan: Option.map(plan, ({ name }) => name) });
 }
 
 /** GitHub creates an organization only in a browser, as the person who will own it. */
@@ -61,7 +61,7 @@ export function* get(named: NamedOrganization): Effect.fn.Return<{ readonly stat
 }
 
 export function* list({ token }: { readonly token: GitHubToken }): Effect.fn.Return<ReadonlyArray<Organization>, GitHubFailure, GitHubHttp> {
-  const memberships = yield* pages({ token, path: ["user", "orgs"], schema: Memberships, doing: "listing the organizations" });
+  const memberships = yield* pages({ token, path: ["user", "orgs"], query: {}, schema: Memberships, doing: "listing the organizations" });
   return memberships.map(({ login }) => organizationOf(login));
 }
 

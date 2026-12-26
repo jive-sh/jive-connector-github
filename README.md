@@ -173,6 +173,10 @@ sign-in. Bindings and grants move through the organization server's migration.
 ## Work on it
 
 - `bun run codegen` regenerates `src/component/_generated` against a local Convex backend. Commit the result.
-- `bun run jive:cicd:build` builds the package and checks it implements the contract; `bun run jive:cicd:audit` pushes
-  `example/convex` to a local backend and runs the tests, which use a fake GitHub and no account.
+- `bun run jive:cicd:build` builds the package and checks it implements the contract; `bun run jive:cicd:audit` type-checks,
+  tests, lints and format-checks it, checks the generated code, and pushes `example/convex` to a local backend.
+- The tests use a fake GitHub and no account. `test/this-machine-only.ts` refuses any `fetch` that would leave the machine.
+- [What may be absent is an `Option`](https://github.com/jive-sh/jive-abstract-connector#what-may-be-absent). What GitHub, a
+  caller or a sealed credential has as null is read and written by the schema beside it, and `test/absence.test.ts` pins the
+  exact text of each.
 - A push to `main` publishes the version in `package.json`.

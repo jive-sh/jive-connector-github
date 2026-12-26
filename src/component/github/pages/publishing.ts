@@ -1,7 +1,7 @@
-import { Effect, Option, Stream, pipe } from "effect";
+import { Array as Arr, Effect, Equal, Option, Stream, pipe } from "effect";
 import type { HttpClient } from "effect/http";
 import { ArchiveRefused, siteFiles, type SiteFile } from "./archive";
-import { GitHubFailure } from "../failure";
+import { gitHubFailure, type GitHubFailure } from "../failure";
 import { repositoryName, type GitHub, type NewTreeFile, type PagesSite, type Repository } from "./client";
 
 /** The branch a site is published to, at its root, which GitHub Pages serves ("Deploy from a branch", gh-pages, /). */
@@ -48,10 +48,10 @@ export async function blobSha(bytes: Uint8Array): Promise<string> {
 
 /** Why a repository's Pages settings wouldn't serve the publishing branch, or none when they would. */
 export function sourceProblem(site: PagesSite): Option.Option<string> {
-  if (Option.contains(site.buildType, "legacy") && Option.exists(site.source, ({ branch, path }) => branch === PUBLISHING_BRANCH && path === PUBLISHING_PATH)) return Option.none();
-  return Option.some(Option.contains(site.buildType, "workflow")
+  if (Option.contains(site.maybeBuildType, "legacy") && Option.exists(site.maybeSource, ({ branch, path }) => branch === PUBLISHING_BRANCH && path === PUBLISHING_PATH)) return Option.none();
+  return Option.some(Option.contains(site.maybeBuildType, "workflow")
     ? "its Pages source is GitHub Actions"
-    : Option.match(site.source, { onNone: () => "its Pages source isn't set", onSome: ({ branch, path }) => `its Pages source is the branch ${branch} at ${path}` }));
+    : Option.match(site.maybeSource, { onNone: () => "its Pages source isn't set", onSome: ({ branch, path }) => `its Pages source is the branch ${branch} at ${path}` }));
 }
 
 /**
@@ -61,7 +61,7 @@ export function sourceProblem(site: PagesSite): Option.Option<string> {
 function* uploadSite(input: {
   readonly github: GitHub;
   readonly repository: Repository;
-  readonly files: AsyncGenerator<SiteFile, void, undefined>;
+  readonly files: AsyncIterable<SiteFile>;
   readonly known: ReadonlySet<string>;
 }): Effect.fn.Return<{ readonly files: ReadonlyArray<{ readonly path: string; readonly sha: string }>; readonly maybeDomain: Option.Option<string>; readonly paths: ReadonlySet<string> }, GitHubFailure | ArchiveRefused> {
   const { github, repository, files } = input;
@@ -70,23 +70,17 @@ function* uploadSite(input: {
   let maybeDomain = Option.none<string>();
   let batch: Array<NewTreeFile> = [];
   let batchBytes = 0;
-  for (;;) {
-    const next = yield* Effect.tryPromise({
-      try: () => files.next(),
-      catch: (error) => error instanceof ArchiveRefused ? error : new ArchiveRefused("the archive can't be read"),
-    });
-    if (next.done === true) break;
-    const file = next.value;
+  function* add(file: SiteFile): Effect.fn.Return<void, GitHubFailure> {
     const sha = yield* Effect.promise(() => blobSha(file.bytes));
     site.push({ path: file.path, sha });
     if (file.path === "CNAME") maybeDomain = Option.map(textOf(file), (text) => text.trim());
-    if (given.has(sha)) continue;
+    if (given.has(sha)) return;
     given.add(sha);
     const maybeText = textOf(file);
     if (Option.isNone(maybeText)) {
       const created = yield* github.createBlob({ repository, base64: base64Of(file.bytes) });
-      if (created !== sha) return yield* new GitHubFailure({ message: `GitHub stored ${file.path} as ${created}, not as the bytes it was given (${sha})` });
-      continue;
+      if (created !== sha) return yield* gitHubFailure(`GitHub stored ${file.path} as ${created}, not as the bytes it was given (${sha})`);
+      return;
     }
     batch.push({ path: file.path, content: maybeText.value });
     batchBytes += file.bytes.byteLength;
@@ -96,6 +90,11 @@ function* uploadSite(input: {
       batchBytes = 0;
     }
   }
+  // One file at a time: the next is read from the archive only once GitHub has this one.
+  yield* pipe(
+    Stream.fromAsyncIterable(files, (error) => error instanceof ArchiveRefused ? error : new ArchiveRefused("the archive can't be read")),
+    Stream.runForEach((file) => Effect.gen(() => add(file))),
+  );
   if (batch.length > 0) yield* github.createTree({ repository, files: batch });
   return { files: site, maybeDomain, paths: new Set(site.map(({ path }) => path)) };
 }
@@ -106,16 +105,16 @@ function siteProblem(input: { readonly paths: ReadonlySet<string>; readonly mayb
   if (!paths.has("index.html")) return Option.some("the archive has no index.html at its root");
   if (!paths.has(".nojekyll")) return Option.some("the archive has no .nojekyll at its root, so GitHub Pages would leave out every file and folder starting with _");
   // The CNAME file of the publishing branch is the site's domain, and changing the domain takes "administer", not "publish".
-  const named = Option.map(maybeDomain, (domain) => domain.toLowerCase());
-  const served = Option.map(site.domain, (domain) => domain.toLowerCase());
-  if (Option.getOrNull(named) === Option.getOrNull(served) && paths.has("CNAME") === Option.isSome(served)) return Option.none();
-  return Option.some(`the archive's CNAME names ${Option.getOrElse(maybeDomain, () => "no domain")} but the site is served at ${Option.getOrElse(site.domain, () => "no domain of its own")}; publishing doesn't change a site's domain`);
+  const maybeNamed = Option.map(maybeDomain, (domain) => domain.toLowerCase());
+  const maybeServed = Option.map(site.maybeDomain, (domain) => domain.toLowerCase());
+  if (Equal.equals(maybeNamed, maybeServed) && paths.has("CNAME") === Option.isSome(maybeServed)) return Option.none();
+  return Option.some(`the archive's CNAME names ${Option.getOrElse(maybeDomain, () => "no domain")} but the site is served at ${Option.getOrElse(site.maybeDomain, () => "no domain of its own")}; publishing doesn't change a site's domain`);
 }
 
 function sameFiles(left: ReadonlyArray<{ readonly path: string; readonly sha: string }>, right: ReadonlyArray<{ readonly path: string; readonly sha: string }>): boolean {
   if (left.length !== right.length) return false;
   const byPath = new Map(left.map(({ path, sha }) => [path, sha]));
-  return right.every(({ path, sha }) => byPath.get(path) === sha);
+  return right.every(({ path, sha }) => Option.contains(Option.fromUndefinedOr(byPath.get(path)), sha));
 }
 
 /**
@@ -134,17 +133,17 @@ export function* publishSite(input: {
   const maybeSite = yield* github.site(repository);
   if (Option.isNone(maybeSite)) return { status: "missing" };
   const site = maybeSite.value;
-  const problem = sourceProblem(site);
-  if (Option.isSome(problem)) {
-    return refused(`${repositoryName(repository)}'s GitHub Pages would not serve what this publishes: ${problem.value}, not the branch ${PUBLISHING_BRANCH} at ${PUBLISHING_PATH}. Set it to "Deploy from a branch", ${PUBLISHING_BRANCH}, ${PUBLISHING_PATH} at https://github.com/${repositoryName(repository)}/settings/pages`);
+  const maybeSourceProblem = sourceProblem(site);
+  if (Option.isSome(maybeSourceProblem)) {
+    return refused(`${repositoryName(repository)}'s GitHub Pages would not serve what this publishes: ${maybeSourceProblem.value}, not the branch ${PUBLISHING_BRANCH} at ${PUBLISHING_PATH}. Set it to "Deploy from a branch", ${PUBLISHING_BRANCH}, ${PUBLISHING_PATH} at https://github.com/${repositoryName(repository)}/settings/pages`);
   }
   const maybeHead = yield* github.branchHead({ repository, branch: PUBLISHING_BRANCH });
   const before = Option.isNone(maybeHead)
     ? { files: [], complete: true }
     : yield* github.treeFiles({ repository, tree: yield* github.commitTree({ repository, commit: maybeHead.value }) });
 
-  const response = yield* pipe(client.get(input.archiveUrl), Effect.mapError((error) => new GitHubFailure({ message: `the archive can't be downloaded: ${error.reason._tag}` })));
-  if (response.status !== 200) return yield* new GitHubFailure({ message: `the archive's address answers ${response.status}` });
+  const response = yield* pipe(client.get(input.archiveUrl), Effect.mapError((error) => gitHubFailure(`the archive can't be downloaded: ${error.reason._tag}`)));
+  if (response.status !== 200) return yield* gitHubFailure(`the archive's address answers ${response.status}`);
   const uploaded = yield* pipe(
     Effect.gen(() => uploadSite({ github, repository, files: siteFiles(Stream.toReadableStream(response.stream)), known: new Set(before.files.map(({ sha }) => sha)) })),
     Effect.map((site) => ({ status: "read" as const, site })),
@@ -157,13 +156,13 @@ export function* publishSite(input: {
 
   if (Option.isSome(maybeHead) && before.complete && sameFiles(before.files, files)) {
     // A push starts the build, so the branch is moved only when no build of this site is done or on its way.
-    const maybeBuild = Option.fromUndefinedOr((yield* github.builds(repository)).find(({ commit }) => commit === maybeHead.value));
+    const maybeBuild = Arr.findFirst(yield* github.builds(repository), ({ commit }) => commit === maybeHead.value);
     if (Option.isSome(maybeBuild) && maybeBuild.value.status !== FAILED_BUILD) return { status: "published", revision: maybeHead.value };
   }
   const tree = yield* github.createTree({ repository, files });
   const written = yield* github.treeFiles({ repository, tree });
   if (!written.complete || !sameFiles(written.files, files)) {
-    return yield* new GitHubFailure({ message: "GitHub's tree isn't the site this published; nothing was moved" });
+    return yield* gitHubFailure("GitHub's tree isn't the site this published; nothing was moved");
   }
   const commit = yield* github.createCommit({ repository, message: input.message, tree, maybeParent: maybeHead });
   if (!(yield* github.moveBranch({ repository, branch: PUBLISHING_BRANCH, commit, maybeFrom: maybeHead }))) {
