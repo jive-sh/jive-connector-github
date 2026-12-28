@@ -231,19 +231,6 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
-      offers: FunctionReference<
-        "query",
-        "internal",
-        {},
-        Array<{
-          description: string;
-          label: string;
-          permissions: Array<string>;
-          provider: string;
-          resourceType: string;
-        }>,
-        Name
-      >;
       ofOrganization: FunctionReference<
         "query",
         "internal",

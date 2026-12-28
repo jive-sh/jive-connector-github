@@ -64,11 +64,11 @@ describe("resourceTypesCoveredBy", () => {
 });
 
 test("every resource type of both providers has its scopes, and nothing else does", () => {
-  const offered = [gitHost, staticSiteHost].flatMap((provider) =>
+  const declared = [gitHost, staticSiteHost].flatMap((provider) =>
     Object.keys(provider.resourceTypes).map((resourceType) => ({ provider: provider.kind, resourceType })),
   );
   expect([...EVERY_RESOURCE_TYPE].sort((a, b) => a.resourceType.localeCompare(b.resourceType))).toEqual(
-    offered.sort((a, b) => a.resourceType.localeCompare(b.resourceType)),
+    declared.sort((a, b) => a.resourceType.localeCompare(b.resourceType)),
   );
 });
 

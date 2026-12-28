@@ -12,7 +12,6 @@ export const {
   beginRefresh,
   releaseRefresh,
   reseal,
-  offers,
   exportSealed,
   expireSignIn,
   recordSetupStep,
