@@ -73,7 +73,7 @@ export const diagnostics = query({
     (
       await ctx.db
         .query("deviceSignIns")
-        .filter((q) => q.eq(q.field("organization"), organization))
+        .withIndex("by_organization", (q) => q.eq("organization", organization))
         .order("desc")
         .take(20)
     ).map(({ _creationTime, expiresAt, state }) =>

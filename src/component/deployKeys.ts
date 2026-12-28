@@ -112,17 +112,17 @@ export const expiredForRepository = internalQuery({
   handler: async (ctx, args) => {
     const rows = await ctx.db
       .query("deployKeys")
-      .withIndex("by_connection_and_repository", (q) => q.eq("connectionId", args.connectionId).eq("repository", args.repository))
-      .collect();
-    return rows
-      .filter((row) => row.expiresAt <= args.now)
-      .map((row) => ({
-        id: String(row._id),
-        repositoryImmutableId: row.repositoryImmutableId,
-        ownerImmutableId: row.ownerImmutableId,
-        keyId: row.keyId,
-        expiresAt: row.expiresAt,
-      }));
+      .withIndex("by_connection_repository_and_expires_at", (q) =>
+        q.eq("connectionId", args.connectionId).eq("repository", args.repository).lte("expiresAt", args.now),
+      )
+      .take(256);
+    return rows.map((row) => ({
+      id: String(row._id),
+      repositoryImmutableId: row.repositoryImmutableId,
+      ownerImmutableId: row.ownerImmutableId,
+      keyId: row.keyId,
+      expiresAt: row.expiresAt,
+    }));
   },
 });
 

@@ -102,7 +102,7 @@ describe("GitHub device authorization", () => {
   ) => run("deviceSignIn:poll", { owner, requestId, uses: available });
   const permitPoll = () =>
     t.run(async ({ db }) => {
-      const { _id, state } = Option.getOrThrow(Option.fromNullOr(await db.query("deviceSignIns").unique()));
+      const { _id, state } = Option.getOrThrow(Option.fromNullOr(await db.query("deviceSignIns").withIndex("by_creation_time").unique()));
       if (state.status !== "waiting") throw new Error("Expected pending authorization");
       await db.patch(_id, { state: { ...state, pollAt: Date.now() - 1 } });
     });
@@ -114,7 +114,7 @@ describe("GitHub device authorization", () => {
     expect(answer).toMatchObject({ status: "started", userCode: USER_CODE, verificationUrl: "https://github.com/login/device", pollAfterMs: 5000 });
     expect(JSON.stringify(answer)).not.toContain(DEVICE_CODE);
     const begun = started(answer);
-    const rows = await t.run(({ db }) => db.query("deviceSignIns").collect());
+    const rows = await t.run(({ db }) => db.query("deviceSignIns").withIndex("by_creation_time").take(256));
     expect(rows).toHaveLength(1);
     expect(JSON.stringify(rows)).not.toContain(DEVICE_CODE);
     expect(await start()).toMatchObject({ status: "started", requestId: begun.requestId });
@@ -143,7 +143,10 @@ describe("GitHub device authorization", () => {
     expect(concurrent).toContainEqual(expect.objectContaining({ status: "connected", account: "Person", connectionId: expect.any(String) }));
     expect(statuses(concurrent).every(({ status }) => status === "connected" || status === "pending")).toBe(true);
     expect(await poll(begun.requestId)).toEqual(expect.objectContaining({ status: "connected", account: "Person", connectionId: expect.any(String) }));
-    const recorded = await t.run(async ({ db }) => ({ requests: await db.query("deviceSignIns").collect(), uses: await db.query("connectionUses").collect() }));
+    const recorded = await t.run(async ({ db }) => ({
+      requests: await db.query("deviceSignIns").withIndex("by_creation_time").take(256),
+      uses: await db.query("connectionUses").withIndex("by_creation_time").take(256),
+    }));
     expect(recorded.uses.map(({ organization }) => organization).sort()).toEqual(["org", "org2"]);
     expect(recorded.requests.map(({ state }) => state)).toEqual([
       { status: "finished", result: { status: "connected", account: "Person", connectionId: expect.any(String) } },
@@ -166,7 +169,7 @@ describe("GitHub device authorization", () => {
   test("refuses a verification page outside GitHub", async () => {
     github.deviceVerificationUrl = "https://example.test/login/device";
     expect(await start()).toMatchObject({ status: "refused" });
-    expect(await t.run(({ db }) => db.query("deviceSignIns").collect())).toEqual([]);
+    expect(await t.run(({ db }) => db.query("deviceSignIns").withIndex("by_creation_time").take(256))).toEqual([]);
   });
 
   test("connects a fresh organization with wildcard reach and only its requested resources", async () => {
@@ -189,8 +192,8 @@ describe("GitHub device authorization", () => {
       expect(await ask(list, { organization })).toEqual([]);
     }
     await t.run(async ({ db }) => {
-      expect(await db.query("connections").collect()).toEqual([expect.objectContaining({ organization: "fresh", reach: ["*"] })]);
-      expect(await db.query("connectionUses").collect()).toEqual([]);
+      expect(await db.query("connections").withIndex("by_creation_time").take(256)).toEqual([expect.objectContaining({ organization: "fresh", reach: ["*"] })]);
+      expect(await db.query("connectionUses").withIndex("by_creation_time").take(256)).toEqual([]);
     });
   });
 
@@ -685,7 +688,7 @@ test("another organization's caller holding the same grant gets nothing, and Git
 
 describe("the credential", () => {
   test("is sealed at rest, and in no function's answer", async () => {
-    const stored = await t.run(async (ctx) => await ctx.db.query("connections").collect());
+    const stored = await t.run(async (ctx) => await ctx.db.query("connections").withIndex("by_creation_time").take(256));
     expect(JSON.stringify(stored)).not.toContain("issued-token");
     expect(JSON.stringify(stored)).not.toContain("refresh-token");
     expect(JSON.stringify(await ask("connection:status", { connection, organization: "org" }))).not.toContain("token");
@@ -695,7 +698,8 @@ describe("the credential", () => {
     github.add({ owner: "acme", name: "site" });
     await allow([{ instance: "acme/site", permission: "read" }]);
     await t.run(async (ctx) => {
-      for (const one of await ctx.db.query("connections").collect()) await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
+      for (const one of await ctx.db.query("connections").withIndex("by_creation_time").take(256))
+        await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
     });
     const answers = await Promise.all(["main", "v1", "v2"].map((ref) => run("repositories:archiveLink", { connection, caller: JOB, id: "acme/site", ref })));
     expect(statuses(answers).map(({ status }) => status)).toEqual(["issued", "issued", "issued"]);
@@ -722,14 +726,15 @@ describe("the credential", () => {
     github.add({ owner: "acme", name: "site" });
     await allow([{ instance: "acme/site", permission: "read" }]);
     await t.run(async (ctx) => {
-      for (const one of await ctx.db.query("connections").collect()) await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
+      for (const one of await ctx.db.query("connections").withIndex("by_creation_time").take(256))
+        await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
     });
     github.grantedScope = "repo,read:org,delete_repo";
     const answer = await run("repositories:archiveLink", { connection, caller: JOB, id: "acme/site", ref: "main" });
     expect(answer).toMatchObject({ status: "refused" });
     expect(JSON.stringify(answer)).not.toContain("issued-token");
     expect(JSON.stringify(answer)).not.toContain("refresh-token");
-    const stored = await t.run(async (ctx) => await ctx.db.query("connections").collect());
+    const stored = await t.run(async (ctx) => await ctx.db.query("connections").withIndex("by_creation_time").take(256));
     expect(stored).toEqual([expect.objectContaining({ refreshLockedUntil: 0 })]);
     expect(github.requests("GET")).toEqual([]);
   });
@@ -757,7 +762,8 @@ describe("the credential", () => {
       });
     const endsSoon = () =>
       t.run(async (ctx) => {
-        for (const one of await ctx.db.query("connections").collect()) await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
+        for (const one of await ctx.db.query("connections").withIndex("by_creation_time").take(256))
+          await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
       });
     beforeEach(async () => {
       github.add({ owner: "acme", name: "site" });
@@ -966,7 +972,7 @@ describe("site publish deploy key issuance", () => {
       job: deployJob(),
       ...overrides,
     });
-  const trackedKeys = () => t.run(({ db }) => db.query("deployKeys").collect());
+  const trackedKeys = () => t.run(({ db }) => db.query("deployKeys").withIndex("by_creation_time").take(256));
   const firstTrackedKey = async () => Option.getOrThrow(Arr.head(await trackedKeys()));
 
   test("issues a single-repo writable OpenSSH Ed25519 deploy key matching the uploaded public key, with no OAuth token leakage", async () => {
