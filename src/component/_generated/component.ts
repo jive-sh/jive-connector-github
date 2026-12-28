@@ -712,6 +712,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           branch: string;
           caller: { holder: string; organization: string };
           connection: string;
+          deletions?: Array<{ path: string }>;
           expectedHead: string;
           files: Array<{ contents: string; path: string }>;
           id: string;
@@ -761,6 +762,20 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             status: "passkeyApproval";
             url: string;
           }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      defaultBranchHead: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+          pin?: { ownerImmutableId: string; repositoryImmutableId: string };
+        },
+        | { branch: string; headCommit: string; status: "found" }
+        | { status: "missing" }
         | { reason: string; status: "refused" },
         Name
       >;

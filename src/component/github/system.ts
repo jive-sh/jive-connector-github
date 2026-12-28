@@ -13,7 +13,7 @@ import * as pullRequests from "./pullRequests";
 import { githubPagesSites } from "./pages/sites";
 import * as repositories from "./repositories";
 import * as signIn from "./signIn";
-import { commitSource, dispatchLockPreparation, sourceWriteAccess, type SourceCommit } from "./sourceCommit";
+import { commitSource, defaultBranchHead, dispatchLockPreparation, sourceWriteAccess, type SourceCommit } from "./sourceCommit";
 
 const PIN_UNSUPPORTED = "This GitHub connector cannot perform resource operations using an immutable ID grant";
 
@@ -23,6 +23,9 @@ export const NO_NARROWER_CREDENTIAL =
 
 /** A read of a repository as the component hands it over: with the pin its caller may give, in Convex's form. */
 type Pinnable<Input> = Omit<Input, "maybePin"> & Pick<OperationArgs<typeof gitHost.resourceTypes.repository.operations.archiveLink>, "pin">;
+
+/** A commit as the component hands it over: its deletions may be left out. */
+type Committed = Omit<SourceCommit, "deletions"> & Pick<OperationArgs<typeof gitHost.resourceTypes.repository.operations.commitSource>, "deletions">;
 
 /**
  * GitHub as a connector's system: what `defineConnector` runs, each function after the grant it needs was checked. The
@@ -76,9 +79,12 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
           ofConnection(run(() => repositories.archiveLink({ ...input, maybePin: Option.fromUndefinedOr(input.pin) }))),
         checkRuns: (input: Pinnable<Parameters<typeof checkRuns>[0]>) =>
           ofConnection(run(() => checkRuns({ ...input, maybePin: Option.fromUndefinedOr(input.pin) }))),
+        defaultBranchHead: (input: Pinnable<Parameters<typeof defaultBranchHead>[0]>) =>
+          ofConnection(run(() => defaultBranchHead({ ...input, maybePin: Option.fromUndefinedOr(input.pin) }))),
         sourceWriteAccess: (input: Parameters<typeof sourceWriteAccess>[0]) => ofConnection(run(() => sourceWriteAccess(input))),
         dispatchLockPreparation: (input: Parameters<typeof dispatchLockPreparation>[0]) => ofConnection(run(() => dispatchLockPreparation(input))),
-        commitSource: (input: SourceCommit) => ofConnection(run(() => commitSource(input))),
+        commitSource: (input: Committed) =>
+          ofConnection(run(() => commitSource({ ...input, deletions: Option.getOrElse(Option.fromUndefinedOr(input.deletions), () => []) }))),
       },
       pullRequest: {
         create: byName(pullRequests.create),

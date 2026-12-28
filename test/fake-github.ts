@@ -160,7 +160,16 @@ const Ended = Schema.Struct({ access_token: Schema.String });
 const Query = Schema.Struct({ query: Schema.String });
 const FindBranch = Schema.Struct({ variables: Schema.Struct({ repository: Schema.String, branch: Schema.String }) });
 const MakeCommit = Schema.Struct({
-  variables: Schema.Struct({ input: Schema.Struct({ branch: Schema.Struct({ id: Schema.String }), expectedHeadOid: Schema.String }) }),
+  variables: Schema.Struct({
+    input: Schema.Struct({
+      branch: Schema.Struct({ id: Schema.String }),
+      expectedHeadOid: Schema.String,
+      fileChanges: Schema.Struct({
+        additions: Schema.OptionFromOptionalKey(Schema.Array(Schema.Struct({ path: Schema.String }))),
+        deletions: Schema.OptionFromOptionalKey(Schema.Array(Schema.Struct({ path: Schema.String }))),
+      }),
+    }),
+  }),
 });
 
 const notFound = () => json({ message: "Not Found", status: "404" }, 404);
@@ -220,6 +229,8 @@ export class FakeGitHub {
   /** Changes a listed ref's runs once a listing's first page is answered, as runs starting during CI do. */
   afterFirstCheckRunPage: (runs: Array<FakeCheckRun>) => void = () => {};
   sourceHead = SOURCE_HEAD;
+  /** The files of the default branch at `sourceHead`, which a commit's deletions must name. */
+  sourcePaths = new Set<string>(["package.json", "bun.lock", "README.md"]);
   changeSourceHeadBeforeWrite = false;
   sourceCommitForbidden = false;
   createRace = false;
@@ -367,6 +378,22 @@ export class FakeGitHub {
     if (this.sourceCommitForbidden) return refused("FORBIDDEN", "Protected branch rules prevent this commit.");
     if (input.expectedHeadOid !== this.sourceHead)
       return refused("STALE_DATA", `Expected branch to point to "${input.expectedHeadOid}" but it did not. Pull and try again.`);
+    const deleted = Option.getOrElse(input.fileChanges.deletions, () => []).map(({ path }) => path);
+    // GitHub's docs: a deletion's path "is required to exist", or the commit is aborted with an error. Its words are from
+    // a reported answer (refined-github#7312), which shows no error type, so this one has none.
+    if (deleted.some((path) => !this.sourcePaths.has(path)))
+      return json({
+        data: { createCommitOnBranch: Option.none() },
+        errors: [
+          {
+            message: `A path was requested for deletion which does not exist as of commit oid \`${this.sourceHead}\``,
+            path: ["createCommitOnBranch"],
+            locations: [{ line: 2, column: 3 }],
+          },
+        ],
+      });
+    for (const path of deleted) this.sourcePaths.delete(path);
+    for (const { path } of Option.getOrElse(input.fileChanges.additions, () => [])) this.sourcePaths.add(path);
     this.sourceHead = SOURCE_COMMIT;
     return json({ data: { createCommitOnBranch: { commit: { oid: SOURCE_COMMIT } } } });
   }

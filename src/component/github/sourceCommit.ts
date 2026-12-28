@@ -1,8 +1,9 @@
 import { Option, Schema, pipe, type Effect } from "effect";
 import { decoded, isMissing, succeeded } from "./answers";
+import type { RepositoryPin } from "./checkRuns";
 import { gitHubFailure, type GitHubFailure } from "./failure";
 import { GitHubHttp, type GitHubToken } from "./http/interface";
-import { hasControlCharacter, isBase64, isNumericId, isObjectId, parseRepositoryId } from "./names";
+import { hasControlCharacter, isBase64, isNumericId, isObjectId, parseRepositoryId, type RepositoryName } from "./names";
 
 const repository = Schema.fromJsonString(
   Schema.Struct({
@@ -77,6 +78,10 @@ interface FileAddition {
   readonly contents: string;
 }
 
+interface FileDeletion {
+  readonly path: string;
+}
+
 export interface SourceCommit {
   readonly id: string;
   readonly token: GitHubToken;
@@ -87,15 +92,23 @@ export interface SourceCommit {
   readonly expectedHead: string;
   readonly title: string;
   readonly files: ReadonlyArray<FileAddition>;
+  readonly deletions: ReadonlyArray<FileDeletion>;
 }
 
 type Answer = { readonly status: "committed"; readonly commit: string } | { readonly status: "conflict" } | { readonly status: "missing" };
 
-function validFiles(files: ReadonlyArray<FileAddition>): boolean {
-  if (files.length === 0 || files.length > 32) return false;
+/** The repository as the source operations read it at its owner and name. */
+type SourceRepository = typeof repository.Type;
+
+/**
+ * At least one change and at most 32, additions and deletions together; a path GitHub's tree can take, never twice
+ * across both lists, which GitHub calls a validation error; and at most a million base64 characters of contents.
+ */
+function validChanges({ files, deletions }: Pick<SourceCommit, "files" | "deletions">): boolean {
+  const changes = files.length + deletions.length;
+  if (changes === 0 || changes > 32) return false;
   const paths = new Set<string>();
-  let remaining = 1_000_000;
-  for (const { path, contents } of files) {
+  for (const { path } of [...files, ...deletions]) {
     if (
       path.length > 512 ||
       path.includes("\\") ||
@@ -104,11 +117,115 @@ function validFiles(files: ReadonlyArray<FileAddition>): boolean {
       path.split("/").some((part) => part === "" || part === "." || part === ".." || part.toLowerCase() === ".git")
     )
       return false;
-    remaining -= contents.length;
-    if (remaining < 0 || !isBase64(contents)) return false;
     paths.add(path);
   }
+  let remaining = 1_000_000;
+  for (const { contents } of files) {
+    remaining -= contents.length;
+    if (remaining < 0 || !isBase64(contents)) return false;
+  }
   return true;
+}
+
+/**
+ * The repository of exactly this owner and name, and when a pin is given, of exactly its GitHub numbers. None when GitHub
+ * has no such repository, answers another or redirects: a redirect is a renamed or moved repository, which no id names.
+ */
+function* readSourceRepository({
+  token,
+  name,
+  id,
+  maybePin,
+  purpose,
+}: {
+  readonly token: GitHubToken;
+  readonly name: RepositoryName;
+  readonly id: string;
+  readonly maybePin: Option.Option<RepositoryPin>;
+  readonly purpose: string;
+}): Effect.fn.Return<Option.Option<SourceRepository>, GitHubFailure, GitHubHttp> {
+  const http = yield* GitHubHttp;
+  const found = yield* http.read({ token, path: ["repos", name.owner, name.name], query: {} });
+  if (isMissing(found)) return Option.none();
+  if (!succeeded(found)) return yield* gitHubFailure(`GitHub refused to read the repository ${purpose}`);
+  const entry = yield* decoded({ schema: repository, answer: found, doing: "reading the source repository" });
+  const isPinned = Option.match(maybePin, {
+    onNone: () => true,
+    onSome: (pin) => String(entry.id) === pin.repositoryImmutableId && String(entry.owner.id) === pin.ownerImmutableId,
+  });
+  return isPinned && entry.full_name.toLowerCase() === id ? Option.some(entry) : Option.none();
+}
+
+/**
+ * The default branch's ref as GraphQL resolves it, by the repository's node ID: the ref `createCommitOnBranch` appends to
+ * and the head its `expectedHeadOid` is checked against. None when the repository has no commit, so no branch.
+ */
+function* defaultBranchRef({
+  token,
+  entry,
+  purpose,
+}: {
+  readonly token: GitHubToken;
+  readonly entry: SourceRepository;
+  readonly purpose: string;
+}): Effect.fn.Return<Option.Option<{ readonly id: string; readonly target: { readonly oid: string } }>, GitHubFailure, GitHubHttp> {
+  const http = yield* GitHubHttp;
+  const resolved = yield* http.write({
+    token,
+    method: "POST",
+    path: ["graphql"],
+    body: { query: findBranch, variables: { repository: entry.node_id, branch: "refs/heads/" + entry.default_branch } },
+  });
+  if (!succeeded(resolved)) return yield* gitHubFailure(`GitHub refused to resolve the branch ${purpose}`);
+  const {
+    data: { node },
+  } = yield* decoded({ schema: branch, answer: resolved, doing: "resolving the source branch" });
+  return pipe(
+    node,
+    Option.filter((one) => one.id === entry.node_id),
+    Option.flatMap(({ ref }) => ref),
+    Option.filter((ref) => ref.name === entry.default_branch && ref.prefix === "refs/heads/"),
+  );
+}
+
+/**
+ * The default branch and the commit at its head, read the way `commitSource` checks `expectedHead`. Without a pin, the
+ * grant is on the name. With one, the grant must pin that repository, and GitHub's numbers for it and its owner must
+ * still be the pin's, or it answers missing, as `archiveLink` does.
+ */
+export function* defaultBranchHead({
+  token,
+  id,
+  maybePin,
+  maybeImmutableIds,
+}: {
+  readonly token: GitHubToken;
+  readonly id: string;
+  readonly maybePin: Option.Option<RepositoryPin>;
+  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
+}): Effect.fn.Return<
+  { readonly status: "found"; readonly branch: string; readonly headCommit: string } | { readonly status: "missing" },
+  GitHubFailure,
+  GitHubHttp
+> {
+  const maybeName = parseRepositoryId(id);
+  if (Option.isNone(maybeName)) return { status: "missing" };
+  if (Option.isNone(maybePin)) {
+    if (Option.isSome(maybeImmutableIds)) return yield* gitHubFailure("An immutable ID grant requires a repository and owner pin");
+  } else if (
+    !isNumericId(maybePin.value.repositoryImmutableId) ||
+    !isNumericId(maybePin.value.ownerImmutableId) ||
+    !Option.exists(maybeImmutableIds, (pinned) => pinned.includes(maybePin.value.repositoryImmutableId))
+  ) {
+    return yield* gitHubFailure("The default branch head pin requires an immutable ID grant on this repository");
+  }
+  const purpose = "for its default branch head";
+  const maybeEntry = yield* readSourceRepository({ token, name: maybeName.value, id, maybePin, purpose });
+  if (Option.isNone(maybeEntry)) return { status: "missing" };
+  const maybeRef = yield* defaultBranchRef({ token, entry: maybeEntry.value, purpose });
+  if (Option.isNone(maybeRef)) return { status: "missing" };
+  if (!isObjectId(maybeRef.value.target.oid)) return yield* gitHubFailure("GitHub returned no valid head commit ID");
+  return { status: "found", branch: maybeEntry.value.default_branch, headCommit: maybeRef.value.target.oid };
 }
 
 const restHead = Schema.fromJsonString(Schema.Struct({ object: Schema.Struct({ sha: Schema.String }) }));
@@ -150,7 +267,7 @@ export function* sourceWriteAccess(
 
 /** Dispatches only the standard caller in the pinned repository. The callback must use the returned run ID. */
 export function* dispatchLockPreparation(
-  input: Omit<SourceCommit, "title" | "files"> & {
+  input: Omit<SourceCommit, "title" | "files" | "deletions"> & {
     readonly package: string;
     readonly version: string;
   },
@@ -211,7 +328,7 @@ export function* dispatchLockPreparation(
 
 /** Authorizes the numeric repository ID, then appends through that repository's GitHub Ref ID and exact old head. */
 export function* commitSource(input: SourceCommit): Effect.fn.Return<Answer, GitHubFailure, GitHubHttp> {
-  const { token, id, maybeImmutableIds, repositoryImmutableId, ownerImmutableId, expectedHead, title, files } = input;
+  const { token, id, maybeImmutableIds, repositoryImmutableId, ownerImmutableId, expectedHead, title, files, deletions } = input;
   const maybeName = parseRepositoryId(id);
   if (
     Option.isNone(maybeName) ||
@@ -228,40 +345,27 @@ export function* commitSource(input: SourceCommit): Effect.fn.Return<Answer, Git
     title.trim() === "" ||
     title.length > 200 ||
     hasControlCharacter(title) ||
-    !validFiles(files)
+    !validChanges({ files, deletions })
   ) {
     return yield* gitHubFailure("The source commit's branch, expected head, title or files are invalid");
   }
 
-  const { owner, name } = maybeName.value;
-  const http = yield* GitHubHttp;
-  const found = yield* http.read({ token, path: ["repos", owner, name], query: {} });
-  if (isMissing(found)) return { status: "missing" };
-  if (!succeeded(found)) return yield* gitHubFailure("GitHub refused to read the repository for this commit");
-  const entry = yield* decoded({ schema: repository, answer: found, doing: "reading the source repository" });
-  if (String(entry.id) !== repositoryImmutableId || String(entry.owner.id) !== ownerImmutableId || entry.full_name.toLowerCase() !== id)
-    return { status: "missing" };
-  if (entry.default_branch !== branchName) return { status: "conflict" };
-
-  const resolved = yield* http.write({
+  const purpose = "for this commit";
+  const maybeEntry = yield* readSourceRepository({
     token,
-    method: "POST",
-    path: ["graphql"],
-    body: { query: findBranch, variables: { repository: entry.node_id, branch: "refs/heads/" + branchName } },
+    name: maybeName.value,
+    id,
+    maybePin: Option.some({ repositoryImmutableId, ownerImmutableId }),
+    purpose,
   });
-  if (!succeeded(resolved)) return yield* gitHubFailure("GitHub refused to resolve the branch for this commit");
-  const {
-    data: { node },
-  } = yield* decoded({ schema: branch, answer: resolved, doing: "resolving the source branch" });
-  const maybeRef = pipe(
-    node,
-    Option.filter((one) => one.id === entry.node_id),
-    Option.flatMap(({ ref }) => ref),
-    Option.filter((ref) => ref.name === branchName && ref.prefix === "refs/heads/"),
-  );
+  if (Option.isNone(maybeEntry)) return { status: "missing" };
+  if (maybeEntry.value.default_branch !== branchName) return { status: "conflict" };
+  const maybeRef = yield* defaultBranchRef({ token, entry: maybeEntry.value, purpose });
   if (Option.isNone(maybeRef)) return { status: "missing" };
   if (maybeRef.value.target.oid !== expectedHead) return { status: "conflict" };
 
+  // GitHub aborts the whole commit when a deletion names a path the branch doesn't have at the expected head.
+  const http = yield* GitHubHttp;
   const written = yield* http.write({
     token,
     method: "POST",
@@ -273,7 +377,7 @@ export function* commitSource(input: SourceCommit): Effect.fn.Return<Answer, Git
           branch: { id: maybeRef.value.id },
           expectedHeadOid: expectedHead,
           message: { headline: title },
-          fileChanges: { additions: files },
+          fileChanges: { additions: files, deletions },
         },
       },
     },

@@ -377,6 +377,104 @@ describe("a job", () => {
     expect(github.seen).toEqual([]);
   });
 
+  test("deletes files in the same conditional commit, beside additions or alone", async () => {
+    github.add({ owner: "acme", name: "site" });
+    await allow([{ instance: "acme/site", permission: "write-source", immutableId: "1000" }]);
+    expect(await commitSource({ deletions: [{ path: "README.md" }] })).toEqual({ status: "committed", commit: SOURCE_COMMIT });
+    expect(github.bodies("POST").at(-1)).toMatchObject({
+      variables: { input: { expectedHeadOid: SOURCE_HEAD, fileChanges: { additions: files, deletions: [{ path: "README.md" }] } } },
+    });
+    expect([...github.sourcePaths].sort()).toEqual(["bun.lock", "package.json"]);
+
+    github.sourceHead = SOURCE_HEAD;
+    expect(await commitSource({ files: [], deletions: [{ path: "bun.lock" }] })).toEqual({ status: "committed", commit: SOURCE_COMMIT });
+    expect([...github.sourcePaths]).toEqual(["package.json"]);
+  });
+
+  test("a deletion of a path the branch doesn't have at the expected head is refused, and nothing is committed", async () => {
+    github.add({ owner: "acme", name: "site" });
+    await allow([{ instance: "acme/site", permission: "write-source", immutableId: "1000" }]);
+    expect(await commitSource({ deletions: [{ path: "README.md" }, { path: "gone.md" }] })).toMatchObject({ status: "refused" });
+    expect(github.sourceHead).toBe(SOURCE_HEAD);
+    expect([...github.sourcePaths].sort()).toEqual(["README.md", "bun.lock", "package.json"]);
+  });
+
+  test("a deletion against a moved head is a conflict, as an addition is", async () => {
+    github.add({ owner: "acme", name: "site" });
+    await allow([{ instance: "acme/site", permission: "write-source", immutableId: "1000" }]);
+    github.changeSourceHeadBeforeWrite = true;
+    expect(await commitSource({ files: [], deletions: [{ path: "README.md" }] })).toEqual({ status: "conflict" });
+    expect(github.sourcePaths.has("README.md")).toBe(true);
+  });
+
+  test("invalid deletions are refused without sending source to GitHub", async () => {
+    github.add({ owner: "acme", name: "site" });
+    await allow([{ instance: "acme/site", permission: "write-source", immutableId: "1000" }]);
+    const many = (count: number, prefix: string) => Array.from({ length: count }, (_, index) => ({ path: `${prefix}${index}` }));
+    for (const invalid of [
+      { deletions: [{ path: "../README.md" }] },
+      { deletions: [{ path: ".git/config" }] },
+      { deletions: [{ path: "README.md" }, { path: "README.md" }] },
+      { deletions: [{ path: "package.json" }] },
+      { files: [], deletions: [] },
+      { files: [] },
+      { files: many(17, "a").map(({ path }) => ({ path, contents: "e30K" })), deletions: many(16, "d") },
+    ]) {
+      expect(await commitSource(invalid)).toMatchObject({ status: "refused" });
+    }
+    expect(github.seen).toEqual([]);
+    expect(await commitSource({ files: many(16, "a").map(({ path }) => ({ path, contents: "e30K" })), deletions: [{ path: "README.md" }] })).toEqual({
+      status: "committed",
+      commit: SOURCE_COMMIT,
+    });
+  });
+
+  test("with a read grant reads the default branch head of that repository, and no other", async () => {
+    github.add({ owner: "acme", name: "site" });
+    github.add({ owner: "acme", name: "other" });
+    await allow([{ instance: "acme/site", permission: "read" }]);
+    const headOf = (id: string) => run("repositories:defaultBranchHead", { connection, caller: JOB, id });
+    expect(await headOf("Acme/Site")).toEqual({ status: "found", branch: "main", headCommit: SOURCE_HEAD });
+    expect(github.requests("GET")).toEqual(["/repos/acme/site"]);
+    expect(github.requests("POST")).toEqual(["/graphql"]);
+    github.seen = [];
+    expect(await headOf("acme/other")).toMatchObject({ status: "refused" });
+    expect(github.seen).toEqual([]);
+  });
+
+  test("the head read is the expected head a commit then appends to", async () => {
+    github.add({ owner: "acme", name: "site" });
+    await allow([
+      { instance: "acme/site", permission: "read" },
+      { instance: "acme/site", permission: "write-source", immutableId: "1000" },
+    ]);
+    const head = await run("repositories:defaultBranchHead", { connection, caller: JOB, id: "acme/site" });
+    const { branch, headCommit } = Schema.decodeUnknownSync(Schema.Struct({ branch: Schema.String, headCommit: Schema.String }))(head);
+    expect(await commitSource({ branch, expectedHead: headCommit })).toEqual({ status: "committed", commit: SOURCE_COMMIT });
+    expect(await run("repositories:defaultBranchHead", { connection, caller: JOB, id: "acme/site" })).toEqual({
+      status: "found",
+      branch: "main",
+      headCommit: SOURCE_COMMIT,
+    });
+    expect(await commitSource({ branch, expectedHead: headCommit })).toEqual({ status: "conflict" });
+  });
+
+  test("reads no default branch head with a grant of another permission, or for a renamed repository's old name", async () => {
+    github.add({ owner: "acme", name: "site" });
+    for (const permission of ["provision", "administer", "write-source"]) {
+      await allow([{ instance: "acme/site", permission }]);
+      expect(await run("repositories:defaultBranchHead", { connection, caller: JOB, id: "acme/site" })).toMatchObject({
+        status: "refused",
+        reason: expect.stringContaining('no grant of "read"'),
+      });
+    }
+    expect(github.seen).toEqual([]);
+    github.renamed.set("acme/old", "acme/site");
+    await allow([{ instance: "acme/old", permission: "read" }]);
+    expect(await run("repositories:defaultBranchHead", { connection, caller: JOB, id: "acme/old" })).toEqual({ status: "missing" });
+    expect(github.requests("POST")).toEqual([]);
+  });
+
   test("with a read grant gets an archive link for that repository, and no other", async () => {
     github.add({ owner: "acme", name: "site" });
     github.add({ owner: "acme", name: "other" });
@@ -425,6 +523,7 @@ describe("a job", () => {
       ["repositories:remove", { id: "acme/site" }],
       ["repositories:archiveLink", { id: "acme/site", ref: "main" }],
       ["repositories:checkRuns", { id: "acme/site", ref: "main" }],
+      ["repositories:defaultBranchHead", { id: "acme/site" }],
       ["organizations:get", { id: "acme" }],
       ["organizations:list", { parent: {} }],
       ["sites:setup", { id: "acme/site", repository: { provider: "git-host", resourceType: "repository", id: "acme/site" } }],
@@ -670,6 +769,20 @@ describe("immutable ID grants", () => {
     const pin = { repositoryImmutableId: "1000", ownerImmutableId: "84" };
     expect(await run("repositories:checkRuns", { connection, caller: JOB, id: "acme/site", ref: SOURCE_HEAD, pin })).toEqual({ status: "missing" });
     expect(github.requests("GET")).toEqual(["/repositories/1000"]);
+  });
+
+  test("reads the default branch head only with the pin the grant names, and a pin no longer GitHub's is missing", async () => {
+    github.add({ owner: "acme", name: "site" });
+    await grantRead("1000");
+    const read = { connection, caller: JOB, id: "acme/site" };
+    const pin = { repositoryImmutableId: "1000", ownerImmutableId: "84" };
+    expect(await run("repositories:defaultBranchHead", read)).toMatchObject({ status: "refused", reason: expect.stringContaining("immutable ID grant") });
+    expect(await run("repositories:defaultBranchHead", { ...read, pin: { ...pin, repositoryImmutableId: "1001" } })).toMatchObject({ status: "refused" });
+    expect(github.seen).toEqual([]);
+    expect(await run("repositories:defaultBranchHead", { ...read, pin })).toEqual({ status: "found", branch: "main", headCommit: SOURCE_HEAD });
+    github.seen = [];
+    expect(await run("repositories:defaultBranchHead", { ...read, pin: { ...pin, ownerImmutableId: "85" } })).toEqual({ status: "missing" });
+    expect(github.requests("POST")).toEqual([]);
   });
 
   test("refuses a pinned organization read before querying GitHub", async () => {

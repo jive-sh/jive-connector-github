@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { convexTest } from "convex-test";
 import { makeFunctionReference } from "convex/server";
-import { Effect, Option, Result } from "effect";
+import { Effect, Option, Result, Schema } from "effect";
 import type { SystemError } from "jive-abstract-connector";
 import { github } from "../src/component/connector";
 import { hasControlCharacter } from "../src/component/github/names";
@@ -222,10 +222,92 @@ describe("the repository's source", () => {
   test("takes no title or path with a control character, a backslash or git's own folder in it", async () => {
     replies(REF, "{}");
     const invalid = "The source commit's branch, expected head, title or files are invalid";
+    const deleting = (path: string) =>
+      outcome(
+        system.resources.repository.commitSource({
+          ...call(),
+          ...pinned,
+          branch: "main",
+          expectedHead: HEAD,
+          title: "Retire",
+          files: [],
+          deletions: [{ path }],
+        }),
+      );
     for (const title of ["", " ", "a\nb", "a\u0000b", "a\u007fb", "x".repeat(201)]) expect(await commit(title)).toBe(invalid);
-    for (const path of ["", "a\nb", "a\u001fb", "a\u007fb", "a\\b", "/a", "a//b", "a/../b", ".git/config", "a/.GIT/x"])
+    for (const path of ["", "a\nb", "a\u001fb", "a\u007fb", "a\\b", "/a", "a//b", "a/../b", ".git/config", "a/.GIT/x", "x".repeat(513)]) {
       expect(await commit("Install", path)).toBe(invalid);
+      expect(await deleting(path)).toBe(invalid);
+    }
     expect(asked).toEqual([]);
+  });
+
+  test("sends deletions beside additions, and an empty list when the caller leaves them out", async () => {
+    replies(REF, `{"data":{"createCommitOnBranch":{"commit":{"oid":"${HEAD}"}}}}`);
+    expect(await commit()).toEqual({ status: "committed", commit: HEAD });
+    const retire = system.resources.repository.commitSource({
+      ...call(),
+      ...pinned,
+      branch: "main",
+      expectedHead: HEAD,
+      title: "Retire",
+      files: [],
+      deletions: [{ path: "old.txt" }],
+    });
+    expect(await outcome(retire)).toEqual({ status: "committed", commit: HEAD });
+    const fileChangesOf = Schema.decodeUnknownSync(
+      Schema.fromJsonString(Schema.Struct({ variables: Schema.Struct({ input: Schema.Struct({ fileChanges: Schema.Unknown }) }) })),
+    );
+    expect(
+      sent("POST")
+        .filter((body) => body.includes("JiveSourceCommit"))
+        .map((body) => fileChangesOf(body).variables.input.fileChanges),
+    ).toEqual([
+      { additions: [{ path: "a.txt", contents: "e30K" }], deletions: [] },
+      { additions: [], deletions: [{ path: "old.txt" }] },
+    ]);
+  });
+
+  const head = (maybePin = Option.none<{ readonly repositoryImmutableId: string; readonly ownerImmutableId: string }>()) =>
+    outcome(
+      system.resources.repository.defaultBranchHead({
+        ...call(),
+        id: "acme/site",
+        ...Option.match(maybePin, { onNone: () => ({}), onSome: (pin) => ({ maybeImmutableIds: Option.some(["1000"]), pin }) }),
+      }),
+    );
+
+  test("answers the default branch and its head commit, read as the commit checks it", async () => {
+    replies(REF, "{}");
+    expect(await head()).toEqual({ status: "found", branch: "main", headCommit: HEAD });
+    expect(await head(Option.some({ repositoryImmutableId: "1000", ownerImmutableId: "84" }))).toEqual({ status: "found", branch: "main", headCommit: HEAD });
+    const variablesOf = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Struct({ variables: Schema.Unknown })));
+    expect(sent("POST").map((body) => variablesOf(body).variables)).toEqual([
+      { repository: "repo-1000", branch: "refs/heads/main" },
+      { repository: "repo-1000", branch: "refs/heads/main" },
+    ]);
+  });
+
+  test.each([
+    { name: "no repository", found: '{"data":{"node":null}}' },
+    { name: "no branch, as a repository with no commit has", found: branch('"ref":null') },
+    { name: "another repository", found: REF.replace("repo-1000", "repo-1001") },
+    { name: "another branch", found: REF.replace('"main"', '"other"') },
+    { name: "a tag of that name", found: REF.replace("refs/heads/", "refs/tags/") },
+  ])("has no default branch head when GitHub finds $name", async ({ found }) => {
+    replies(found, "{}");
+    expect(await head()).toEqual({ status: "missing" });
+  });
+
+  test("has no default branch head when the repository's numbers aren't the pin's, and reads no branch", async () => {
+    replies(REF, "{}");
+    expect(await head(Option.some({ repositoryImmutableId: "1000", ownerImmutableId: "85" }))).toEqual({ status: "missing" });
+    expect(sent("POST")).toEqual([]);
+  });
+
+  test("refuses a head GitHub answers that isn't a whole commit hash", async () => {
+    replies(REF.replace(HEAD, "a".repeat(39)), "{}");
+    expect(await head()).toBe("GitHub returned no valid head commit ID");
   });
 
   test("a control character is one of the 33 of ASCII, and nothing else is", () => {
