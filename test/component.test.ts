@@ -1,16 +1,17 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, rm } from "node:fs/promises";
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import { Array as Arr, Option, Schema } from "effect";
 import { gitHost } from "jive-resource-provider-git-host";
 import { staticSiteHost } from "jive-resource-provider-static-site-host";
 import { EVERY_RESOURCE_TYPE } from "../src/component/github/credential";
-import { DEPLOY_KEY_TITLE_PREFIX, DEPLOY_KEY_TTL_MS } from "../src/component/github/deployKeys";
+import { CI_JOB_REFUSED } from "../src/component/github/pages/sites";
+import { NO_NARROWER_CREDENTIAL } from "../src/component/github/system";
 import schema from "../src/component/schema";
 import {
   CHECK_RUN,
   CODE,
+  COMMIT,
   DEVICE_CODE,
   FakeGitHub,
   PULL_REQUEST as PULL_REQUEST_7,
@@ -20,6 +21,7 @@ import {
   USER_CODE,
   VERIFIER,
 } from "./fake-github";
+import { gitBlobSha } from "./fake-github-pages";
 import { withoutDomain } from "./json";
 
 /** The component's own functions on an in-memory Convex: the check in front of GitHub, and GitHub behind it. */
@@ -27,7 +29,6 @@ import { withoutDomain } from "./json";
 const modules = {
   "/convex/_generated/api.js": async () => ({}),
   "/convex/connection.ts": () => import("../src/component/connection"),
-  "/convex/deployKeys.ts": () => import("../src/component/deployKeys"),
   "/convex/deviceSignIn.ts": () => import("../src/component/deviceSignIn"),
   "/convex/organizations.ts": () => import("../src/component/organizations"),
   "/convex/pullRequests.ts": () => import("../src/component/pullRequests"),
@@ -820,7 +821,11 @@ describe("the credential", () => {
     test("stays connected when a site is refused, and the caller reads why", async () => {
       await completeSshKey();
       github.maybeEveryCall = Option.some(() => Response.json({ html_url: "https://acme.github.io/site/", build_type: "workflow" }));
-      const publish = () => run("sites:publish", { connection, caller: JOB, id: "acme/site", archiveUrl: "http://127.0.0.1:1/archive", message: "Deploy" });
+      const files = [
+        { path: "index.html", sha: "a".repeat(40) },
+        { path: ".nojekyll", sha: "b".repeat(40) },
+      ];
+      const publish = () => run("sites:publish", { connection, caller: JOB, id: "acme/site", files, message: "Deploy" });
       expect(await publish()).toEqual({
         status: "refused",
         reason: `acme/site's GitHub Pages would not serve what this publishes: its Pages source is GitHub Actions, not the branch gh-pages at /. Set it to "Deploy from a branch", gh-pages, / at https://github.com/acme/site/settings/pages`,
@@ -958,322 +963,137 @@ describe("sites.setup", () => {
   });
 });
 
-describe("site publish deploy key issuance", () => {
-  const IssuedDeployKey = Schema.decodeUnknownSync(
-    Schema.Struct({
-      status: Schema.Literal("issued"),
-      variables: Schema.Struct({
-        GITHUB_PAGES_DEPLOY_KEY: Schema.String,
-        GITHUB_PAGES_REPOSITORY: Schema.String,
-        GITHUB_PAGES_BRANCH: Schema.String,
-      }),
-      expiresAt: Schema.Number,
-    }),
-  );
-  const deployJob = (repository = { id: "1000", owner: "acme", name: "site" }) => ({
-    repository,
-    environment: "Production",
-    step: "deploy",
-    idToken: JSON.parse("null"),
-  });
-  const issueSite = (overrides: Readonly<Record<string, unknown>> = {}) =>
-    run("connection:issue", {
+describe("publishing a site", () => {
+  /** The deploy job of acme/site (GitHub's repository 1000), and a job of the same repository that deploys nothing. */
+  const DEPLOY = { holder: "repository:1000", organization: "org" };
+  const NO_DEPLOY = { holder: "ci-job:1000", organization: "org" };
+  const bytesOf = (text: string) => new TextEncoder().encode(text);
+  const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
+  const contents = [
+    { path: "index.html", bytes: bytesOf("<h1>site</h1>") },
+    { path: ".nojekyll", bytes: new Uint8Array(0) },
+    { path: "logo.png", bytes: PNG },
+  ];
+  const staged = contents.map(({ path, bytes }) => ({ path, contentBase64: Buffer.from(bytes).toString("base64") }));
+  const manifest = contents.map(({ path, bytes }) => ({ path, sha: gitBlobSha(bytes) }));
+  const served = () => {
+    const repository = github.add({ owner: "acme", name: "site" });
+    repository.maybePages = Option.some({ build_type: "legacy", source: { branch: "gh-pages", path: "/" }, maybeDomain: Option.none() });
+    return repository;
+  };
+  const grant = (holder: string, grants: ReadonlyArray<Readonly<Record<string, string>>>) =>
+    t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
       connection,
-      caller: JOB,
-      grant: { resourceType: "site", instance: "acme/site", permission: "publish" },
-      job: deployJob(),
-      ...overrides,
+      organization: "org",
+      holder,
+      grants: grants.map((one) => ({ resourceType: "site", instance: "acme/site", permission: "publish", ...one })),
     });
-  const trackedKeys = () => t.run(({ db }) => db.query("deployKeys").withIndex("by_creation_time").take(256));
-  const firstTrackedKey = async () => Option.getOrThrow(Arr.head(await trackedKeys()));
+  const call = (name: string, caller: Readonly<Record<string, string>>, args: Readonly<Record<string, unknown>> = {}) =>
+    run(`sites:${name}`, { connection, caller, id: "acme/site", ...args });
+  const publishing = [
+    { name: "publishedFiles", args: {} },
+    { name: "stageFiles", args: { files: staged } },
+    { name: "publish", args: { files: manifest, message: "Deploy acme/site@abc", expectedHeadSha: JSON.parse("null") } },
+  ];
 
-  test("issues a single-repo writable OpenSSH Ed25519 deploy key matching the uploaded public key, with no OAuth token leakage", async () => {
-    const siteRepo = github.add({ owner: "acme", name: "site" });
-    const otherRepo = github.add({ owner: "acme", name: "other" });
-    await allow([{ resourceType: "site", instance: "acme/site", permission: "publish" }]);
+  test("a deploy job pinned to its repository reads, stages and publishes it, and GitHub's IDs are checked before every request", async () => {
+    const repository = served();
+    await grant(DEPLOY.holder, [{ immutableId: "1000" }]);
+    expect(await call("publishedFiles", DEPLOY)).toEqual({ status: "found", headSha: JSON.parse("null"), files: [] });
+    expect(await call("stageFiles", DEPLOY, { files: staged })).toEqual({ status: "staged", files: manifest });
+    github.seen = [];
+    expect(await call("publish", DEPLOY, { files: manifest, message: "Deploy acme/site@abc", expectedHeadSha: JSON.parse("null") })).toEqual({
+      status: "published",
+      revision: COMMIT,
+    });
+    expect(repository.maybeGhPagesHead).toEqual(Option.some(COMMIT));
+    const paths = github.seen.map(({ path }) => path);
+    expect(Arr.head(paths)).toEqual(Option.some("/repos/acme/site"));
+    // Every request after the pin's check is one to the repository's own owner and name, right after GitHub's IDs were read again.
+    const rest = paths.slice(1);
+    expect(rest.length).toBeGreaterThan(0);
+    rest.forEach((path, index) => expect(path).toEqual(index % 2 === 0 ? "/repositories/1000" : expect.stringMatching(/^\/repos\/acme\/site\//)));
+    expect(await call("publishedFiles", DEPLOY)).toEqual({ status: "found", headSha: COMMIT, files: manifest });
+    expect(await call("publication", DEPLOY, { revision: COMMIT })).toEqual({ status: "building" });
+  });
 
-    const before = Date.now();
-    const answer = await issueSite();
-    const issuedKey = IssuedDeployKey(answer);
-    expect(issuedKey.variables.GITHUB_PAGES_REPOSITORY).toBe("acme/site");
-    expect(issuedKey.variables.GITHUB_PAGES_BRANCH).toBe("gh-pages");
-    expect(issuedKey.expiresAt).toBeGreaterThanOrEqual(before + DEPLOY_KEY_TTL_MS);
-    expect(issuedKey.expiresAt).toBeLessThanOrEqual(Date.now() + DEPLOY_KEY_TTL_MS);
+  test("a grant by name publishes without a pin, as a person's does", async () => {
+    served();
+    const person = { holder: "account:person", organization: "org" };
+    await grant(person.holder, [{}]);
+    expect(await call("stageFiles", person, { files: staged })).toEqual({ status: "staged", files: manifest });
+    expect(await call("publish", person, { files: manifest, message: "Deploy" })).toEqual({ status: "published", revision: COMMIT });
+  });
 
-    // Strictly single-repository registration: only acme/site receives a deploy key.
-    expect(github.requests("POST")).toEqual(["/repos/acme/site/keys"]);
-    expect(siteRepo.deployKeys).toHaveLength(1);
-    expect(otherRepo.deployKeys).toEqual([]);
-    const registered = Option.getOrThrow(Arr.head(siteRepo.deployKeys));
-    expect(registered.read_only).toBe(false);
-    expect(registered.title).toBe(`${DEPLOY_KEY_TITLE_PREFIX}${new Date(issuedKey.expiresAt).toISOString()}`);
-
-    // Verify OpenSSH private key parses with real `ssh-keygen -y` and matches uploaded public key byte-for-byte.
-    const root = `${import.meta.dir}/../node_modules/.cache/ssh-key-test`;
-    const keyPath = `${root}/component-${crypto.randomUUID()}`;
-    await mkdir(root, { recursive: true });
-    await Bun.write(keyPath, issuedKey.variables.GITHUB_PAGES_DEPLOY_KEY);
-    await chmod(keyPath, 0o600);
-    try {
-      const proc = Bun.spawn(["ssh-keygen", "-y", "-P", "", "-f", keyPath], { stdout: "pipe", stderr: "pipe" });
-      const [exitCode, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-      expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
-      expect(stdout.trim()).toBe(registered.key.trim());
-    } finally {
-      await rm(keyPath, { force: true });
+  test("a job that deploys nothing is refused all three, whatever it was granted, before GitHub is asked", async () => {
+    served();
+    await grant(NO_DEPLOY.holder, [{ immutableId: "1000" }]);
+    for (const { name, args } of publishing) {
+      expect(await call(name, NO_DEPLOY, args)).toEqual({ status: "refused", reason: CI_JOB_REFUSED });
     }
-
-    // Stored tracking record holds only non-secret metadata; OAuth token and private key never appear in DB or response.
-    const rows = await trackedKeys();
-    expect(rows).toHaveLength(1);
-    expect(Option.getOrThrow(Arr.head(rows))).toMatchObject({
-      connectionId: connection,
-      organization: "org",
-      repository: "acme/site",
-      repositoryImmutableId: "1000",
-      ownerImmutableId: "84",
-      keyId: 500,
-      expiresAt: issuedKey.expiresAt,
-    });
-    const combined = JSON.stringify([answer, rows]);
-    expect(combined).not.toContain("issued-token");
-    expect(combined).not.toContain("refresh-token");
-    expect(JSON.stringify(rows)).not.toContain("BEGIN OPENSSH PRIVATE KEY");
+    expect(github.seen).toEqual([]);
   });
 
-  test("refuses missing grant, wrong permission, wrong instance, wildcard, and other organization BEFORE calling GitHub", async () => {
-    github.add({ owner: "acme", name: "site" });
+  test("another site, or a job of another repository, is refused before GitHub is asked", async () => {
+    served();
     github.add({ owner: "acme", name: "other" });
-
-    // No grant at all.
-    expect(await issueSite()).toMatchObject({ status: "refused", reason: expect.stringContaining('no grant of "publish"') });
-
-    // Wrong permission on the exact site, and wrong resource type.
-    await allow([
-      { resourceType: "site", instance: "acme/site", permission: "administer" },
-      { resourceType: "repository", instance: "acme/site", permission: "write-source" },
-    ]);
-    expect(await issueSite()).toMatchObject({ status: "refused", reason: expect.stringContaining('no grant of "publish"') });
-    expect(await issueSite({ grant: { resourceType: "site", instance: "acme/site", permission: "administer" } })).toMatchObject({
-      status: "refused",
-    });
-
-    // Grant on site A cannot issue a key for site B or wildcard.
-    await allow([{ resourceType: "site", instance: "acme/site", permission: "publish" }]);
-    expect(await issueSite({ grant: { resourceType: "site", instance: "acme/other", permission: "publish" } })).toMatchObject({
-      status: "refused",
-      reason: expect.stringContaining('no grant of "publish"'),
-    });
-    expect(await issueSite({ grant: { resourceType: "site", instance: "*", permission: "publish" } })).toMatchObject({
-      status: "refused",
-    });
-
-    // Another organization's caller holding the same holder name is refused.
-    expect(await issueSite({ caller: { ...JOB, organization: "other" } })).toMatchObject({ status: "refused" });
-
-    // Zero GitHub calls across every refused request.
-    expect(github.seen).toEqual([]);
-  });
-
-  test("enforces pinned immutableId grants before calling GitHub and against live GitHub repository IDs", async () => {
-    const repo = github.add({ owner: "acme", name: "site" });
-    await allow([{ resourceType: "site", instance: "acme/site", permission: "publish", immutableId: "1000" }]);
-
-    // Mismatched or non-numeric job repository ID is refused BEFORE calling GitHub.
-    expect(await issueSite({ job: deployJob({ id: "1001", owner: "acme", name: "site" }) })).toMatchObject({
-      status: "refused",
-      reason: expect.stringContaining("does not match the pinned site grant"),
-    });
-    expect(await issueSite({ job: deployJob({ id: "not-a-number", owner: "acme", name: "site" }) })).toMatchObject({
-      status: "refused",
-      reason: expect.stringContaining("does not match the pinned site grant"),
-    });
-    expect(github.seen).toEqual([]);
-
-    // Recreated repo with a different GitHub numeric ID is refused BEFORE creating a deploy key.
-    repo.id = 1001;
-    expect(await issueSite({ job: deployJob({ id: "1000", owner: "acme", name: "site" }) })).toMatchObject({
-      status: "refused",
-      reason: expect.stringContaining("does not match the pinned site grant"),
-    });
-    expect(github.requests("POST")).toEqual([]);
-    expect(repo.deployKeys).toEqual([]);
-
-    // Matching pin succeeds.
-    repo.id = 1000;
-    const issuedKey = IssuedDeployKey(await issueSite({ job: deployJob({ id: "1000", owner: "acme", name: "site" }) }));
-    expect(issuedKey.variables.GITHUB_PAGES_REPOSITORY).toBe("acme/site");
-    expect(repo.deployKeys).toHaveLength(1);
-  });
-
-  test("refuses renamed or archived repositories before creating a deploy key", async () => {
-    const repo = github.add({ owner: "acme", name: "site" });
-    await allow([{ resourceType: "site", instance: "acme/site", permission: "publish" }]);
-
-    repo.archived = true;
-    expect(await issueSite()).toMatchObject({ status: "refused", reason: expect.stringContaining("archived") });
-    expect(github.requests("POST")).toEqual([]);
-
-    repo.archived = false;
-    github.renamed.set("acme/site", "acme/moved");
-    expect(await issueSite()).toMatchObject({ status: "refused", reason: expect.stringContaining("not found") });
-    expect(github.requests("POST")).toEqual([]);
-  });
-
-  test("scheduled revocation deletes the key via maintainStoredResource even after the grant ends, treats 404 as revoked, and retains row on transient error", async () => {
-    const repo = github.add({ owner: "acme", name: "site" });
-    await allow([{ resourceType: "site", instance: "acme/site", permission: "publish" }]);
-    IssuedDeployKey(await issueSite());
-    expect(repo.deployKeys).toHaveLength(1);
-
-    // Revoke the caller's grant and expire the key row; scheduled revocation must still clean up via maintainStoredResource.
-    await allow([]);
-    const tracked = await firstTrackedKey();
-    await t.run(({ db }) => db.patch(tracked._id, { expiresAt: Date.now() - 1000 }));
-
-    // Transient 500 keeps the tracking row for retry.
-    github.maybeDeployKeyDeleteRefusal = Option.some({ status: 500, message: "Server Error" });
-    expect(await run("deployKeys:revoke", { id: String(tracked._id) })).toEqual({ status: "retry" });
-    expect(await trackedKeys()).toHaveLength(1);
-    expect(repo.deployKeys).toHaveLength(1);
-
-    // Once GitHub recovers, revocation deletes the key and removes the tracking row.
-    github.maybeDeployKeyDeleteRefusal = Option.none();
-    expect(await run("deployKeys:revoke", { id: String(tracked._id) })).toEqual({ status: "revoked" });
-    expect(repo.deployKeys).toEqual([]);
-    expect(await trackedKeys()).toEqual([]);
-
-    // Re-issue, delete key directly on GitHub so DELETE returns 404, and verify revocation treats 404 as already revoked.
-    await allow([{ resourceType: "site", instance: "acme/site", permission: "publish" }]);
-    IssuedDeployKey(await issueSite());
-    repo.deployKeys = [];
-    const second = await firstTrackedKey();
-    await t.run(({ db }) => db.patch(second._id, { expiresAt: Date.now() - 1000 }));
-    expect(await run("deployKeys:revoke", { id: String(second._id) })).toEqual({ status: "revoked" });
-    expect(await trackedKeys()).toEqual([]);
-  });
-
-  test("revocation does not delete a key on a replaced repository with a different immutable ID", async () => {
-    const repo = github.add({ owner: "acme", name: "site" });
-    await allow([{ resourceType: "site", instance: "acme/site", permission: "publish" }]);
-    IssuedDeployKey(await issueSite());
-    const tracked = await firstTrackedKey();
-    await t.run(({ db }) => db.patch(tracked._id, { expiresAt: Date.now() - 1000 }));
-
-    repo.id = 9999;
-    github.seen = [];
-    expect(await run("deployKeys:revoke", { id: String(tracked._id) })).toEqual({ status: "revoked" });
-    expect(github.requests("DELETE")).toEqual([]);
-    expect(await trackedKeys()).toEqual([]);
-  });
-
-  test("opportunistically reaps expired deploy keys on subsequent issue calls even if a scheduled job was missed", async () => {
-    const repo = github.add({ owner: "acme", name: "site" });
-    await allow([{ resourceType: "site", instance: "acme/site", permission: "publish" }]);
-    IssuedDeployKey(await issueSite());
-    const first = await firstTrackedKey();
-    await t.run(({ db }) => db.patch(first._id, { expiresAt: Date.now() - 1000 }));
-
-    // Next issuance reaps key 500 and creates key 501.
-    github.seen = [];
-    IssuedDeployKey(await issueSite());
-    expect(github.requests("DELETE")).toEqual(["/repos/acme/site/keys/500"]);
-    expect(repo.deployKeys.map(({ id }) => id)).toEqual([501]);
-    const rows = await trackedKeys();
-    expect(rows.map(({ keyId }) => keyId)).toEqual([501]);
-  });
-
-  test("error messages never leak the connection OAuth token", async () => {
-    github.add({ owner: "acme", name: "site" });
-    await allow([{ resourceType: "site", instance: "acme/site", permission: "publish" }]);
-    github.maybeDeployKeyCreateRefusal = Option.some({ status: 403, message: "Resource not accessible" });
-    const refused = await issueSite();
-    expect(refused).toMatchObject({ status: "refused" });
-    expect(JSON.stringify(refused)).not.toContain("issued-token");
-    expect(JSON.stringify(refused)).not.toContain("refresh-token");
-  });
-
-  test("sites.publication succeeds for a repository holder with a matching pinned site publish grant", async () => {
-    const repo = github.add({ owner: "acme", name: "site" });
-    const revision = "d".repeat(40);
-    repo.maybePages = Option.some({ build_type: "legacy", source: { branch: "gh-pages", path: "/" }, maybeDomain: Option.none() });
-    repo.pagesBuilds.push({ status: "built", commit: revision, maybeError: Option.none() });
-    const repoCaller = { holder: "repository:1000", organization: "org" };
-    await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
-      connection,
-      organization: "org",
-      holder: repoCaller.holder,
-      grants: [{ resourceType: "site", instance: "acme/site", permission: "publish", immutableId: "1000" }],
-    });
-
-    expect(await run("sites:publication", { connection, caller: repoCaller, id: "acme/site", revision })).toEqual({ status: "served" });
-    expect(github.requests("GET")).toEqual(["/repos/acme/site", "/repos/acme/site/pages", "/repos/acme/site/pages/builds"]);
-  });
-
-  test("sites.publication refuses mismatched live repo ID, renamed redirect, aliased full_name, or non-numeric pin without reading builds", async () => {
-    const repo = github.add({ owner: "acme", name: "site" });
-    const other = github.add({ owner: "acme", name: "other" });
-    const revision = "d".repeat(40);
-    repo.maybePages = Option.some({ build_type: "legacy", source: { branch: "gh-pages", path: "/" }, maybeDomain: Option.none() });
-    repo.pagesBuilds.push({ status: "built", commit: revision, maybeError: Option.none() });
-    const repoCaller = { holder: "repository:1000", organization: "org" };
-    const grantPinned = (immutableId: string) =>
-      t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
-        connection,
-        organization: "org",
-        holder: repoCaller.holder,
-        grants: [{ resourceType: "site", instance: "acme/site", permission: "publish", immutableId }],
+    await grant(DEPLOY.holder, [{ immutableId: "1000" }]);
+    for (const { name, args } of publishing) {
+      expect(await run(`sites:${name}`, { connection, caller: DEPLOY, id: "acme/other", ...args })).toMatchObject({
+        status: "refused",
+        reason: expect.stringContaining('no grant of "publish" on the site "acme/other"'),
       });
-    const checkPublication = () => run("sites:publication", { connection, caller: repoCaller, id: "acme/site", revision });
-
-    // Non-numeric pin is refused before any GitHub request.
-    await grantPinned("not-a-number");
-    github.seen = [];
-    expect(await checkPublication()).toMatchObject({ status: "refused", reason: expect.stringContaining("immutable ID grant") });
+      expect(await call(name, { holder: "repository:1001", organization: "org" }, args)).toMatchObject({
+        status: "refused",
+        reason: expect.stringContaining("repository:1001 has no grant"),
+      });
+      expect(await call(name, { ...DEPLOY, organization: "org2" }, args)).toMatchObject({ status: "refused" });
+    }
     expect(github.seen).toEqual([]);
-
-    // Mismatched live repo ID stops at GET /repos/acme/site without reading pages or builds.
-    await grantPinned("1000");
-    repo.id = 1001;
-    github.seen = [];
-    expect(await checkPublication()).toMatchObject({ status: "refused", reason: expect.stringContaining("no longer matches the pinned site grant") });
-    expect(github.requests("GET")).toEqual(["/repos/acme/site"]);
-
-    // Aliased full_name stops at GET /repos/acme/site without reading pages or builds.
-    repo.id = 1000;
-    other.id = 1000;
-    github.answeredAs.set("acme/site", other);
-    github.seen = [];
-    expect(await checkPublication()).toMatchObject({ status: "refused", reason: expect.stringContaining("no longer matches the pinned site grant") });
-    expect(github.requests("GET")).toEqual(["/repos/acme/site"]);
-    github.answeredAs.clear();
-
-    // Renamed/redirected repository stops without following redirects or reading builds.
-    github.renamed.set("acme/site", "acme/moved");
-    github.seen = [];
-    expect(await checkPublication()).toMatchObject({ status: "refused", reason: expect.stringContaining("was not found") });
-    expect(github.requests("GET")).toEqual(["/repos/acme/site"]);
   });
 
-  test("sites.publish still refuses non-pages-deploy pinned grants before calling GitHub", async () => {
-    github.add({ owner: "acme", name: "site" });
-    const repoCaller = { holder: "repository:1000", organization: "org" };
-    await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
-      connection,
-      organization: "org",
-      holder: repoCaller.holder,
-      grants: [{ resourceType: "site", instance: "acme/site", permission: "publish", immutableId: "1000" }],
-    });
-    github.seen = [];
+  test("a pin GitHub's repository no longer has, a redirect, or a pin that isn't a number is refused before anything is written", async () => {
+    const repository = served();
+    for (const { name, args } of publishing) {
+      await grant(DEPLOY.holder, [{ immutableId: "not-a-number" }]);
+      github.seen = [];
+      expect(await call(name, DEPLOY, args)).toMatchObject({ status: "refused", reason: expect.stringContaining("immutable ID grant") });
+      expect(github.seen).toEqual([]);
+
+      await grant(DEPLOY.holder, [{ immutableId: "1000" }]);
+      repository.id = 1001;
+      expect(await call(name, DEPLOY, args)).toMatchObject({ status: "refused", reason: expect.stringContaining("no longer matches the pinned site grant") });
+      expect(github.requests("GET")).toEqual(["/repos/acme/site"]);
+      repository.id = 1000;
+
+      github.renamed.set("acme/site", "acme/moved");
+      github.seen = [];
+      expect(await call(name, DEPLOY, args)).toMatchObject({ status: "refused", reason: expect.stringContaining("was not found") });
+      expect(github.requests("GET")).toEqual(["/repos/acme/site"]);
+      github.renamed.clear();
+    }
+    expect(github.seen.filter(({ method }) => method !== "GET")).toEqual([]);
+    expect(Option.isNone(repository.maybeGhPagesHead)).toBe(true);
+  });
+
+  test("publish takes no archive address, as versions before 0.11.0 did", async () => {
+    served();
+    await grant(DEPLOY.holder, [{ immutableId: "1000" }]);
+    await expect(call("publish", DEPLOY, { archiveUrl: "http://127.0.0.1:1/archive", message: "Deploy" })).rejects.toThrow();
+    expect(github.seen).toEqual([]);
+  });
+
+  test("a deploy job gets no credential for its site, and no deploy key is made", async () => {
+    served();
+    await grant(DEPLOY.holder, [{ immutableId: "1000" }]);
     expect(
-      await run("sites:publish", {
+      await run("connection:issue", {
         connection,
-        caller: repoCaller,
-        id: "acme/site",
-        archiveUrl: "http://127.0.0.1:1/archive",
-        message: "Deploy",
+        caller: DEPLOY,
+        grant: { resourceType: "site", instance: "acme/site", permission: "publish" },
+        job: { repository: { id: "1000", owner: "acme", name: "site" }, environment: "Production", step: "deploy", idToken: JSON.parse("null") },
       }),
-    ).toMatchObject({ status: "refused", reason: expect.stringContaining("immutable ID grant") });
+    ).toEqual({ status: "refused", reason: NO_NARROWER_CREDENTIAL });
     expect(github.seen).toEqual([]);
   });
 });

@@ -9,6 +9,7 @@ const FULL_COMMIT = /^[0-9a-f]{40}$/;
 const SHORT_COMMIT = /^[0-9a-fA-F]{4,39}$/;
 const REF_CHARACTERS = /^[A-Za-z0-9._/+-]{1,200}$/;
 const NUMERIC_ID = /^[1-9][0-9]{0,15}$/;
+const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 export interface RepositoryName {
   readonly owner: string;
@@ -21,6 +22,12 @@ export const isRepositoryName = (name: string): boolean => REPOSITORY.test(name)
 
 /** GitHub's own lasting number for a repository or an account, which a grant pins. */
 export const isNumericId = (id: string): boolean => NUMERIC_ID.test(id);
+
+/** A git object's whole SHA-1 (a commit, a tree or a blob), as GitHub writes it: 40 lowercase hex digits. */
+export const isObjectId = (sha: string): boolean => FULL_COMMIT.test(sha);
+
+/** RFC 4648 base64 with its padding and nothing else: no line breaks, spaces or URL-safe letters. */
+export const isBase64 = (text: string): boolean => BASE64.test(text);
 
 /** Whether the text has one of ASCII's control characters: U+0000 to U+001F, or U+007F. */
 export const hasControlCharacter = (text: string): boolean => [...text].some((character) => character < " " || character === "\x7f");

@@ -2,7 +2,7 @@ import { Effect, Layer, pipe } from "effect";
 import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from "effect/http";
 import { OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET } from "../../../oauth-app";
 import { gitHubFailure, refusedToken, SIGN_IN_REFUSED_STATUS, type GitHubFailure } from "../failure";
-import { GitHubHttp, type ApiCall, type ApiRead, type ApiWrite, type GitHubAnswer, type GitHubToken, type IGitHubHttp } from "./interface";
+import { GitHubHttp, type ApiRead, type ApiWrite, type GitHubAnswer, type GitHubToken, type IGitHubHttp } from "./interface";
 
 const API_VERSION = "2026-03-10";
 const TIMEOUT = "20 seconds";
@@ -34,10 +34,6 @@ class GitHubHttpImpl implements IGitHubHttp {
   *write({ token, method, path, body }: ApiWrite): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
     const request = pipe(HttpClientRequest.make(method)(this.addressOf(path)), HttpClientRequest.bodyText(JSON.stringify(body), "application/json"));
     return yield* this.api({ token, path, request });
-  }
-
-  *remove({ token, path }: ApiCall): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
-    return yield* this.api({ token, path, request: HttpClientRequest.make("DELETE")(this.addressOf(path)) });
   }
 
   private addressOf(path: ReadonlyArray<string>): string {

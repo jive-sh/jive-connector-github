@@ -178,7 +178,29 @@ export class FakeGitHub {
   }
 
   private handleSite({ method, body }: Asked, rest: string): Response {
+    if (rest === "" && method === "GET") return json({ ...this.identity, full_name: `${this.identity.owner.login}/${this.identity.name}` });
     if (rest === "pages") return this.handlePages(method, body);
+    const maybeBlobRead = method === "GET" ? after(rest, "git/blobs/") : Option.none();
+    if (Option.isSome(maybeBlobRead)) {
+      return Option.match(Option.fromUndefinedOr(this.blobs.get(maybeBlobRead.value)), {
+        onNone: () => json({ message: "Not Found" }, 404),
+        // GitHub wraps a blob's base64 at 60 characters a line.
+        onSome: (bytes) =>
+          json({
+            sha: maybeBlobRead.value,
+            size: bytes.byteLength,
+            encoding: "base64",
+            content: `${Option.getOrElse(
+              Option.fromNullOr(
+                Buffer.from(bytes)
+                  .toString("base64")
+                  .match(/.{1,60}/g),
+              ),
+              () => [],
+            ).join("\n")}\n`,
+          }),
+      });
+    }
     if (rest === "pages/builds") {
       return json(
         this.builds.map(({ status, commit, maybeError }) => ({
@@ -249,7 +271,14 @@ export class FakeGitHub {
       });
       files.set(path, sha);
     }
-    return json({ sha: this.addTree(files) }, 201);
+    const tree = this.addTree(files);
+    // Its top-level entries, as GitHub answers a new tree: here every file is at the top or in a folder.
+    const top = new Map<string, { readonly type: string; readonly sha: string }>();
+    for (const [path, sha] of files) {
+      const [first = path, ...rest] = path.split("/");
+      top.set(first, rest.length === 0 ? { type: "blob", sha } : { type: "tree", sha: sha1(`folder ${first} of ${tree}`) });
+    }
+    return json({ sha: tree, truncated: false, tree: [...top].map(([path, { type, sha }]) => ({ path, type, sha, mode: "100644" })) }, 201);
   }
 
   private handlePages(method: string, body: string): Response {
@@ -298,25 +327,4 @@ export class FakeGitHub {
       ...Option.match(maybeSource, { onNone: () => ({}), onSome: (source) => ({ source }) }),
     };
   }
-}
-
-/** Serves one archive, as the server's storage does. */
-export function serveArchive(bytes: Uint8Array<ArrayBuffer>) {
-  /** The `Authorization` header of each request, or none when it had none. */
-  const authorizations: Array<Option.Option<string>> = [];
-  const server = Bun.serve({
-    port: 0,
-    hostname: "127.0.0.1",
-    fetch: (request) => {
-      authorizations.push(Option.fromNullOr(request.headers.get("authorization")));
-      return new Response(bytes);
-    },
-  });
-  return {
-    url: `${server.url.origin}/archive`,
-    authorizations,
-    stop: (): void => {
-      server.stop(true).catch(() => {});
-    },
-  };
 }

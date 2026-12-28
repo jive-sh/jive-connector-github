@@ -52,8 +52,14 @@ const RepositoryIdentity = Schema.Struct({
 
 const PinnedRepositoryIdentity = Schema.Struct({
   id: Schema.Number,
+  name: Schema.String,
   full_name: Schema.String,
+  owner: Schema.Struct({ id: Schema.Number, login: Schema.String }),
 });
+
+const BlobResponse = Schema.Struct({ sha: Schema.String, encoding: Schema.Literal("base64"), content: Schema.String });
+/** GitHub wraps a blob's base64 in lines. */
+const decodeBlobContent = Schema.decodeUnknownOption(Schema.Uint8ArrayFromBase64);
 
 export interface OwnedRepository extends Repository {
   readonly repositoryId: string;
@@ -80,6 +86,11 @@ const CommitResponse = Schema.Struct({ tree: Sha });
 const TreeResponse = Schema.Struct({
   sha: Schema.String,
   truncated: Schema.Boolean,
+  tree: Schema.Array(Schema.Struct({ path: Schema.String, type: Schema.String, sha: Schema.String })),
+});
+/** A new tree as GitHub answers it: its top-level entries, a folder's as a tree of its own. */
+const CreatedTreeResponse = Schema.Struct({
+  sha: Schema.String,
   tree: Schema.Array(Schema.Struct({ path: Schema.String, type: Schema.String, sha: Schema.String })),
 });
 const RepositoriesResponse = Schema.Array(Schema.Struct({ name: Schema.String, owner: Schema.Struct({ login: Schema.String }), has_pages: Schema.Boolean }));
@@ -178,8 +189,14 @@ export class GitHub {
     return builds.map(buildOf);
   }
 
-  /** Verifies that `GET /repos/{owner}/{name}` resolves directly (no redirect) to a repository matching `pinned`. */
-  *verifyPinnedRepository(input: { readonly repository: Repository; readonly pinned: ReadonlyArray<string> }): Effect.fn.Return<void, GitHubFailure> {
+  /**
+   * Verifies that `GET /repos/{owner}/{name}` resolves directly (no redirect) to a repository matching `pinned`, and
+   * answers it with GitHub's own numbers, for `pinnedTo`.
+   */
+  *verifyPinnedRepository(input: {
+    readonly repository: Repository;
+    readonly pinned: ReadonlyArray<string>;
+  }): Effect.fn.Return<OwnedRepository, GitHubFailure> {
     const { repository, pinned } = input;
     const path = `repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.name)}`;
     const answer = yield* this.send(HttpClientRequest.get(path));
@@ -190,6 +207,15 @@ export class GitHub {
     if (found.full_name.toLowerCase() !== repositoryName(repository).toLowerCase() || !pinned.includes(String(found.id))) {
       return yield* gitHubFailure("GitHub's repository no longer matches the pinned site grant");
     }
+    return { owner: found.owner.login.toLowerCase(), name: found.name.toLowerCase(), repositoryId: String(found.id), ownerId: String(found.owner.id) };
+  }
+
+  /**
+   * This account's API, addressing only `owned` and checking before every request that GitHub's repository and owner
+   * still have those numbers, so a repository moved or recreated meanwhile is never written.
+   */
+  pinnedTo(owned: OwnedRepository): GitHub {
+    return new GitHub(this.client, { ...this.input, maybeOwnedRepository: Option.some(owned) });
   }
 
   /** The commit a branch is at, or none when there is no such branch. */
@@ -223,12 +249,43 @@ export class GitHub {
     return (yield* this.decode({ answer, path, schema: Sha, expected: 201 })).sha;
   }
 
+  /** A blob's bytes, or none when the repository has no such blob. */
+  *blob(input: { readonly repository: Repository; readonly sha: string }): Effect.fn.Return<Option.Option<Uint8Array>, GitHubFailure> {
+    const path = this.path(input.repository, `git/blobs/${input.sha}`);
+    const answer = yield* this.send(HttpClientRequest.get(path));
+    if (answer.status === 404 || answer.status === 422) return Option.none();
+    const found = yield* this.decode({ answer, path, schema: BlobResponse, expected: 200 });
+    const maybeBytes = decodeBlobContent(found.content.replaceAll("\n", ""));
+    if (found.sha !== input.sha || Option.isNone(maybeBytes)) return yield* gitHubFailure(`GitHub's answer to ${path} isn't the blob asked for`);
+    return maybeBytes;
+  }
+
   /** A tree of exactly `files`: no `base_tree`, so a file left out isn't in it. */
   *createTree(input: { readonly repository: Repository; readonly files: ReadonlyArray<NewTreeFile> }): Effect.fn.Return<string, GitHubFailure> {
+    const made = yield* this.createTreeOf(input);
+    if (made.status === "refused") return yield* gitHubFailure(`GitHub refused the tree: ${made.reason}`);
+    return made.tree.sha;
+  }
+
+  /**
+   * A tree of exactly `files`, with the blob GitHub answers for each top-level file; `refused` when GitHub refuses
+   * the tree (HTTP 422), as it does a file whose `sha` is no blob it has.
+   */
+  *createTreeOf(input: {
+    readonly repository: Repository;
+    readonly files: ReadonlyArray<NewTreeFile>;
+  }): Effect.fn.Return<
+    | { readonly status: "made"; readonly tree: { readonly sha: string; readonly files: ReadonlyArray<TreeFile> } }
+    | { readonly status: "refused"; readonly reason: string },
+    GitHubFailure
+  > {
     const path = this.path(input.repository, "git/trees");
     const tree = input.files.map((file) => ({ mode: "100644", type: "blob", ...file }));
     const answer = yield* this.send(this.withBody(HttpClientRequest.post(path), { tree }));
-    return (yield* this.decode({ answer, path, schema: Sha, expected: 201 })).sha;
+    if (answer.status === 422) return { status: "refused", reason: reasonOf(answer) };
+    const made = yield* this.decode({ answer, path, schema: CreatedTreeResponse, expected: 201 });
+    const files = made.tree.filter(({ type }) => type === "blob").map(({ path: file, sha }) => ({ path: file, sha }));
+    return { status: "made", tree: { sha: made.sha, files } };
   }
 
   *createCommit(input: {

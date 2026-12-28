@@ -19,7 +19,6 @@ const OTHER_SSH_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDI2MS5BqKrgtmu5+SwUH
 const modules = {
   "/convex/_generated/api.js": async () => ({}),
   "/convex/connection.ts": () => import("../src/component/connection"),
-  "/convex/deployKeys.ts": () => import("../src/component/deployKeys"),
   "/convex/deviceSignIn.ts": () => import("../src/component/deviceSignIn"),
   "/convex/organizations.ts": () => import("../src/component/organizations"),
   "/convex/pullRequests.ts": () => import("../src/component/pullRequests"),

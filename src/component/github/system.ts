@@ -4,7 +4,6 @@ import type { gitHost } from "jive-resource-provider-git-host";
 import { githubIdentity } from "../../identity";
 import { checkRuns } from "./checkRuns";
 import { credentialFor, LEGACY_RESOURCE_TYPES, resourceTypesCoveredBy, type RequestedResource } from "./credential";
-import { issuePagesDeployKey, revokeTrackedDeployKey } from "./deployKeys";
 import { gitHubFailure, ofConnection, type GitHubFailure } from "./failure";
 import { gitHubHttpLayer, type GitHubAddresses } from "./http/impl";
 import type { GitHubHttp, GitHubToken } from "./http/interface";
@@ -17,6 +16,10 @@ import * as signIn from "./signIn";
 import { commitSource, dispatchLockPreparation, sourceWriteAccess, type SourceCommit } from "./sourceCommit";
 
 const PIN_UNSUPPORTED = "This GitHub connector cannot perform resource operations using an immutable ID grant";
+
+/** No job holds a GitHub credential: it acts on GitHub through the connector's own functions. */
+export const NO_NARROWER_CREDENTIAL =
+  "GitHub makes no narrower credential from this sign-in; a deploy job publishes a site through sites.publish and fetches source by repositories.archiveLink";
 
 /** A read of a repository as the component hands it over: with the pin its caller may give, in Convex's form. */
 type Pinnable<Input> = Omit<Input, "maybePin"> & Pick<OperationArgs<typeof gitHost.resourceTypes.repository.operations.archiveLink>, "pin">;
@@ -54,8 +57,7 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
       return { request: { scopes: [...asked.scopes], parameters: {} }, warning: asked.warning };
     },
     legacyResources: LEGACY_RESOURCE_TYPES,
-    issue: (input: Parameters<typeof issuePagesDeployKey>[0]) => ofConnection(run(() => issuePagesDeployKey(input))),
-    revokeDeployKey: (input: Parameters<typeof revokeTrackedDeployKey>[0]) => ofConnection(run(() => revokeTrackedDeployKey(input))),
+    issue: () => Effect.succeed({ status: "refused" as const, reason: NO_NARROWER_CREDENTIAL }),
     resources: {
       organization: {
         create: byName(organizations.create),

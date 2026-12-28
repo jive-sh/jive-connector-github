@@ -997,13 +997,31 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "action",
         "internal",
         {
-          archiveUrl: string;
           caller: { holder: string; organization: string };
           connection: string;
+          expectedHeadSha?: string | null;
+          files: Array<{ path: string; sha: string }>;
           id: string;
           message: string;
         },
         | { revision: string; status: "published" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      publishedFiles: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | {
+            files: Array<{ path: string; sha: string }>;
+            headSha: string | null;
+            status: "found";
+          }
         | { status: "missing" }
         | { reason: string; status: "refused" },
         Name
@@ -1058,6 +1076,20 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             url: string;
           }
         | { reason: string; status: "refused" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      stageFiles: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          files: Array<{ contentBase64: string; path: string }>;
+          id: string;
+        },
+        | { files: Array<{ path: string; sha: string }>; status: "staged" }
+        | { status: "missing" }
         | { reason: string; status: "refused" },
         Name
       >;

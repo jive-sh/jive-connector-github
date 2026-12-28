@@ -2,7 +2,7 @@ import { Option, Schema, pipe, type Effect } from "effect";
 import { decoded, isMissing, succeeded } from "./answers";
 import { gitHubFailure, type GitHubFailure } from "./failure";
 import { GitHubHttp, type GitHubToken } from "./http/interface";
-import { hasControlCharacter, isNumericId, parseRepositoryId } from "./names";
+import { hasControlCharacter, isBase64, isNumericId, isObjectId, parseRepositoryId } from "./names";
 
 const repository = Schema.fromJsonString(
   Schema.Struct({
@@ -70,8 +70,6 @@ const findBranch = `query JiveSourceBranch($repository: ID!, $branch: String!) {
 const makeCommit = `mutation JiveSourceCommit($input: CreateCommitOnBranchInput!) {
   createCommitOnBranch(input: $input) { commit { oid } }
 }`;
-const oid = /^[0-9a-f]{40}$/;
-const validBase64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 interface FileAddition {
   readonly path: string;
@@ -107,7 +105,7 @@ function validFiles(files: ReadonlyArray<FileAddition>): boolean {
     )
       return false;
     remaining -= contents.length;
-    if (remaining < 0 || !validBase64.test(contents)) return false;
+    if (remaining < 0 || !isBase64(contents)) return false;
     paths.add(path);
   }
   return true;
@@ -168,7 +166,7 @@ export function* dispatchLockPreparation(
     !isNumericId(repositoryImmutableId) ||
     !isNumericId(ownerImmutableId) ||
     !Option.exists(maybeImmutableIds, (pinned) => pinned.includes(repositoryImmutableId)) ||
-    !oid.test(expectedHead) ||
+    !isObjectId(expectedHead) ||
     branch !== "main" ||
     !/^jive-(?:connector|agentic-workflow)-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(input.package) ||
     input.package.length > 214 ||
@@ -225,7 +223,7 @@ export function* commitSource(input: SourceCommit): Effect.fn.Return<Answer, Git
   }
   const branchName = input.branch;
   if (
-    !oid.test(expectedHead) ||
+    !isObjectId(expectedHead) ||
     !/^[A-Za-z0-9._/-]{1,255}$/.test(branchName) ||
     title.trim() === "" ||
     title.length > 200 ||
@@ -299,7 +297,7 @@ export function* commitSource(input: SourceCommit): Effect.fn.Return<Answer, Git
   const maybeCommit = pipe(
     data,
     Option.flatMap(({ createCommitOnBranch }) => createCommitOnBranch),
-    Option.filter(({ commit: { oid: commitId } }) => oid.test(commitId)),
+    Option.filter(({ commit: { oid: commitId } }) => isObjectId(commitId)),
   );
   if (Option.isNone(maybeCommit)) {
     return yield* gitHubFailure("GitHub returned no valid commit ID");

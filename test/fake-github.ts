@@ -1,4 +1,5 @@
 import { Array as Arr, Option, Record, Schema, pipe } from "effect";
+import { gitBlobSha } from "./fake-github-pages";
 import { bodyOf, empty, json, segmentsOf, type Segments } from "./json";
 
 /**
@@ -38,13 +39,6 @@ export interface FakePages {
   readonly maybeDomain: Option.Option<string>;
 }
 
-export interface FakeDeployKey {
-  readonly id: number;
-  readonly title: string;
-  readonly key: string;
-  readonly read_only: boolean;
-}
-
 export interface FakePagesBuild {
   readonly status: string;
   readonly commit: string;
@@ -64,7 +58,6 @@ export interface FakeRepository {
   maybeGhPagesHead: Option.Option<string>;
   maybePages: Option.Option<FakePages>;
   pagesBuilds: Array<FakePagesBuild>;
-  deployKeys: Array<FakeDeployKey>;
 }
 
 export interface FakeCheckRun {
@@ -147,7 +140,16 @@ const ChangedPages = Schema.Struct({
   cname: Schema.OptionFromOptionalKey(Schema.OptionFromNullOr(Schema.String)),
 });
 const NewRef = Schema.Struct({ ref: Schema.String, sha: Schema.String });
-const NewDeployKey = Schema.Struct({ title: Schema.String, key: Schema.String, read_only: Schema.Boolean });
+const NewBlob = Schema.Struct({ content: Schema.String, encoding: Schema.Literal("base64") });
+const NewTree = Schema.Struct({
+  tree: Schema.Array(
+    Schema.Struct({ path: Schema.String, sha: Schema.OptionFromOptionalKey(Schema.String), content: Schema.OptionFromOptionalKey(Schema.String) }),
+  ),
+});
+const NewCommit = Schema.Struct({ tree: Schema.String });
+const MovedRef = Schema.Struct({ sha: Schema.String, force: Schema.Literal(false) });
+/** The commit every new commit is answered as. */
+export const COMMIT = "2".repeat(40);
 const ChangedPullRequest = Schema.Struct({
   title: Schema.OptionFromOptionalKey(Schema.String),
   body: Schema.OptionFromOptionalKey(Schema.String),
@@ -212,11 +214,6 @@ export class FakeGitHub {
   rulesetIgnored = false;
   /** What GitHub answers every call about a repository but the read of the repository itself with. */
   maybeRepositoryRefusal: Option.Option<{ readonly status: number; readonly message: string }> = Option.none();
-  /** What GitHub answers deploy key creation with when set. */
-  maybeDeployKeyCreateRefusal: Option.Option<{ readonly status: number; readonly message: string }> = Option.none();
-  /** What GitHub answers deploy key deletion with when set. */
-  maybeDeployKeyDeleteRefusal: Option.Option<{ readonly status: number; readonly message: string }> = Option.none();
-  private nextDeployKeyId = 500;
   archiveLocation = (owner: string, name: string, ref: string): string => `https://codeload.github.com/${owner}/${name}/legacy.tar.gz/${ref}?token=ARCHIVE`;
   /** Each ref's check runs, newest first as GitHub lists them, by `owner/name@ref`. A ref with none names no commit. */
   checkRuns = new Map<string, Array<FakeCheckRun>>();
@@ -233,6 +230,10 @@ export class FakeGitHub {
   pullRequestRace = false;
   /** The pull request GitHub answers a write with. */
   pullRequestWriteReply: (written: FakePullRequest) => FakePullRequest = (written) => written;
+  /** Every repository's blobs, trees and commits together, each by its own SHA-1 as git names it (a commit's is `COMMIT`). */
+  readonly blobs = new Map<string, Uint8Array>();
+  readonly trees = new Map<string, ReadonlyArray<{ readonly path: string; readonly sha: string }>>();
+  readonly commits = new Map<string, string>();
   private next = 1;
   private readonly server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => this.answer(request) });
 
@@ -261,7 +262,6 @@ export class FakeGitHub {
       maybeGhPagesHead: Option.none(),
       maybePages: Option.none(),
       pagesBuilds: [],
-      deployKeys: [],
     };
     this.repositories.push(added);
     return added;
@@ -465,8 +465,42 @@ export class FakeGitHub {
         onSome: (sha) => json({ ref: "refs/heads/gh-pages", object: { sha, type: "commit" } }),
       });
     }
-    if (method === "POST" && rest === "git/trees") return json({ sha: "1".repeat(40) }, 201);
-    if (method === "POST" && rest === "git/commits") return json({ sha: "2".repeat(40) }, 201);
+    if (method === "POST" && rest === "git/blobs") {
+      const { content } = bodyOf(NewBlob, body);
+      const bytes = new Uint8Array(Buffer.from(content, "base64"));
+      const sha = gitBlobSha(bytes);
+      this.blobs.set(sha, bytes);
+      return json({ sha }, 201);
+    }
+    if (method === "GET" && path.is(0, "git") && path.is(1, "blobs") && path.count === 3) {
+      return Option.match(Option.fromUndefinedOr(this.blobs.get(path.at(2))), {
+        onNone: notFound,
+        onSome: (bytes) => json({ sha: path.at(2), size: bytes.byteLength, encoding: "base64", content: Buffer.from(bytes).toString("base64") }),
+      });
+    }
+    if (method === "POST" && rest === "git/trees") return this.tree(body);
+    if (method === "GET" && path.is(0, "git") && path.is(1, "trees") && path.count === 3) {
+      return Option.match(Option.fromUndefinedOr(this.trees.get(path.at(2))), {
+        onNone: notFound,
+        onSome: (files) => json({ sha: path.at(2), truncated: false, tree: files.map((file) => ({ ...file, type: "blob", mode: "100644" })) }),
+      });
+    }
+    if (method === "POST" && rest === "git/commits") {
+      // Every commit is answered as the same one, so a test reads the revision without knowing the tree.
+      this.commits.set(COMMIT, bodyOf(NewCommit, body).tree);
+      return json({ sha: COMMIT }, 201);
+    }
+    if (method === "GET" && path.is(0, "git") && path.is(1, "commits") && path.count === 3) {
+      return Option.match(Option.fromUndefinedOr(this.commits.get(path.at(2))), {
+        onNone: notFound,
+        onSome: (tree) => json({ sha: path.at(2), tree: { sha: tree } }),
+      });
+    }
+    if (method === "PATCH" && rest === "git/refs/heads/gh-pages") {
+      if (Option.isNone(repository.maybeGhPagesHead)) return json({ message: "Reference does not exist" }, 422);
+      repository.maybeGhPagesHead = Option.some(bodyOf(MovedRef, body).sha);
+      return json({});
+    }
     if (method === "POST" && rest === "git/refs") {
       const { ref, sha } = bodyOf(NewRef, body);
       if (ref !== "refs/heads/gh-pages") return json({ message: "Unsupported ref" }, 422);
@@ -480,7 +514,6 @@ export class FakeGitHub {
         ? notFound()
         : json(repository.pagesBuilds.map(({ status, commit, maybeError }) => ({ status, commit, error: { message: maybeError } })));
     }
-    if (path.is(0, "keys")) return this.deployKeys(method, repository, path, body);
     if (method === "POST" && rest === "actions/workflows/pipeline.yml/dispatches") {
       return bodyOf(Dispatch, body).return_run_details ? json({ workflow_run_id: 321 }) : empty(204);
     }
@@ -540,6 +573,23 @@ export class FakeGitHub {
     };
   }
 
+  /** A tree of the files asked for, as git makes it: a blob it lacks is refused, and text given is made a blob. */
+  private tree(body: string): Response {
+    const files: Array<{ readonly path: string; readonly sha: string }> = [];
+    for (const { path, sha: maybeSha, content: maybeContent } of bodyOf(NewTree, body).tree) {
+      if (Option.isSome(maybeSha) && !this.blobs.has(maybeSha.value)) return json({ message: `tree.sha ${maybeSha.value} is not a valid blob` }, 422);
+      const sha = Option.getOrElse(maybeSha, () => {
+        const bytes = new TextEncoder().encode(Option.getOrElse(maybeContent, () => ""));
+        this.blobs.set(gitBlobSha(bytes), bytes);
+        return gitBlobSha(bytes);
+      });
+      files.push({ path, sha });
+    }
+    const tree = gitBlobSha(new TextEncoder().encode(JSON.stringify(files)));
+    this.trees.set(tree, files);
+    return json({ sha: tree, truncated: false, tree: files.map((file) => ({ ...file, type: "blob", mode: "100644" })) }, 201);
+  }
+
   private pages(method: string, repository: FakeRepository, body: string): Response {
     if (method === "POST") {
       if (Option.isSome(repository.maybePages)) return json({ message: "GitHub Pages is already enabled." }, 409);
@@ -561,32 +611,6 @@ export class FakeGitHub {
         source: Option.getOrElse(changes.source, () => current.source),
         maybeDomain: Option.getOrElse(changes.cname, () => current.maybeDomain),
       });
-      return empty(204);
-    }
-    return notFound();
-  }
-
-  private deployKeys(method: string, repository: FakeRepository, path: Segments, body: string): Response {
-    if (path.count === 1 && method === "GET") {
-      return json(repository.deployKeys);
-    }
-    if (path.count === 1 && method === "POST") {
-      if (Option.isSome(this.maybeDeployKeyCreateRefusal)) {
-        return json({ message: this.maybeDeployKeyCreateRefusal.value.message }, this.maybeDeployKeyCreateRefusal.value.status);
-      }
-      const { title, key, read_only } = bodyOf(NewDeployKey, body);
-      const created: FakeDeployKey = { id: this.nextDeployKeyId++, title, key, read_only };
-      repository.deployKeys.push(created);
-      return json(created, 201);
-    }
-    if (path.count === 2 && method === "DELETE") {
-      if (Option.isSome(this.maybeDeployKeyDeleteRefusal)) {
-        return json({ message: this.maybeDeployKeyDeleteRefusal.value.message }, this.maybeDeployKeyDeleteRefusal.value.status);
-      }
-      const keyId = Number(path.at(1));
-      const index = repository.deployKeys.findIndex((one) => one.id === keyId);
-      if (index === -1) return notFound();
-      repository.deployKeys.splice(index, 1);
       return empty(204);
     }
     return notFound();

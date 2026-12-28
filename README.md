@@ -94,34 +94,53 @@ declared site to its GitHub repository via `sites.setup` without GitHub-specific
 | `sites.create`, `update`, `remove` | Sets up a Pages site from `gh-pages` (`build_type: "legacy"`, `source: { branch: "gh-pages", path: "/" }`), changes its domain, or removes the site | `administer` |
 | `sites.setup` | Idempotently ensures the `gh-pages` branch exists, configures GitHub Pages from `gh-pages` at `/` for its linked GitHub `repository` (refusing mismatched or non-GitHub references), and sets or clears its optional `domain` (omitting `domain` leaves it unchanged) | `administer` |
 | `sites.list` | Lists Pages sites for a GitHub owner | `administer` |
-| `sites.get`, `publish`, `publication` | Reads the site, publishes a gzipped tar archive to `gh-pages`, or checks the build status | `publish` |
-| `connection.issue` | For `static-site-host.site` `"publish"`, generates a fresh Ed25519 SSH deploy key (`read_only: false`), registers it strictly on that single verified repository with a 10-minute TTL, schedules automatic revocation (plus opportunistic reaping on subsequent issuances), and returns `GITHUB_PAGES_DEPLOY_KEY`, `GITHUB_PAGES_REPOSITORY`, and `GITHUB_PAGES_BRANCH` with `expiresAt`. Refuses all other resource types and permissions without leaking the connection's OAuth token. | `publish` on `site` |
+| `sites.get` | Reads the site | `publish` |
+| `sites.publishedFiles` | Answers `gh-pages`'s head (`null` before the first publish) and each of its files' paths and blob SHAs | `publish`, not a `ci-job:` |
+| `sites.stageFiles` | Creates the blobs of up to 100 files, 2 MiB of contents in all, in the repository: text in one tree request, anything else one blob each. Answers each file's blob SHA, checked against what GitHub stored | `publish`, not a `ci-job:` |
+| `sites.publish` | Makes `gh-pages` hold exactly the manifest's files (`[{ path, sha }]`), in one commit on its head, only while the head is still `expectedHeadSha` when given (`null`: no branch yet) | `publish`, not a `ci-job:` |
+| `sites.publication` | Whether GitHub Pages has built and serves a revision | `publish` |
+| `connection.issue` | Nothing: answers `refused`. A job acts on GitHub only through the functions above, so no grant gets a credential, `site` `publish` included | — |
 
 **A protected default branch** refuses force pushes and deletion to everyone, administrators included. It is a
 repository ruleset with nobody on its bypass list, which adds to the rules a repository already has. GitHub's free
 organization plan doesn't protect a private repository, so creating one there is refused before anything is created.
 
-**A Pages publication** pushes directly to the repository's `gh-pages` branch served by GitHub Pages (`build_type: "legacy"`,
-`source: { branch: "gh-pages", path: "/" }`). A deploy job with a `static-site-host.site` `"publish"` grant calls
-`connection.issue` to obtain an ephemeral single-repository Ed25519 SSH deploy key (`GITHUB_PAGES_DEPLOY_KEY`,
-`GITHUB_PAGES_REPOSITORY`, `GITHUB_PAGES_BRANCH`, 10-minute TTL) and pushes the built site directly to `gh-pages`
-without Convex `_storage`. The connector registers the key only on that one repository (`POST /repos/{owner}/{repo}/keys`,
-`read_only: false`, titled `jive-pages-deploy:<expiresAtIso>`), stores only non-secret metadata in its internal
-`deployKeys` table, schedules automatic revocation at `expiresAt` through `maintainStoredResource` (treating HTTP 404 as
-already revoked and keeping rows on transient errors for retry), and opportunistically reaps expired keys on subsequent
-issuances. Pinned `immutableId` grants verify both the calling job's repository ID (before contacting GitHub) and
-GitHub's live repository ID (before creating the key). The legacy archive-based `sites.publish` path remains available
-for callers using `archiveUrl` (at most 20 MiB compressed, 100 MiB unpacked, 8 MiB per file, and 5,000 files).
+**A Pages publication** commits to the repository's `gh-pages` branch, which GitHub Pages serves (`build_type: "legacy"`,
+`source: { branch: "gh-pages", path: "/" }`), with the connection's own sign-in, through GitHub's Git Data API. A deploy
+job holds no GitHub credential and nothing goes through Convex storage. The job runs
+`jive org <owner> on static-site-host.site <action>` (as `jive-abstract-app-github-pages` does):
+
+1. `publishedFiles` reads what `gh-pages` holds;
+2. `stageFiles` gives GitHub only the files whose blob it doesn't hold, in calls within the provider's `siteFileLimits`;
+3. `publish` names every file the site is to serve with `expectedHeadSha` set to the head it read. The connector then
+   reads everything that could refuse the site before it writes anything: the manifest's paths (relative, each once, none
+   `..`, `.git` or under `.github`, none both a file and a folder) and blobs (40 lowercase hex digits, at most 5,000
+   files), `index.html` and `.nojekyll` at the root, and the Pages source. It reads the `CNAME` blob's bytes from GitHub:
+   they must name the domain the site is served at now, and a site served at a domain must keep its `CNAME`, because
+   changing the domain takes `administer`. A blob GitHub doesn't have is refused when the tree is made. The connector
+   moves `gh-pages`, never another branch, only as a fast-forward from the head it read, so a branch that moved
+   meanwhile (another deploy publishing first) makes the publish fail with nothing overwritten;
+4. `publication` says when GitHub Pages serves the new commit.
+
+A job that deploys nothing (holder `ci-job:<repository id>`, a pull request's or a build's) is refused
+`publishedFiles`, `stageFiles` and `publish` whatever it was granted, before GitHub is asked. Versions before 0.11.0
+published a gzipped tar from `archiveUrl`, or issued an SSH deploy key through `connection.issue`. GitHub refuses deploy
+keys in an organization that disables them (`deploy_keys_enabled_for_repositories: false`), and a key put a writing
+credential in the job, so both are gone. 0.11.0 drops the `deployKeys` table: Convex keeps the rows of a table that
+leaves the schema, unvalidated, and a `deployKeys:revoke` job scheduled before the upgrade fails when it runs, because
+its function is gone. Any deploy key a 0.9 or 0.10 connector registered stays on GitHub, titled `jive-pages-deploy:<expiry>`,
+until someone deletes it in the repository's settings.
 
 **An id is `owner/name`, and GitHub ignores its case.** A renamed repository's old name is missing, although GitHub
 itself would redirect it. Each repository result includes GitHub's numeric repository ID as `immutableId`.
-Operations using names require a name grant. The verified Pages deploy route uses a separate exact repository grant
-for `sites.publish` and `sites.publication`. Before each request, those calls check that GitHub's repository ID,
-owner ID and names still match the signed deploy. Each request then addresses Pages and Git Data by that owner and
-name, never by the numeric ID, and redirects aren't followed. A repository moved to another owner therefore makes the
-call fail, because GitHub answers its old address with a redirect, while a numeric ID would follow it to the new
-owner. The ordinary Pages administration
-and read operations still use name grants.
+Operations using names require a name grant. A site grant may instead pin the repository's ID (`immutableId`), as
+an organization grants a repository's deploy job `publish` on its own site. `sites.publishedFiles`, `stageFiles`,
+`publish` and `publication` then first check that GitHub has that ID at the site's owner and name, without following a
+redirect. Before each further request they check that GitHub's repository ID, owner ID and names are still the ones
+read then. Each request addresses Pages and Git Data by that owner and name, never by the numeric ID, and redirects
+aren't followed. A repository moved to another owner therefore makes the call fail, because GitHub answers its old
+address with a redirect, while a numeric ID would follow it to the new owner. The other Pages operations take name
+grants only.
 
 Use `repositories.checkRuns` to read check runs attached to the pull request's `headCommit` with a repository `read`
 grant. GitHub can also run checks on its merge commit. Enable pull requests during sign-in to use these actions.

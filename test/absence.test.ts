@@ -382,23 +382,6 @@ describe("a site", () => {
     expect(sent("PUT")).toEqual(['{"build_type":"legacy","source":{"branch":"gh-pages","path":"/"}}']);
   });
 
-  test.each([
-    "pages-deploy:",
-    "pages-deploy:1001",
-    "pages-deploy:0:42",
-    "pages-deploy:1001:042",
-    "pages-deploy:1001:42:1",
-    "pages-deploy:1001:42 ",
-    "pages-deploy:a:42",
-    "pages-deploy::42",
-  ])("isn't given to the holder %s, whatever its grant, and GitHub isn't asked", async (holder) => {
-    for (const maybeImmutableIds of [Option.none(), Option.some(["42"])]) {
-      const publication = system.resources.site.publication({ ...holding(holder), maybeImmutableIds, revision: "r" });
-      expect(await outcome(publication)).toContain("immutable ID grant");
-    }
-    expect(asked).toEqual([]);
-  });
-
   test("whose failed build gives no reason says how it ended", async () => {
     answer = ({ path }) => (path.endsWith("/pages/builds") ? ok('[{"status":"errored","commit":"r","error":{"message":null}}]') : site(SERVED));
     expect(await outcome(system.resources.site.publication({ ...holding("job"), revision: "r" }))).toEqual({

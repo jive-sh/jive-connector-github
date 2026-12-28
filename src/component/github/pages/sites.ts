@@ -8,8 +8,8 @@ import { gitHubFailure, ofConnection, type GitHubFailure } from "../failure";
 import { mayReceiveToken, type GitHubAddresses } from "../http/impl";
 import type { GitHubToken } from "../http/interface";
 import { isNumericId, parseRepositoryId, repositoryId } from "../names";
-import { GitHub, repositoryName, type OwnedRepository, type PagesSite, type Repository } from "./client";
-import { PUBLISHING_BRANCH, PUBLISHING_PATH, publishSite, sourceProblem } from "./publishing";
+import { GitHub, repositoryName, type PagesSite, type Repository } from "./client";
+import { PUBLISHING_BRANCH, PUBLISHING_PATH, publishedFiles, publishSite, sourceProblem, stageFiles } from "./publishing";
 
 type StaticSiteResource = SystemResource<typeof staticSiteHost.resourceTypes.site, GitHubToken>;
 
@@ -23,6 +23,15 @@ function* repositoryOf(id: string): Effect.fn.Return<Repository, GitHubFailure> 
 }
 
 type SiteResource = Infer<typeof staticSiteHost.resourceTypes.site.resource>;
+
+/** What the site serves now as a caller reads it: a null head before the first publish. */
+const encodePublishedFiles = Schema.encodeSync(
+  Schema.Struct({
+    status: Schema.Literal("found"),
+    headSha: Schema.OptionFromNullOr(Schema.String),
+    files: Schema.Array(Schema.Struct({ path: Schema.String, sha: Schema.String })),
+  }),
+);
 
 /** A site as a caller reads it: null for a domain or a revision it doesn't have. */
 const encodeSite = Schema.encodeSync(
@@ -119,42 +128,33 @@ function* ensureSite(input: {
   return { status: "ready", resource: yield* resourceOf({ github, repository, site: { ...site, maybeDomain } }) };
 }
 
-const PAGES_DEPLOY = "pages-deploy:";
-
-/** GitHub's own numbers in the holder of the organization's verified Pages route, or none when it isn't written as one. */
-const pagesDeployOf = (holder: string): Option.Option<Pick<OwnedRepository, "ownerId" | "repositoryId">> =>
-  pipe(
-    Option.fromNullOr(/^pages-deploy:([1-9][0-9]*):([1-9][0-9]*)$/.exec(holder)),
-    Option.flatMap((found) => Option.all({ ownerId: Arr.get(found, 1), repositoryId: Arr.get(found, 2) })),
-  );
+/** The holder the organization's server gives a shared-pipeline job that deploys nothing: a build's or a pull request's. */
+const CI_JOB = "ci-job:";
+export const CI_JOB_REFUSED =
+  "a job that deploys nothing (a build's or a pull request's, ci-job:) may not publish a site; only the deploy job of the repository's main branch may";
 
 /**
  * GitHub Pages as a static site host. A GitHub connector's component gives it the connection's token on each call,
  * after the component checked the caller's grant, and nothing here keeps or returns it.
  */
 export function githubPagesSites(addresses: () => GitHubAddresses): GitHubPagesSites {
-  type Operation<A> = (dependencies: { readonly github: GitHub; readonly client: HttpClient.HttpClient }) => Effect.fn.Return<A, GitHubFailure>;
+  type Operation<A> = (dependencies: { readonly github: GitHub }) => Effect.fn.Return<A, GitHubFailure>;
   const run = <A>(input: {
     readonly token: GitHubToken;
-    readonly maybeOwnedRepository: Option.Option<OwnedRepository>;
     readonly manualRedirect: boolean;
     readonly operation: Operation<A>;
   }): Effect.Effect<A, SystemError> => {
     const { api } = addresses();
     if (!mayReceiveToken(api)) return Effect.fail(gitHubFailure("GitHub's address isn't HTTPS, so nothing was sent"));
-    const fetchClient =
-      Option.isNone(input.maybeOwnedRepository) && !input.manualRedirect
-        ? FetchHttpClient.layer
-        : FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.RequestInit, { redirect: "manual" })));
+    const fetchClient = input.manualRedirect
+      ? FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.RequestInit, { redirect: "manual" })))
+      : FetchHttpClient.layer;
     return ofConnection(
       pipe(
         HttpClient.HttpClient,
         Effect.flatMap((client) =>
           Effect.gen(() =>
-            input.operation({
-              client,
-              github: new GitHub(client, { apiUrl: api, accessToken: input.token.accessToken, maybeOwnedRepository: input.maybeOwnedRepository }),
-            }),
+            input.operation({ github: new GitHub(client, { apiUrl: api, accessToken: input.token.accessToken, maybeOwnedRepository: Option.none() }) }),
           ),
         ),
         Effect.provide(fetchClient),
@@ -163,42 +163,36 @@ export function githubPagesSites(addresses: () => GitHubAddresses): GitHubPagesS
   };
   const immutableGrantRefused = () => Effect.fail(gitHubFailure("GitHub Pages cannot perform site operations using this immutable ID grant"));
   const runByName = <A>(token: GitHubToken, maybeImmutableIds: Option.Option<ReadonlyArray<string>>, operation: Operation<A>) =>
-    Option.isNone(maybeImmutableIds) ? run({ token, maybeOwnedRepository: Option.none(), manualRedirect: false, operation }) : immutableGrantRefused();
+    Option.isNone(maybeImmutableIds) ? run({ token, manualRedirect: false, operation }) : immutableGrantRefused();
+  /**
+   * Runs one of a site's publishing operations for its caller. A grant by name runs it by the site's owner and name. A
+   * grant pinned to GitHub's repository ID first checks GitHub still has that ID at that owner and name, then checks
+   * the repository's and its owner's IDs again before every request and follows no redirect, so a repository moved or
+   * recreated meanwhile is never read or written. `refusesJobsThatDeployNothing` refuses a `ci-job:` holder whatever
+   * it was granted, before anything is sent.
+   */
   const runPublication = <A>(input: {
     readonly token: GitHubToken;
     readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
     readonly id: string;
     readonly holder: string;
-    readonly allowPinnedByName: boolean;
-    readonly operation: (dependencies: {
-      readonly github: GitHub;
-      readonly client: HttpClient.HttpClient;
-      readonly repository: Repository;
-    }) => Effect.fn.Return<A, GitHubFailure>;
+    readonly refusesJobsThatDeployNothing: boolean;
+    readonly operation: (dependencies: { readonly github: GitHub; readonly repository: Repository }) => Effect.fn.Return<A, GitHubFailure>;
   }): Effect.Effect<A, SystemError> =>
     Effect.gen(function* () {
+      if (input.refusesJobsThatDeployNothing && input.holder.startsWith(CI_JOB)) return yield* gitHubFailure(CI_JOB_REFUSED);
       const repository = yield* repositoryOf(input.id);
-      const operation: Operation<A> = function* (dependencies) {
-        return yield* input.operation({ ...dependencies, repository });
-      };
-      if (input.holder.startsWith(PAGES_DEPLOY)) {
-        // This holder and its exact immutable grant are supplied only by the organization's verified Pages route.
-        const maybeDeploy = Option.filter(pagesDeployOf(input.holder), ({ repositoryId }) =>
-          Option.exists(input.maybeImmutableIds, (pinned) => pinned.length === 1 && pinned.includes(repositoryId)),
-        );
-        if (Option.isNone(maybeDeploy)) return yield* immutableGrantRefused();
-        return yield* run({ token: input.token, maybeOwnedRepository: Option.some({ ...repository, ...maybeDeploy.value }), manualRedirect: true, operation });
+      if (Option.isNone(input.maybeImmutableIds)) {
+        return yield* runByName(input.token, input.maybeImmutableIds, ({ github }) => input.operation({ github, repository }));
       }
-      if (Option.isNone(input.maybeImmutableIds)) return yield* runByName(input.token, input.maybeImmutableIds, operation);
       const pinned = input.maybeImmutableIds.value;
-      if (!input.allowPinnedByName || pinned.length === 0 || !pinned.every(isNumericId)) return yield* immutableGrantRefused();
+      if (pinned.length === 0 || !pinned.every(isNumericId)) return yield* immutableGrantRefused();
       return yield* run({
         token: input.token,
-        maybeOwnedRepository: Option.none(),
         manualRedirect: true,
-        operation: function* (dependencies) {
-          yield* dependencies.github.verifyPinnedRepository({ repository, pinned });
-          return yield* operation(dependencies);
+        operation: function* ({ github }) {
+          const owned = yield* github.verifyPinnedRepository({ repository, pinned });
+          return yield* input.operation({ github: github.pinnedTo(owned), repository });
         },
       });
     });
@@ -256,16 +250,45 @@ export function githubPagesSites(addresses: () => GitHubAddresses): GitHubPagesS
       runByName(token, maybeImmutableIds, function* ({ github }) {
         return { status: (yield* github.removeSite(yield* repositoryOf(id))) ? ("removed" as const) : ("missing" as const) };
       }),
-    publish: ({ token, maybeImmutableIds, id, caller, archiveUrl, message }) =>
+    publishedFiles: ({ token, maybeImmutableIds, id, caller }) =>
       runPublication({
         token,
         maybeImmutableIds,
         id,
         holder: caller.holder,
-        allowPinnedByName: false,
-        operation: function* ({ github, client, repository }) {
-          const outcome = yield* publishSite({ github, client, repository, archiveUrl, message });
+        refusesJobsThatDeployNothing: true,
+        operation: function* ({ github, repository }) {
+          const outcome = yield* publishedFiles({ github, repository });
+          if (outcome.status === "missing") return outcome;
+          const encoded = encodePublishedFiles({ status: outcome.status, headSha: outcome.maybeHead, files: outcome.files });
+          return { ...encoded, files: [...encoded.files] };
+        },
+      }),
+    stageFiles: ({ token, maybeImmutableIds, id, caller, files }) =>
+      runPublication({
+        token,
+        maybeImmutableIds,
+        id,
+        holder: caller.holder,
+        refusesJobsThatDeployNothing: true,
+        operation: function* ({ github, repository }) {
+          const outcome = yield* stageFiles({ github, repository, files });
           // The component answers a failure as a refusal with this reason, which is what a caller reads.
+          if (outcome.status === "refused") return yield* gitHubFailure(outcome.reason);
+          return outcome.status === "missing" ? outcome : { status: outcome.status, files: [...outcome.files] };
+        },
+      }),
+    publish: (input) =>
+      runPublication({
+        token: input.token,
+        maybeImmutableIds: input.maybeImmutableIds,
+        id: input.id,
+        holder: input.caller.holder,
+        refusesJobsThatDeployNothing: true,
+        operation: function* ({ github, repository }) {
+          // Left out, it publishes on whatever the branch holds; null, only while there is no branch yet.
+          const maybeExpectedHead = Option.map(Option.fromUndefinedOr(input.expectedHeadSha), Option.fromNullOr);
+          const outcome = yield* publishSite({ github, repository, files: input.files, message: input.message, maybeExpectedHead });
           return outcome.status === "refused" ? yield* gitHubFailure(outcome.reason) : outcome;
         },
       }),
@@ -275,7 +298,7 @@ export function githubPagesSites(addresses: () => GitHubAddresses): GitHubPagesS
         maybeImmutableIds,
         id,
         holder: caller.holder,
-        allowPinnedByName: true,
+        refusesJobsThatDeployNothing: false,
         operation: function* ({ github, repository }) {
           if (Option.isNone(yield* github.site(repository))) return { status: "missing" as const };
           const maybeBuild = Arr.findFirst(yield* github.builds(repository), ({ commit }) => commit === revision);
