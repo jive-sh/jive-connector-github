@@ -212,6 +212,9 @@ export class FakeGitHub {
   userBroken = false;
   userId = 42;
   userLogin = "Person";
+  /** Personal accounts other than `userLogin` that GitHub knows about on `/users/{login}/repos`. */
+  users = new Set<string>();
+  maybeOrgReposRefusal: Option.Option<{ readonly status: number; readonly message: string }> = Option.none();
   userKeys: Array<{ readonly id: number; readonly key: string }> = [];
   userSigningKeys: Array<{ readonly id: number; readonly key: string; readonly title: string }> = [];
   maybeUserKeysRefusal: Option.Option<{ readonly status: number; readonly message: string }> = Option.none();
@@ -427,9 +430,31 @@ export class FakeGitHub {
             query,
           ),
         );
+      if (path.is(1, "repos") && method === "GET") {
+        const owned = query.has("affiliation", "owner")
+          ? this.repositories.filter((one) => one.owner.toLowerCase() === this.userLogin.toLowerCase())
+          : this.repositories;
+        return json(
+          pageOf(
+            owned.map((one) => this.json(one)),
+            query,
+          ),
+        );
+      }
       return this.userBroken ? json({ message: "Server Error" }, 500) : json({ id: this.userId, login: this.userLogin });
     }
     if (path.is(0, "users") && method === "GET") {
+      if (path.is(2, "repos")) {
+        const target = path.at(1).toLowerCase();
+        const isKnownUser = target === this.userLogin.toLowerCase() || [...this.users].some((login) => login.toLowerCase() === target);
+        if (!isKnownUser) return notFound();
+        return json(
+          pageOf(
+            this.repositories.filter((one) => one.owner.toLowerCase() === target && one.visibility === "public").map((one) => this.json(one)),
+            query,
+          ),
+        );
+      }
       if (path.at(1).toLowerCase() !== this.userLogin.toLowerCase()) return notFound();
       if (path.is(2, "keys")) {
         if (Option.isSome(this.maybeUserKeysRefusal)) {
@@ -446,6 +471,9 @@ export class FakeGitHub {
       return notFound();
     }
     if (path.is(0, "orgs")) {
+      if (path.is(2, "repos") && method === "GET" && Option.isSome(this.maybeOrgReposRefusal)) {
+        return json({ message: this.maybeOrgReposRefusal.value.message }, this.maybeOrgReposRefusal.value.status);
+      }
       const maybeOrganization = Arr.findFirst([...this.plans], ([login]) => login.toLowerCase() === path.at(1).toLowerCase());
       if (Option.isNone(maybeOrganization)) return notFound();
       const [login, maybePlan] = maybeOrganization.value;

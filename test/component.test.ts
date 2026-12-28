@@ -591,6 +591,46 @@ describe("a job", () => {
       resource: { immutableId: "1000", ownerImmutableId: "84" },
     });
   });
+
+  test("lists and gets a personal GitHub account's public and private repositories with a wildcard read grant", async () => {
+    t = convexTest(schema, modules);
+    github.userLogin = "ozyman42";
+    github.userId = 4242;
+    github.grantedScope = "repo";
+    Object.assign(github.add({ owner: "ozyman42", name: "public-site" }), { ownerId: 4242, visibility: "public" });
+    Object.assign(github.add({ owner: "ozyman42", name: "private-infra" }), { ownerId: 4242, visibility: "private" });
+    const begun = started(await run("deviceSignIn:start", { owner: "owner", organization: "ozyman42", requested: [REPOSITORY] }));
+    await t.run(async ({ db }) => {
+      const { _id, state } = Option.getOrThrow(Option.fromNullOr(await db.query("deviceSignIns").withIndex("by_creation_time").unique()));
+      if (state.status !== "waiting") throw new Error("Expected pending authorization");
+      await db.patch(_id, { state: { ...state, pollAt: Date.now() - 1 } });
+    });
+    github.deviceResult = "approved";
+    const polled = await run("deviceSignIn:poll", {
+      owner: "owner",
+      requestId: begun.requestId,
+      uses: [{ organization: "ozyman42", reach: ["*"] }],
+    });
+    const { connectionId: personal } = Schema.decodeUnknownSync(Schema.Struct({ connectionId: Schema.String }))(polled);
+    await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
+      connection: personal,
+      organization: "ozyman42",
+      holder: "organization:required-repository:test",
+      grants: [{ resourceType: "repository", instance: "*", permission: "read" }],
+    });
+    const caller = { organization: "ozyman42", holder: "organization:required-repository:test" };
+    expect(await run("repositories:list", { connection: personal, caller, parent: { organization: "ozyman42" } })).toMatchObject({
+      status: "listed",
+      resources: [
+        expect.objectContaining({ id: "ozyman42/public-site", ownerImmutableId: "4242", visibility: "public" }),
+        expect.objectContaining({ id: "ozyman42/private-infra", ownerImmutableId: "4242", visibility: "private" }),
+      ],
+    });
+    expect(await run("repositories:get", { connection: personal, caller, id: "ozyman42/private-infra" })).toMatchObject({
+      status: "found",
+      resource: { id: "ozyman42/private-infra", ownerImmutableId: "4242", visibility: "private" },
+    });
+  });
 });
 
 describe("pull requests", () => {

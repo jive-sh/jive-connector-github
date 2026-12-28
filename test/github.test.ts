@@ -347,6 +347,76 @@ describe("repositories.get, list, update and remove", () => {
   test("lists every page", async () => {
     for (let index = 0; index < 101; index += 1) github.add({ owner: "acme", name: `r${index}` });
     expect((await ask(system.resources.repository.list({ token, maybeImmutableIds, parent: { organization: "acme" } }))).length).toBe(101);
+    expect(github.requests("GET")).not.toContain("/user");
+  });
+
+  test("lists the authenticated personal account's public and private repositories when /orgs returns 404", async () => {
+    github.userLogin = "Ozyman42";
+    github.userId = 4242;
+    github.add({ owner: "acme", name: "org-repo" });
+    Object.assign(github.add({ owner: "Ozyman42", name: "public-repo" }), { ownerId: 4242, visibility: "public" });
+    Object.assign(github.add({ owner: "Ozyman42", name: "private-infra" }), { ownerId: 4242, visibility: "private" });
+
+    const listed = await ask(system.resources.repository.list({ token, maybeImmutableIds, parent: { organization: "ozyman42" } }));
+    expect(listed).toEqual([
+      expect.objectContaining({
+        id: "ozyman42/public-repo",
+        ownerImmutableId: "4242",
+        organization: "Ozyman42",
+        name: "public-repo",
+        visibility: "public",
+        protected: false,
+      }),
+      expect.objectContaining({
+        id: "ozyman42/private-infra",
+        ownerImmutableId: "4242",
+        organization: "Ozyman42",
+        name: "private-infra",
+        visibility: "private",
+        protected: false,
+      }),
+    ]);
+    const listings = github.seen.filter(({ path }) => !path.startsWith("/repos/")).map(({ method, path, query }) => `${method} ${path}${query}`);
+    expect(listings).toEqual(["GET /orgs/ozyman42/repos?per_page=100&page=1", "GET /user", "GET /user/repos?affiliation=owner&per_page=100&page=1"]);
+  });
+
+  test("paginates the authenticated personal account's repositories across pages", async () => {
+    github.userLogin = "ozyman42";
+    for (let index = 0; index < 101; index += 1) {
+      Object.assign(github.add({ owner: "ozyman42", name: `p${index}` }), { ownerId: 42, visibility: index % 2 === 0 ? "private" : "public" });
+    }
+    const listed = await ask(system.resources.repository.list({ token, maybeImmutableIds, parent: { organization: "ozyman42" } }));
+    expect(listed).toHaveLength(101);
+  });
+
+  test("lists another personal account's public repositories via /users/{owner}/repos", async () => {
+    github.users.add("other-person");
+    Object.assign(github.add({ owner: "other-person", name: "public-site" }), { ownerId: 99, visibility: "public" });
+    Object.assign(github.add({ owner: "other-person", name: "secret-repo" }), { ownerId: 99, visibility: "private" });
+
+    const listed = await ask(system.resources.repository.list({ token, maybeImmutableIds, parent: { organization: "other-person" } }));
+    expect(listed.map(({ id }) => id)).toEqual(["other-person/public-site"]);
+    const listings = github.seen.filter(({ path }) => !path.startsWith("/repos/")).map(({ method, path, query }) => `${method} ${path}${query}`);
+    expect(listings).toEqual(["GET /orgs/other-person/repos?per_page=100&page=1", "GET /user", "GET /users/other-person/repos?type=owner&per_page=100&page=1"]);
+  });
+
+  test("fails with HTTP 404 when neither an organization nor a user account exists", async () => {
+    expect(await failure(system.resources.repository.list({ token, maybeImmutableIds, parent: { organization: "nobody" } }))).toContain(
+      "listing nobody's repositories: Not Found (HTTP 404)",
+    );
+  });
+
+  test("does not fall back to /user when /orgs/{owner}/repos fails with a non-404 error", async () => {
+    github.maybeOrgReposRefusal = Option.some({ status: 403, message: "API rate limit exceeded" });
+    expect(await failure(system.resources.repository.list({ token, maybeImmutableIds, parent: { organization: "acme" } }))).toContain("rate limit");
+    expect(github.requests("GET")).toEqual(["/orgs/acme/repos"]);
+  });
+
+  test("fails rather than dropping private repositories if /user fails after a 404 on /orgs", async () => {
+    github.userLogin = "ozyman42";
+    github.userBroken = true;
+    expect(await failure(system.resources.repository.list({ token, maybeImmutableIds, parent: { organization: "ozyman42" } }))).toContain("Server Error");
+    expect(github.requests("GET")).toEqual(["/orgs/ozyman42/repos", "/user"]);
   });
 
   test("a refusal that isn't the plan's is a failure, never read as unprotected", async () => {

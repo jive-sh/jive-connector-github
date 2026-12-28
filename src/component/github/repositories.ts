@@ -7,7 +7,7 @@ import { gitHubFailure, type GitHubFailure } from "./failure";
 import { GitHubHttp, type GitHubToken } from "./http/interface";
 import { isArchiveRef, isNumericId, isOrganizationName, isRepositoryName, parseRepositoryId, repositoryId, type RepositoryName } from "./names";
 import * as organizations from "./organizations";
-import { pages } from "./pages";
+import { getPages, pages } from "./pages";
 import { isProtected, protect } from "./protection";
 import { secretsOf } from "./signIn";
 
@@ -36,6 +36,7 @@ const GitHubRepository = Schema.Struct({
 type GitHubRepository = typeof GitHubRepository.Type;
 const One = Schema.fromJsonString(GitHubRepository);
 const Many = Schema.fromJsonString(Schema.Array(GitHubRepository));
+const AuthenticatedUser = Schema.fromJsonString(Schema.Struct({ login: Schema.String }));
 
 /** What the git-host provider says a repository is, and what a caller may ask of one. */
 type Provided = typeof gitHost.resourceTypes.repository;
@@ -184,6 +185,51 @@ export function* get(
   return Option.isNone(maybeRepository) ? { status: "missing" } : { status: "found", resource: yield* resourceOf(named.token, maybeRepository.value) };
 }
 
+/**
+ * Lists every repository owned by `owner`, whether `owner` is a GitHub organization or a personal user account.
+ * GitHub returns HTTP 404 on `/orgs/{owner}/repos` for personal accounts; for the authenticated user,
+ * `/user/repos?affiliation=owner` includes private repositories, whereas `/users/{owner}/repos` returns only public ones.
+ */
+function* listOwnerRepositories({
+  token,
+  owner,
+  doing,
+}: {
+  readonly token: GitHubToken;
+  readonly owner: string;
+  readonly doing: string;
+}): Effect.fn.Return<ReadonlyArray<GitHubRepository>, GitHubFailure, GitHubHttp> {
+  const maybeOrgRepositories = yield* getPages({
+    token,
+    path: ["orgs", owner, "repos"],
+    query: {},
+    schema: Many,
+    doing,
+  });
+  if (Option.isSome(maybeOrgRepositories)) return maybeOrgRepositories.value;
+  const http = yield* GitHubHttp;
+  const userAnswer = yield* http.read({ token, path: ["user"], query: {} });
+  if (!succeeded(userAnswer)) return yield* unexpected({ answer: userAnswer, doing });
+  const authenticated = yield* decoded({ schema: AuthenticatedUser, answer: userAnswer, doing });
+  const listed =
+    authenticated.login.toLowerCase() === owner.toLowerCase()
+      ? yield* pages({
+          token,
+          path: ["user", "repos"],
+          query: { affiliation: "owner" },
+          schema: Many,
+          doing,
+        })
+      : yield* pages({
+          token,
+          path: ["users", owner, "repos"],
+          query: { type: "owner" },
+          schema: Many,
+          doing,
+        });
+  return listed.filter((repository) => repository.owner.login.toLowerCase() === owner.toLowerCase());
+}
+
 export function* list({
   token,
   parent,
@@ -192,11 +238,9 @@ export function* list({
   readonly parent: { readonly organization: string };
 }): Effect.fn.Return<ReadonlyArray<Repository>, GitHubFailure, GitHubHttp> {
   if (!isOrganizationName(parent.organization)) return yield* gitHubFailure(`"${parent.organization}" isn't a name GitHub gives an organization`);
-  const repositories = yield* pages({
+  const repositories = yield* listOwnerRepositories({
     token,
-    path: ["orgs", parent.organization, "repos"],
-    query: {},
-    schema: Many,
+    owner: parent.organization,
     doing: `listing ${parent.organization}'s repositories`,
   });
   return yield* Effect.forEach(repositories, (repository) => Effect.gen(() => resourceOf(token, repository)), { concurrency: LISTED_AT_ONCE });
