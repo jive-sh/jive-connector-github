@@ -161,9 +161,17 @@ Connect with it only an account whose owner knows it is Jive signing in.
 Where GitHub gives an expiring token, it lasts eight hours, and the component renews it with a refresh token that
 works once and ends after six months without use.
 
-## Account status
+## Account status and SSH key setup
 
-`connection.forOrganization` answers each account's `status`: `Connected` or `SignInExpired`. A sign-in expires when GitHub answers a call with HTTP 401 ([GitHub's troubleshooting](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api)), or a renewal with `bad_refresh_token` ([refreshing tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens)). The person signs in again to clear it. A missing permission (403 or 404), a rate limit (403 or 429), an outage or a timeout changes nothing. The status changes when a call finds out: nothing asks GitHub on a schedule.
+`connection.forOrganization` answers each account's `status`: `SetupIncomplete` (with `missing: ["sshKey"]`), `Connected`, or `SignInExpired`.
+
+After connecting a GitHub account, an organization owner completes the `sshKey` (`OrganizationSshKey`) setup step so `jive org <org> ssh` and `jive-ssh-sign` can authenticate and produce verified commit signatures:
+
+- Add the organization's SSH public key to the connected GitHub account at `https://github.com/settings/ssh/new` **twice**, titled `Jive - <org>` — once with Key type **Authentication Key** and once with Key type **Signing Key**.
+- Calling `connection.completeSetupStep({ connection, organization, step: "sshKey", sshPublicKey })` verifies the live authenticated GitHub account (`GET /user`) and checks both `GET /users/{login}/keys` (Authentication Keys) and `GET /users/{login}/ssh_signing_keys` (Signing Keys). Using GitHub's public user-key endpoints preserves the existing `repo` and `read:org` OAuth scopes with no additional scopes required.
+- If either key entry is missing, `completeSetupStep` refuses with a message naming which key type(s) are missing, the required title `Jive - <org>`, and `https://github.com/settings/ssh/new`, leaving the account `SetupIncomplete` until both are present.
+
+A sign-in expires when GitHub answers a call with HTTP 401 ([GitHub's troubleshooting](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api)), or a renewal with `bad_refresh_token` ([refreshing tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens)). `SignInExpired` outranks `SetupIncomplete`; the person signs in again to clear it. A missing permission (403 or 404), a rate limit (403 or 429), an outage or a timeout changes nothing. The status changes when a call finds out: nothing asks GitHub on a schedule.
 
 ## Migrate an existing connection
 

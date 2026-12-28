@@ -765,6 +765,13 @@ describe("the credential", () => {
         for (const one of await ctx.db.query("connections").withIndex("by_creation_time").take(256))
           await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
       });
+    const completeSshKey = async () => {
+      const sshPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILpL02tMiElRZxoVJGXM0cuw/iZybuLHh2fTo6k5a8Gf jive.sh";
+      const keyBody = sshPublicKey.slice(0, sshPublicKey.lastIndexOf(" "));
+      github.userKeys = [{ id: 1, key: keyBody }];
+      github.userSigningKeys = [{ id: 2, key: keyBody, title: "Jive - org" }];
+      expect(await run("connection:completeSetupStep", { connection, organization: "org", step: "sshKey", sshPublicKey })).toEqual({ status: "completed" });
+    };
     beforeEach(async () => {
       github.add({ owner: "acme", name: "site" });
       await allow([
@@ -774,6 +781,8 @@ describe("the credential", () => {
     });
 
     test("is expired once GitHub answers 401 Bad credentials, until the person signs in again", async () => {
+      expect(await status()).toEqual({ _tag: "SetupIncomplete", missing: ["sshKey"] });
+      await completeSshKey();
       expect(await status()).toEqual({ _tag: "Connected" });
       github.tokens.clear();
       expect(await read()).toMatchObject({ status: "refused", reason: expect.stringContaining("sign in again") });
@@ -801,6 +810,7 @@ describe("the credential", () => {
       { name: "a rate limit", answer: () => Response.json({ message: "API rate limit exceeded" }, { status: 429, headers: { "retry-after": "3600" } }) },
       { name: "an outage", answer: () => new Response("Unicorn!", { status: 503 }) },
     ])("stays connected after $name", async ({ answer }) => {
+      await completeSshKey();
       github.maybeEveryCall = Option.some(answer);
       expect(await read()).not.toMatchObject({ status: "issued" });
       await run("sites:get", { connection, caller: JOB, id: "acme/site" });
@@ -808,6 +818,7 @@ describe("the credential", () => {
     });
 
     test("stays connected when a site is refused, and the caller reads why", async () => {
+      await completeSshKey();
       github.maybeEveryCall = Option.some(() => Response.json({ html_url: "https://acme.github.io/site/", build_type: "workflow" }));
       const publish = () => run("sites:publish", { connection, caller: JOB, id: "acme/site", archiveUrl: "http://127.0.0.1:1/archive", message: "Deploy" });
       expect(await publish()).toEqual({
@@ -820,6 +831,7 @@ describe("the credential", () => {
     });
 
     test("stays connected when GitHub can't be reached, on a call or a renewal", async () => {
+      await completeSshKey();
       github.stop();
       expect(await read()).toMatchObject({ status: "refused" });
       await endsSoon();

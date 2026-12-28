@@ -9,6 +9,7 @@ import { gitHubFailure, ofConnection, type GitHubFailure } from "./failure";
 import { gitHubHttpLayer, type GitHubAddresses } from "./http/impl";
 import type { GitHubHttp, GitHubToken } from "./http/interface";
 import * as organizations from "./organizations";
+import { organizationSshKeySetupStep } from "./orgSshKey";
 import * as pullRequests from "./pullRequests";
 import { githubPagesSites } from "./pages/sites";
 import * as repositories from "./repositories";
@@ -34,7 +35,7 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
   return {
     system: githubIdentity.system,
     refusals: signIn.deviceRefusals,
-    setupSteps: [],
+    setupSteps: [organizationSshKeySetupStep((step) => ofConnection(run(step)))],
     startDevice: (input: { readonly scopes: ReadonlyArray<string> }) => run(() => signIn.startDevice(input)),
     exchange: ({ blob, requested }: { readonly blob: string; readonly requested: ReadonlyArray<RequestedResource> }) =>
       run(function* () {

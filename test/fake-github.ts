@@ -199,6 +199,12 @@ export class FakeGitHub {
   /** What GitHub answers every authenticated call with, whatever the call and however good its token. */
   maybeEveryCall: Option.Option<() => Response> = Option.none();
   userBroken = false;
+  userId = 42;
+  userLogin = "Person";
+  userKeys: Array<{ readonly id: number; readonly key: string }> = [];
+  userSigningKeys: Array<{ readonly id: number; readonly key: string; readonly title: string }> = [];
+  maybeUserKeysRefusal: Option.Option<{ readonly status: number; readonly message: string }> = Option.none();
+  maybeUserSigningKeysRefusal: Option.Option<{ readonly status: number; readonly message: string }> = Option.none();
   deviceResult: "authorization_pending" | "slow_down" | "access_denied" | "expired_token" | "approved" = "authorization_pending";
   deviceVerificationUrl = "https://github.com/login/device";
   private deviceCodeIssued = false;
@@ -394,7 +400,23 @@ export class FakeGitHub {
             query,
           ),
         );
-      return this.userBroken ? json({ message: "Server Error" }, 500) : json({ id: 42, login: "Person" });
+      return this.userBroken ? json({ message: "Server Error" }, 500) : json({ id: this.userId, login: this.userLogin });
+    }
+    if (path.is(0, "users") && method === "GET") {
+      if (path.at(1).toLowerCase() !== this.userLogin.toLowerCase()) return notFound();
+      if (path.is(2, "keys")) {
+        if (Option.isSome(this.maybeUserKeysRefusal)) {
+          return json({ message: this.maybeUserKeysRefusal.value.message }, this.maybeUserKeysRefusal.value.status);
+        }
+        return json(pageOf(this.userKeys, query));
+      }
+      if (path.is(2, "ssh_signing_keys")) {
+        if (Option.isSome(this.maybeUserSigningKeysRefusal)) {
+          return json({ message: this.maybeUserSigningKeysRefusal.value.message }, this.maybeUserSigningKeysRefusal.value.status);
+        }
+        return json(pageOf(this.userSigningKeys, query));
+      }
+      return notFound();
     }
     if (path.is(0, "orgs")) {
       const maybeOrganization = Arr.findFirst([...this.plans], ([login]) => login.toLowerCase() === path.at(1).toLowerCase());

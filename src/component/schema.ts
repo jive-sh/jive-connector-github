@@ -5,7 +5,7 @@ import { connectionTables, deviceSignInTable } from "jive-abstract-connector";
 // The component's own tables; an installing app cannot read them except through the component's functions.
 export default defineSchema({
   ...connectionTables,
-  deviceSignIns: deviceSignInTable.index("by_organization", ["organization"]),
+  deviceSignIns: deviceSignInTable,
   deployKeys: defineTable({
     connectionId: v.string(),
     organization: v.string(),
