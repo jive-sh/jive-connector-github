@@ -27,6 +27,10 @@ type Pinnable<Input> = Omit<Input, "maybePin"> & Pick<OperationArgs<typeof gitHo
 /** A commit as the component hands it over: its deletions may be left out. */
 type Committed = Omit<SourceCommit, "deletions"> & Pick<OperationArgs<typeof gitHost.resourceTypes.repository.operations.commitSource>, "deletions">;
 
+/** A pull request merge as the component hands it over: optional fields in Convex's form. */
+type Merged = Omit<pullRequests.PullRequestMerge, "maybeMethod" | "maybeCommitTitle" | "maybeCommitMessage"> &
+  Pick<OperationArgs<typeof gitHost.resourceTypes.pullRequest.operations.merge>, "method" | "commitTitle" | "commitMessage">;
+
 /**
  * GitHub as a connector's system: what `defineConnector` runs, each function after the grant it needs was checked. The
  * token is only ever in memory, and no function answers with it.
@@ -92,6 +96,16 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
         list: byName(pullRequests.list),
         update: byName(pullRequests.update),
         remove: byName(pullRequests.remove),
+        files: byName(pullRequests.files),
+        comment: byName(pullRequests.comment),
+        merge: byName((input: Merged) =>
+          pullRequests.merge({
+            ...input,
+            maybeMethod: Option.fromUndefinedOr(input.method),
+            maybeCommitTitle: Option.fromUndefinedOr(input.commitTitle),
+            maybeCommitMessage: Option.fromUndefinedOr(input.commitMessage),
+          }),
+        ),
       },
       site: githubPagesSites(addresses),
     },

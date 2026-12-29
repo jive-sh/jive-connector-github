@@ -496,6 +496,20 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       >;
     };
     pullRequests: {
+      comment: FunctionReference<
+        "action",
+        "internal",
+        {
+          body: string;
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | { commentId: string; status: "commented"; url: string }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       create: FunctionReference<
         "action",
         "internal",
@@ -514,12 +528,14 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         },
         | {
             resource: {
+              author: string | null;
               base: string;
               body: string | null;
               draft: boolean;
               head: string;
               headCommit: string;
               id: string;
+              labels: Array<string>;
               number: number;
               organization: string;
               repository: string;
@@ -541,6 +557,38 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      files: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | {
+            files: Array<{
+              additions: number;
+              changes: number;
+              deletions: number;
+              patch: string | null;
+              path: string;
+              previousPath: string | null;
+              status:
+                | "added"
+                | "removed"
+                | "modified"
+                | "renamed"
+                | "copied"
+                | "changed"
+                | "unchanged";
+            }>;
+            headCommit: string;
+            status: "found";
+          }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       get: FunctionReference<
         "action",
         "internal",
@@ -551,12 +599,14 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         },
         | {
             resource: {
+              author: string | null;
               base: string;
               body: string | null;
               draft: boolean;
               head: string;
               headCommit: string;
               id: string;
+              labels: Array<string>;
               number: number;
               organization: string;
               repository: string;
@@ -580,12 +630,14 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         },
         | {
             resources: Array<{
+              author: string | null;
               base: string;
               body: string | null;
               draft: boolean;
               head: string;
               headCommit: string;
               id: string;
+              labels: Array<string>;
               number: number;
               organization: string;
               repository: string;
@@ -595,6 +647,25 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             }>;
             status: "listed";
           }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      merge: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          commitMessage?: string;
+          commitTitle?: string;
+          connection: string;
+          expectedHeadCommit: string;
+          id: string;
+          method?: "merge" | "squash" | "rebase";
+        },
+        | { commit: string; status: "merged" }
+        | { reason: string; status: "conflict" }
+        | { reason: string; status: "notMergeable" }
+        | { status: "missing" }
         | { reason: string; status: "refused" },
         Name
       >;
@@ -623,12 +694,14 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         },
         | {
             resource: {
+              author: string | null;
               base: string;
               body: string | null;
               draft: boolean;
               head: string;
               headCommit: string;
               id: string;
+              labels: Array<string>;
               number: number;
               organization: string;
               repository: string;

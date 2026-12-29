@@ -60,7 +60,7 @@ any token whose granted scopes differ from the request.
 | --- | --- | --- |
 | `git-host` | `organization` | `read:org` reads organization and team memberships and organization projects. |
 | `git-host` | `repository` | `repo` covers reading, provisioning and modifying public and private repositories. |
-| `git-host` | `pullRequest` | `repo` covers opening, reading and closing pull requests in public and private repositories. |
+| `git-host` | `pullRequest` | `repo` covers opening, reading, commenting on, merging and closing pull requests in public and private repositories. |
 | `static-site-host` | `site` | `repo` covers managing Pages settings and writing to the repository's publishing branch. |
 
 Use `connection.request({ requested, replacing })` to preview the warning. Each entry in `requested` names a
@@ -84,8 +84,11 @@ declared site to its GitHub repository via `sites.setup` without GitHub-specific
 | `repositories.defaultBranchHead` | Answers the default branch's name and the commit at its head, `{ status: "found", branch, headCommit }`, resolved by [GraphQL](https://docs.github.com/en/graphql/reference/git#object-ref) exactly as `commitSource` checks `expectedHead`. A repository with no commit, or a renamed repository's old name, is missing. For an immutable read grant, pass `pin: { repositoryImmutableId, ownerImmutableId }`; a repository whose GitHub ids no longer match it is missing. | `read` |
 | `repositories.commitSource` | Appends one commit to the default branch with [`createCommitOnBranch`](https://docs.github.com/en/graphql/reference/commits#mutation-createcommitonbranch), only while that branch's head is still `expectedHead` (`conflict` otherwise) and only for the repository and owner GitHub ids the grant pins. It adds or replaces each of `files` (whole files, base64) and deletes each of `deletions` (`{ path }`, which may be left out), together or either alone: 1 to 32 changes, at most 1,000,000 base64 characters, paths of at most 512 characters, and no path twice across both lists. A deletion of a path the branch doesn't have at `expectedHead` is refused and nothing is committed, as GitHub [aborts such a commit](https://docs.github.com/en/graphql/reference/git#input-object-filechanges). | `write-source`, pinned |
 | `pullRequests.create` | Opens a pull request between two branches of the repository or returns the one already open between them. | A `pullRequest` grant with `write-source` on the repository ID (`acme/site`) |
-| `pullRequests.get` | Reads one by its id, `owner/name/number`, open, closed or merged | `read` |
-| `pullRequests.list` | Reads the repository's open pull requests. When `head` is given, it filters to that branch of the repository. | `read` on `*` |
+| `pullRequests.get` | Reads one by its id, `owner/name/number`, open, closed or merged, including `author` and `labels` | `read` |
+| `pullRequests.list` | Reads the repository's open pull requests, including `author` and `labels`. When `head` is given, it filters to that branch of the repository. | `read` on `*` |
+| `pullRequests.files` | Reads every file changed by the pull request and the `headCommit` they belong to, refusing listings truncated by GitHub's 3,000-file cap or mutated mid-read | `read` |
+| `pullRequests.comment` | Posts a conversation comment on an existing pull request (never on a plain GitHub issue) | `comment` |
+| `pullRequests.merge` | Merges the pull request under repository policy via `PUT .../merge` only while its head matches `expectedHeadCommit` (`conflict` on SHA mismatch/409, `notMergeable` on 405/422 branch protection, required checks, merge conflicts, draft or closed state) | `merge` |
 | `pullRequests.update` | Changes its title or description, closes it or reopens it. It never merges. GitHub refuses to reopen a merged one. | `write-source` |
 | `pullRequests.remove` | Nothing: answers `refused`. GitHub deletes no pull request; close it with `update` | `write-source` |
 | `repositories.update` | Renames it, changes its visibility, protects its default branch | `administer` |

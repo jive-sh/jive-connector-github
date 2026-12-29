@@ -14,6 +14,7 @@ import {
   COMMIT,
   DEVICE_CODE,
   FakeGitHub,
+  MERGE_COMMIT,
   PULL_REQUEST as PULL_REQUEST_7,
   REDIRECT,
   SOURCE_COMMIT,
@@ -706,6 +707,81 @@ describe("pull requests", () => {
       reason: expect.stringContaining("isn't enabled on this connection"),
     });
     expect(github.seen).toEqual([]);
+  });
+
+  test("files, comment and merge enforce separate read, comment and merge permissions on the pull request", async () => {
+    const head = "e".repeat(40);
+    github.add({ owner: "acme", name: "site" });
+    github.pullRequests.push({
+      ...PULL_REQUEST_7,
+      number: 7,
+      maybeAuthor: Option.some("renovate[bot]"),
+      labels: ["dependencies"],
+      files: [
+        {
+          filename: "package.json",
+          status: "modified",
+          additions: 1,
+          deletions: 1,
+          changes: 2,
+          maybePatch: Option.some("@@ -1 +1 @@"),
+          maybePreviousFilename: Option.none(),
+        },
+      ],
+    });
+
+    // Repository grants grant nothing on pull requests.
+    await allow([
+      { instance: "acme/site", permission: "read" },
+      { instance: "acme/site", permission: "write-source" },
+      { instance: "acme/site", permission: "administer" },
+    ]);
+    expect(await run("pullRequests:files", { connection, caller: JOB, id: "acme/site/7" })).toMatchObject({ status: "refused" });
+    expect(await run("pullRequests:comment", { connection, caller: JOB, id: "acme/site/7", body: "note" })).toMatchObject({ status: "refused" });
+    expect(await run("pullRequests:merge", { connection, caller: JOB, id: "acme/site/7", expectedHeadCommit: head })).toMatchObject({ status: "refused" });
+    expect(github.seen).toEqual([]);
+
+    // `write-source` + `read` on the PR allows `files` and `update`, but NEVER `comment` or `merge`.
+    await allow([pullRequestGrant("acme/site/7", "read"), pullRequestGrant("acme/site/7", "write-source")]);
+    expect(await run("pullRequests:files", { connection, caller: JOB, id: "acme/site/7" })).toMatchObject({
+      status: "found",
+      headCommit: head,
+      files: [{ path: "package.json", status: "modified" }],
+    });
+    github.seen = [];
+    expect(await run("pullRequests:comment", { connection, caller: JOB, id: "acme/site/7", body: "note" })).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining('no grant of "comment"'),
+    });
+    expect(await run("pullRequests:merge", { connection, caller: JOB, id: "acme/site/7", expectedHeadCommit: head })).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining('no grant of "merge"'),
+    });
+    expect(github.seen).toEqual([]);
+
+    // `comment` allows commenting on #7 only, and never `merge` or `update`.
+    await allow([pullRequestGrant("acme/site/7", "comment")]);
+    expect(await run("pullRequests:comment", { connection, caller: JOB, id: "acme/site/7", body: "Escalating to Alex" })).toEqual({
+      status: "commented",
+      commentId: "7001",
+      url: "https://github.com/acme/site/pull/7#issuecomment-7001",
+    });
+    github.seen = [];
+    expect(await run("pullRequests:comment", { connection, caller: JOB, id: "acme/site/8", body: "Other PR" })).toMatchObject({ status: "refused" });
+    expect(await run("pullRequests:merge", { connection, caller: JOB, id: "acme/site/7", expectedHeadCommit: head })).toMatchObject({ status: "refused" });
+    expect(github.seen).toEqual([]);
+
+    // `merge` allows merging #7 only (with head-SHA check and policy refusals).
+    await allow([pullRequestGrant("acme/site/7", "merge")]);
+    expect(await run("pullRequests:merge", { connection, caller: JOB, id: "acme/site/8", expectedHeadCommit: head })).toMatchObject({ status: "refused" });
+    expect(github.seen).toEqual([]);
+    expect(await run("pullRequests:merge", { connection, caller: JOB, id: "acme/site/7", expectedHeadCommit: "a".repeat(40) })).toMatchObject({
+      status: "conflict",
+    });
+    expect(await run("pullRequests:merge", { connection, caller: JOB, id: "acme/site/7", expectedHeadCommit: head, method: "squash" })).toEqual({
+      status: "merged",
+      commit: MERGE_COMMIT,
+    });
   });
 });
 

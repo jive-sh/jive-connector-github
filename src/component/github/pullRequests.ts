@@ -4,14 +4,20 @@ import type { gitHost } from "jive-resource-provider-git-host";
 import { decoded, isMissing, reasonOf, succeeded, unexpected } from "./answers";
 import { gitHubFailure, type GitHubFailure } from "./failure";
 import { GitHubHttp, type GitHubToken } from "./http/interface";
-import { isArchiveRef, isOrganizationName, isRepositoryName, repositoryId, type RepositoryName } from "./names";
-import { pages } from "./pages";
+import { hasControlCharacter, isArchiveRef, isObjectId, isOrganizationName, isRepositoryName, repositoryId, type RepositoryName } from "./names";
+import { pages, PER_PAGE } from "./pages";
 
 const NUMBER = /^[1-9][0-9]{0,9}$/;
+/** GitHub caps GET /pulls/{pull_number}/files at 3,000 files (30 pages of 100). */
+const MOST_PULL_REQUEST_FILES = 3000;
+const MOST_FILE_PAGES = 30;
+/** GitHub caps issue and pull request comment bodies at 65,536 characters. */
+const LONGEST_COMMENT = 65_536;
+const LONGEST_COMMIT_TITLE = 256;
 
 /**
  * A pull request as GitHub sends it. `head.repo` is null once the repository its branch was in is deleted, and names
- * another repository for a pull request from a fork.
+ * another repository for a pull request from a fork. `user` is null if the author's account was deleted.
  */
 const GitHubPullRequest = Schema.Struct({
   number: Schema.Int.check(Schema.isGreaterThan(0)),
@@ -21,6 +27,9 @@ const GitHubPullRequest = Schema.Struct({
   draft: Schema.Boolean,
   merged_at: Schema.OptionFromNullOr(Schema.String),
   html_url: Schema.String,
+  user: Schema.OptionFromNullOr(Schema.Struct({ login: Schema.String })),
+  labels: Schema.Array(Schema.Struct({ name: Schema.String })),
+  changed_files: Schema.OptionFromOptionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
   head: Schema.Struct({
     ref: Schema.String,
     label: Schema.String,
@@ -36,12 +45,41 @@ type GitHubPullRequest = typeof GitHubPullRequest.Type;
 const One = Schema.fromJsonString(GitHubPullRequest);
 const Many = Schema.fromJsonString(Schema.Array(GitHubPullRequest));
 
+const FileStatus = Schema.Literals(["added", "removed", "modified", "renamed", "copied", "changed", "unchanged"]);
+const GitHubPullRequestFile = Schema.Struct({
+  filename: Schema.String,
+  status: FileStatus,
+  additions: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  deletions: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  changes: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  patch: Schema.OptionFromOptionalNullOr(Schema.String),
+  previous_filename: Schema.OptionFromOptionalNullOr(Schema.String),
+});
+const ManyFiles = Schema.fromJsonString(Schema.Array(GitHubPullRequestFile));
+const GitHubComment = Schema.fromJsonString(Schema.Struct({ id: Schema.Int.check(Schema.isGreaterThan(0)), html_url: Schema.String }));
+const GitHubMerge = Schema.fromJsonString(Schema.Struct({ sha: Schema.String, merged: Schema.Boolean }));
+
 /** What the git-host provider says a pull request is, and what a caller may ask of one. */
 type Provided = typeof gitHost.resourceTypes.pullRequest;
 type PullRequest = Infer<Provided["resource"]>;
+type FilesAnswer = Infer<Provided["operations"]["files"]["returns"]>;
+type CommentAnswer = Infer<Provided["operations"]["comment"]["returns"]>;
+type MergeAnswer = Infer<Provided["operations"]["merge"]["returns"]>;
+type MergeMethod = "merge" | "squash" | "rebase";
 
-/** A description as a caller reads it: null for none. */
-const encodeBody = Schema.encodeSync(Schema.Struct({ body: Schema.OptionFromNullOr(Schema.String) }));
+/** Nullable fields as a caller reads them: null for none. */
+const encodePullRequestNullable = Schema.encodeSync(
+  Schema.Struct({
+    body: Schema.OptionFromNullOr(Schema.String),
+    author: Schema.OptionFromNullOr(Schema.String),
+  }),
+);
+const encodeFileNullable = Schema.encodeSync(
+  Schema.Struct({
+    patch: Schema.OptionFromNullOr(Schema.String),
+    previousPath: Schema.OptionFromNullOr(Schema.String),
+  }),
+);
 
 export interface NamedPullRequest {
   readonly token: GitHubToken;
@@ -82,13 +120,14 @@ const resourceOf = (pullRequest: GitHubPullRequest): PullRequest => {
     repository: repository.name,
     number: pullRequest.number,
     title: pullRequest.title,
-    ...encodeBody({ body: pullRequest.body }),
+    ...encodePullRequestNullable({ body: pullRequest.body, author: Option.map(pullRequest.user, ({ login }) => login) }),
     state: Option.isSome(pullRequest.merged_at) ? "merged" : pullRequest.state,
     draft: pullRequest.draft,
     // A fork's branch is named with its owner, as GitHub's `label` does, so it is never read as this repository's.
     head: isFrom(pullRequest.base.repo.full_name, pullRequest) ? pullRequest.head.ref : pullRequest.head.label,
     headCommit: pullRequest.head.sha,
     base: pullRequest.base.ref,
+    labels: pullRequest.labels.map(({ name }) => name),
     url: pullRequest.html_url,
   };
 };
@@ -259,4 +298,150 @@ export function* remove({ token, id }: NamedPullRequest): Effect.fn.Return<Missi
   const maybePullRequest = yield* read(token, maybeName.value);
   if (Option.isNone(maybePullRequest)) return { status: "missing" };
   return refused(`GitHub never deletes a pull request: close ${maybePullRequest.value.html_url} with pullRequests.update and changes { state: "closed" }`);
+}
+
+/**
+ * Every file changed by the pull request and the head commit it was read at. Verifies the pull request first so a
+ * renamed repository or non-PR issue answers missing, refuses listings truncated by GitHub's 3,000-file cap, and
+ * refuses when files or the head commit change mid-read.
+ */
+export function* files({ token, id }: NamedPullRequest): Effect.fn.Return<FilesAnswer, GitHubFailure, GitHubHttp> {
+  const maybeName = parsePullRequestId(id);
+  if (Option.isNone(maybeName)) return { status: "missing" };
+  const name = maybeName.value;
+  const maybePullRequest = yield* read(token, name);
+  if (Option.isNone(maybePullRequest)) return { status: "missing" };
+  const pullRequest = maybePullRequest.value;
+  const doing = "reading the pull request's files";
+  if (Option.exists(pullRequest.changed_files, (count) => count > MOST_PULL_REQUEST_FILES)) {
+    return yield* gitHubFailure(`${doing}: there are more than ${MOST_PULL_REQUEST_FILES} changed files`);
+  }
+  const changed = gitHubFailure(`${doing}: they changed while they were read, so read them again`);
+  const http = yield* GitHubHttp;
+  const listed: Array<Extract<FilesAnswer, { readonly status: "found" }>["files"][number]> = [];
+  const seenPaths = new Set<string>();
+  let pagesRead = 0;
+  for (let page = 1; page <= MOST_FILE_PAGES + 1; page += 1) {
+    const answer = yield* http.read({
+      token,
+      path: ["repos", name.repository.owner, name.repository.name, "pulls", name.number, "files"],
+      query: { per_page: String(PER_PAGE), page: String(page) },
+    });
+    if (isMissing(answer)) return { status: "missing" };
+    if (!succeeded(answer)) return yield* unexpected({ answer, doing });
+    const batch = yield* decoded({ schema: ManyFiles, answer, doing });
+    pagesRead += 1;
+    for (const file of batch) {
+      if (seenPaths.has(file.filename)) return yield* changed;
+      seenPaths.add(file.filename);
+      listed.push({
+        path: file.filename,
+        status: file.status,
+        additions: file.additions,
+        deletions: file.deletions,
+        changes: file.changes,
+        ...encodeFileNullable({ patch: file.patch, previousPath: file.previous_filename }),
+      });
+    }
+    if (listed.length > MOST_PULL_REQUEST_FILES) {
+      return yield* gitHubFailure(`${doing}: there are more than ${MOST_PULL_REQUEST_FILES} changed files`);
+    }
+    if (batch.length < PER_PAGE) break;
+  }
+  if (pagesRead > 1) {
+    const maybeAfter = yield* read(token, name);
+    if (Option.isNone(maybeAfter)) return { status: "missing" };
+    if (maybeAfter.value.head.sha !== pullRequest.head.sha) return yield* changed;
+  }
+  if (Option.exists(pullRequest.changed_files, (expected) => listed.length !== expected)) return yield* changed;
+  return { status: "found", headCommit: pullRequest.head.sha, files: listed };
+}
+
+/**
+ * Posts a conversation comment on the pull request via GitHub's issue-comments endpoint after verifying the target is
+ * an existing pull request (never commenting on a plain GitHub issue or a renamed repository).
+ */
+export function* comment({ token, id, body }: NamedPullRequest & { readonly body: string }): Effect.fn.Return<CommentAnswer, GitHubFailure, GitHubHttp> {
+  const maybeName = parsePullRequestId(id);
+  if (Option.isNone(maybeName)) return { status: "missing" };
+  if (body.trim() === "") return yield* gitHubFailure("a pull request comment needs a body");
+  if (body.length > LONGEST_COMMENT) return yield* gitHubFailure(`a pull request comment is at most ${LONGEST_COMMENT} characters`);
+  const name = maybeName.value;
+  const maybePullRequest = yield* read(token, name);
+  if (Option.isNone(maybePullRequest)) return { status: "missing" };
+  const http = yield* GitHubHttp;
+  const answer = yield* http.write({
+    token,
+    method: "POST",
+    path: ["repos", name.repository.owner, name.repository.name, "issues", name.number, "comments"],
+    body: { body },
+  });
+  if (isMissing(answer)) return { status: "missing" };
+  if (answer.status === 403 || answer.status === 410 || answer.status === 422) {
+    return yield* gitHubFailure(`GitHub refused to comment on the pull request: ${reasonOf(answer)}`);
+  }
+  if (!succeeded(answer)) return yield* unexpected({ answer, doing: "commenting on the pull request" });
+  const created = yield* decoded({ schema: GitHubComment, answer, doing: "commenting on the pull request" });
+  return { status: "commented", commentId: String(created.id), url: created.html_url };
+}
+
+export interface PullRequestMerge extends NamedPullRequest {
+  readonly expectedHeadCommit: string;
+  readonly maybeMethod: Option.Option<MergeMethod>;
+  readonly maybeCommitTitle: Option.Option<string>;
+  readonly maybeCommitMessage: Option.Option<string>;
+}
+
+/**
+ * Merges the pull request under repository policy only while its head is still `expectedHeadCommit`. Checks the pull
+ * request state and head SHA before sending `PUT .../merge` with `sha: expectedHeadCommit`, and maps GitHub's merge
+ * refusals (409 head mismatch/conflict, 405/422 branch protection, required checks, merge conflicts, draft/closed, or
+ * disallowed merge method) into explicit typed answers.
+ */
+export function* merge({
+  token,
+  id,
+  expectedHeadCommit,
+  maybeMethod,
+  maybeCommitTitle,
+  maybeCommitMessage,
+}: PullRequestMerge): Effect.fn.Return<MergeAnswer, GitHubFailure, GitHubHttp> {
+  const maybeName = parsePullRequestId(id);
+  if (Option.isNone(maybeName)) return { status: "missing" };
+  if (!isObjectId(expectedHeadCommit)) return yield* gitHubFailure("expectedHeadCommit must be a 40-character lowercase commit SHA");
+  if (Option.exists(maybeCommitTitle, (title) => title.trim() === "" || title.length > LONGEST_COMMIT_TITLE || hasControlCharacter(title))) {
+    return yield* gitHubFailure(`commitTitle must be a single non-empty line of at most ${LONGEST_COMMIT_TITLE} characters`);
+  }
+  const name = maybeName.value;
+  const maybePullRequest = yield* read(token, name);
+  if (Option.isNone(maybePullRequest)) return { status: "missing" };
+  const pullRequest = maybePullRequest.value;
+  if (Option.isSome(pullRequest.merged_at)) return { status: "notMergeable", reason: "The pull request is already merged" };
+  if (pullRequest.state !== "open") return { status: "notMergeable", reason: "The pull request is closed" };
+  if (pullRequest.draft) return { status: "notMergeable", reason: "The pull request is still a draft" };
+  if (pullRequest.head.sha !== expectedHeadCommit) {
+    return { status: "conflict", reason: `The pull request head commit is ${pullRequest.head.sha}, not the expected ${expectedHeadCommit}` };
+  }
+  const http = yield* GitHubHttp;
+  const answer = yield* http.write({
+    token,
+    method: "PUT",
+    path: ["repos", name.repository.owner, name.repository.name, "pulls", name.number, "merge"],
+    body: {
+      sha: expectedHeadCommit,
+      ...Record.getSomes({
+        merge_method: maybeMethod,
+        commit_title: maybeCommitTitle,
+        commit_message: maybeCommitMessage,
+      }),
+    },
+  });
+  if (isMissing(answer)) return { status: "missing" };
+  if (answer.status === 409) return { status: "conflict", reason: reasonOf(answer) };
+  if (answer.status === 405 || answer.status === 422) return { status: "notMergeable", reason: reasonOf(answer) };
+  if (answer.status === 403) return yield* gitHubFailure(`GitHub refused to merge the pull request: ${reasonOf(answer)}`);
+  if (!succeeded(answer)) return yield* unexpected({ answer, doing: "merging the pull request" });
+  const result = yield* decoded({ schema: GitHubMerge, answer, doing: "merging the pull request" });
+  if (!result.merged || !isObjectId(result.sha)) return yield* gitHubFailure("GitHub did not return a valid merge commit SHA");
+  return { status: "merged", commit: result.sha };
 }

@@ -377,12 +377,12 @@ describe("a repository's changes", () => {
 });
 
 describe("a pull request GitHub sends with nulls", () => {
-  const read = (head: string, merged: string) => {
+  const prJson = (head: string, merged: string, user = "null") => {
     const base = '{"ref":"main","repo":{"full_name":"acme/site","name":"site","owner":{"login":"acme"}}}';
-    answer = () =>
-      ok(
-        `{"number":1,"state":"closed","title":"t","body":null,"draft":false,"merged_at":${merged},"html_url":"u","head":{"ref":"x","label":"gone:x","sha":"s","repo":${head}},"base":${base}}`,
-      );
+    return `{"number":1,"state":"closed","title":"t","body":null,"draft":false,"merged_at":${merged},"html_url":"u","user":${user},"labels":[],"head":{"ref":"x","label":"gone:x","sha":"s","repo":${head}},"base":${base}}`;
+  };
+  const read = (head: string, merged: string, user = "null") => {
+    answer = () => ok(prJson(head, merged, user));
     return outcome(system.resources.pullRequest.get({ ...call(), id: "acme/site/1" }));
   };
   const resource = {
@@ -394,19 +394,35 @@ describe("a pull request GitHub sends with nulls", () => {
     draft: false,
     headCommit: "s",
     base: "main",
+    labels: [],
     url: "u",
   };
 
   test("whose branch's repository is gone names the branch by its label", async () => {
     expect(await read("null", "null")).toMatchObject({ status: "found", resource: { ...resource, state: "closed", head: "gone:x" } });
-    expect(await read('{"full_name":"Acme/Site"}', '"2026-12-14T10:00:00Z"')).toMatchObject({
+    expect(await read('{"full_name":"Acme/Site"}', '"2026-12-14T10:00:00Z"', '{"login":"renovate[bot]"}')).toMatchObject({
       status: "found",
-      resource: { ...resource, state: "merged", head: "x" },
+      resource: { ...resource, state: "merged", head: "x", author: "renovate[bot]" },
     });
   });
 
-  test("is answered with a null body", async () => {
-    expect(JSON.stringify(await read("null", "null"))).toContain('"body":null');
+  test("is answered with a null body and null author when GitHub sends null", async () => {
+    const text = JSON.stringify(await read("null", "null"));
+    expect(text).toContain('"body":null');
+    expect(text).toContain('"author":null');
+  });
+
+  test("answers pull request files with null patch and previousPath when GitHub omits them or sends null", async () => {
+    answer = ({ path }) =>
+      path.endsWith("/files")
+        ? ok(
+            '[{"filename":"a.bin","status":"added","additions":0,"deletions":0,"changes":0},{"filename":"b.ts","status":"renamed","additions":1,"deletions":1,"changes":2,"patch":null,"previous_filename":"old.ts"}]',
+          )
+        : ok(prJson('{"full_name":"acme/site"}', "null"));
+    const text = JSON.stringify(await outcome(system.resources.pullRequest.files({ ...call(), id: "acme/site/1" })));
+    expect(text).toBe(
+      '{"status":"found","headCommit":"s","files":[{"path":"a.bin","status":"added","additions":0,"deletions":0,"changes":0,"patch":null,"previousPath":null},{"path":"b.ts","status":"renamed","additions":1,"deletions":1,"changes":2,"patch":null,"previousPath":"old.ts"}]}',
+    );
   });
 });
 

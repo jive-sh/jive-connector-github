@@ -5,7 +5,7 @@ import { EVERY_RESOURCE_TYPE, resourceTypesCoveredBy } from "../src/component/gi
 import { mayReceiveToken } from "../src/component/github/http/impl";
 import { scopesOf } from "../src/component/github/signIn";
 import { gitHubSystem, NO_NARROWER_CREDENTIAL } from "../src/component/github/system";
-import { CHECK_RUN, CODE, FakeGitHub, PULL_REQUEST, REDIRECT, VERIFIER, type FakeCheckRun, type FakePullRequest } from "./fake-github";
+import { CHECK_RUN, CODE, FakeGitHub, MERGE_COMMIT, PULL_REQUEST, REDIRECT, VERIFIER, type FakeCheckRun, type FakePullRequest } from "./fake-github";
 
 let github: FakeGitHub;
 let system: ReturnType<typeof gitHubSystem>;
@@ -794,6 +794,8 @@ describe("pullRequests", () => {
         head: "fix-links",
         headCommit: "e".repeat(40),
         base: "main",
+        author: "Person",
+        labels: [],
         url: "https://github.com/acme/site/pull/1",
       },
     });
@@ -935,6 +937,244 @@ describe("pullRequests", () => {
 
   test("a pinned grant is refused before GitHub is asked", async () => {
     expect(await failure(pullRequests().get({ token, maybeImmutableIds: Option.some(["1000"]), id: "acme/site/1" }))).toContain("immutable ID grant");
+    expect(await failure(pullRequests().files({ token, maybeImmutableIds: Option.some(["1000"]), id: "acme/site/1" }))).toContain("immutable ID grant");
+    expect(await failure(pullRequests().comment({ token, maybeImmutableIds: Option.some(["1000"]), id: "acme/site/1", body: "hi" }))).toContain(
+      "immutable ID grant",
+    );
+    expect(
+      await failure(pullRequests().merge({ token, maybeImmutableIds: Option.some(["1000"]), id: "acme/site/1", expectedHeadCommit: "e".repeat(40) })),
+    ).toContain("immutable ID grant");
     expect(github.seen).toEqual([]);
+  });
+
+  test("get and list expose author and labels (e.g. Renovate PRs), with null when author is absent", async () => {
+    open((plain) => ({ ...plain, maybeAuthor: Option.some("renovate[bot]"), labels: ["dependencies", "automerge"] }));
+    open((plain) => ({ ...plain, maybeAuthor: Option.none(), labels: [] }));
+    expect(await ask(pullRequests().get({ token, maybeImmutableIds, id: "acme/site/1" }))).toMatchObject({
+      status: "found",
+      resource: { author: "renovate[bot]", labels: ["dependencies", "automerge"] },
+    });
+    const listed = await ask(pullRequests().list({ token, maybeImmutableIds, parent: { organization: "acme", repository: "site" } }));
+    expect(listed.map((one) => ({ id: one.id, maybeAuthor: Option.fromNullOr(one.author), labels: one.labels }))).toEqual([
+      { id: "acme/site/1", maybeAuthor: Option.some("renovate[bot]"), labels: ["dependencies", "automerge"] },
+      { id: "acme/site/2", maybeAuthor: Option.none(), labels: [] },
+    ]);
+  });
+
+  test("files reads every page of changed files with headCommit, patch and previousPath", async () => {
+    const extraFiles = Array.from({ length: 101 }, (_, index) => ({
+      filename: `src/file-${index}.ts`,
+      status: "modified" as const,
+      additions: 1,
+      deletions: 0,
+      changes: 1,
+      maybePatch: Option.some(`@@ -1 +1 @@\n+// ${index}`),
+      maybePreviousFilename: Option.none<string>(),
+    }));
+    open((plain) => ({
+      ...plain,
+      files: [
+        {
+          filename: "package.json",
+          status: "modified",
+          additions: 1,
+          deletions: 1,
+          changes: 2,
+          maybePatch: Option.some('@@ -1 +1 @@\n-"effect": "4.1.0"\n+"effect": "4.2.0"'),
+          maybePreviousFilename: Option.none(),
+        },
+        {
+          filename: "docs/new.md",
+          status: "renamed",
+          additions: 0,
+          deletions: 0,
+          changes: 0,
+          maybePatch: Option.none(),
+          maybePreviousFilename: Option.some("docs/old.md"),
+        },
+        ...extraFiles,
+      ],
+    }));
+    const answer = await ask(pullRequests().files({ token, maybeImmutableIds, id: "acme/site/1" }));
+    if (answer.status !== "found") throw new Error(JSON.stringify(answer));
+    expect(answer.headCommit).toBe("e".repeat(40));
+    expect(answer.files).toHaveLength(103);
+    expect(answer.files.slice(0, 2)).toEqual([
+      {
+        path: "package.json",
+        status: "modified",
+        additions: 1,
+        deletions: 1,
+        changes: 2,
+        patch: '@@ -1 +1 @@\n-"effect": "4.1.0"\n+"effect": "4.2.0"',
+        previousPath: JSON.parse("null"),
+      },
+      {
+        path: "docs/new.md",
+        status: "renamed",
+        additions: 0,
+        deletions: 0,
+        changes: 0,
+        patch: JSON.parse("null"),
+        previousPath: "docs/old.md",
+      },
+    ]);
+  });
+
+  test("files refuses >3000 files, mid-read head drift, and count mismatch; answers missing for renamed/absent PR", async () => {
+    open((plain) => ({ ...plain, maybeChangedFiles: Option.some(3001) }));
+    expect(await failure(pullRequests().files({ token, maybeImmutableIds, id: "acme/site/1" }))).toContain("more than 3000");
+
+    open((plain) => ({
+      ...plain,
+      files: Array.from({ length: 105 }, (_, index) => ({
+        filename: `f${index}.ts`,
+        status: "added",
+        additions: 1,
+        deletions: 0,
+        changes: 1,
+        maybePatch: Option.none(),
+        maybePreviousFilename: Option.none(),
+      })),
+    }));
+    github.afterFirstPullRequestFilesPage = (pr) => {
+      pr.headSha = "d".repeat(40);
+    };
+    expect(await failure(pullRequests().files({ token, maybeImmutableIds, id: "acme/site/2" }))).toContain("changed while they were read");
+
+    github.renamed.set("acme/old", "acme/site");
+    expect(await ask(pullRequests().files({ token, maybeImmutableIds, id: "acme/old/1" }))).toEqual({ status: "missing" });
+    expect(await ask(pullRequests().files({ token, maybeImmutableIds, id: "acme/site/99" }))).toEqual({ status: "missing" });
+  });
+
+  test("comment posts on an existing pull request, refuses blank/oversized bodies, and never comments on a plain issue", async () => {
+    open();
+    github.issues.push({ owner: "acme", name: "site", number: 5 });
+    expect(await ask(pullRequests().comment({ token, maybeImmutableIds, id: "acme/site/1", body: "Escalating to Alex: peer dep conflict" }))).toEqual({
+      status: "commented",
+      commentId: "7001",
+      url: "https://github.com/acme/site/pull/1#issuecomment-7001",
+    });
+    expect(github.pullRequestComments).toEqual([{ id: 7001, owner: "acme", name: "site", number: 1, body: "Escalating to Alex: peer dep conflict" }]);
+
+    // Plain GitHub issue #5 is not a PR -> missing, and zero POSTs sent.
+    github.seen = [];
+    expect(await ask(pullRequests().comment({ token, maybeImmutableIds, id: "acme/site/5", body: "Should not post" }))).toEqual({ status: "missing" });
+    expect(github.requests("POST")).toEqual([]);
+
+    // Blank or oversized comment is refused before calling GitHub.
+    github.seen = [];
+    expect(await failure(pullRequests().comment({ token, maybeImmutableIds, id: "acme/site/1", body: "   " }))).toContain("needs a body");
+    expect(await failure(pullRequests().comment({ token, maybeImmutableIds, id: "acme/site/1", body: "x".repeat(65_537) }))).toContain("at most 65536");
+    expect(github.seen).toEqual([]);
+
+    // GitHub 403/410/422 refusal (e.g. locked conversation).
+    github.maybeCommentRefusal = Option.some({ status: 403, message: "Conversation is locked" });
+    expect(await failure(pullRequests().comment({ token, maybeImmutableIds, id: "acme/site/1", body: "Note" }))).toContain("Conversation is locked");
+  });
+
+  test("merge merges with expectedHeadCommit and optional method/title/message", async () => {
+    open();
+    const head = "e".repeat(40);
+    expect(
+      await ask(
+        pullRequests().merge({
+          token,
+          maybeImmutableIds,
+          id: "acme/site/1",
+          expectedHeadCommit: head,
+          method: "squash",
+          commitTitle: "Bump effect to 4.2.0 (#1)",
+          commitMessage: "Verified by CI.",
+        }),
+      ),
+    ).toEqual({ status: "merged", commit: MERGE_COMMIT });
+    expect(github.requests("PUT")).toEqual(["/repos/acme/site/pulls/1/merge"]);
+    expect(github.bodies("PUT")).toEqual([{ sha: head, merge_method: "squash", commit_title: "Bump effect to 4.2.0 (#1)", commit_message: "Verified by CI." }]);
+  });
+
+  test("merge rejects invalid expectedHeadCommit or commitTitle before calling GitHub", async () => {
+    open();
+    for (const bad of [
+      { expectedHeadCommit: "short" },
+      { expectedHeadCommit: "E".repeat(40) },
+      { expectedHeadCommit: "e".repeat(40), commitTitle: "   " },
+      { expectedHeadCommit: "e".repeat(40), commitTitle: "line1\nline2" },
+    ]) {
+      expect(await failure(pullRequests().merge({ token, maybeImmutableIds, id: "acme/site/1", ...bad }))).toBeTruthy();
+    }
+    expect(github.seen).toEqual([]);
+  });
+
+  test("merge maps head SHA mismatch, concurrent 409, and 405/422/state refusals into explicit typed answers", async () => {
+    const head = "e".repeat(40);
+    const otherHead = "a".repeat(40);
+    open();
+    // Pre-check head mismatch -> conflict without sending PUT.
+    expect(await ask(pullRequests().merge({ token, maybeImmutableIds, id: "acme/site/1", expectedHeadCommit: otherHead }))).toMatchObject({
+      status: "conflict",
+      reason: expect.stringContaining(head),
+    });
+    expect(github.requests("PUT")).toEqual([]);
+
+    // Concurrent push between GET and PUT -> HTTP 409 -> conflict.
+    github.changePullRequestHeadBeforeMerge = true;
+    expect(await ask(pullRequests().merge({ token, maybeImmutableIds, id: "acme/site/1", expectedHeadCommit: head }))).toEqual({
+      status: "conflict",
+      reason: "Head branch was modified. Review and try the merge again.",
+    });
+    github.changePullRequestHeadBeforeMerge = false;
+    for (const pr of github.pullRequests) pr.headSha = head;
+
+    // HTTP 405 (branch protection / required checks / merge conflict / disallowed method) & HTTP 422 -> notMergeable.
+    for (const refusal of [
+      { status: 405, message: 'Required status check "ci" is expected.' },
+      { status: 405, message: "Merge commits are not allowed on this repository." },
+      { status: 422, message: "Repository rule violations found" },
+    ]) {
+      github.maybeMergeRefusal = Option.some(refusal);
+      expect(await ask(pullRequests().merge({ token, maybeImmutableIds, id: "acme/site/1", expectedHeadCommit: head }))).toEqual({
+        status: "notMergeable",
+        reason: refusal.message,
+      });
+    }
+
+    // HTTP 403 -> refused (SystemFailure).
+    github.maybeMergeRefusal = Option.some({ status: 403, message: "Resource not accessible by integration" });
+    expect(await failure(pullRequests().merge({ token, maybeImmutableIds, id: "acme/site/1", expectedHeadCommit: head }))).toContain(
+      "Resource not accessible by integration",
+    );
+    github.maybeMergeRefusal = Option.none();
+
+    // Pre-check draft, closed, merged -> notMergeable without sending PUT.
+    open((plain) => ({ ...plain, draft: true }));
+    open((plain) => ({ ...plain, state: "closed", merged: false }));
+    open((plain) => ({ ...plain, state: "closed", merged: true }));
+    github.seen = [];
+    expect(await ask(pullRequests().merge({ token, maybeImmutableIds, id: "acme/site/2", expectedHeadCommit: head }))).toMatchObject({
+      status: "notMergeable",
+      reason: expect.stringContaining("draft"),
+    });
+    expect(await ask(pullRequests().merge({ token, maybeImmutableIds, id: "acme/site/3", expectedHeadCommit: head }))).toMatchObject({
+      status: "notMergeable",
+      reason: expect.stringContaining("closed"),
+    });
+    expect(await ask(pullRequests().merge({ token, maybeImmutableIds, id: "acme/site/4", expectedHeadCommit: head }))).toMatchObject({
+      status: "notMergeable",
+      reason: expect.stringContaining("already merged"),
+    });
+    expect(github.requests("PUT")).toEqual([]);
+
+    // Malformed 200 (merged: false or bad SHA) -> fail closed.
+    github.maybeMergeReply = Option.some({ sha: MERGE_COMMIT, merged: false });
+    expect(await failure(pullRequests().merge({ token, maybeImmutableIds, id: "acme/site/1", expectedHeadCommit: head }))).toContain("valid merge commit SHA");
+    github.maybeMergeReply = Option.some({ sha: "not-a-sha", merged: true });
+    expect(await failure(pullRequests().merge({ token, maybeImmutableIds, id: "acme/site/1", expectedHeadCommit: head }))).toContain("valid merge commit SHA");
+
+    // Missing PR or renamed repo -> missing.
+    github.maybeMergeReply = Option.none();
+    github.renamed.set("acme/old", "acme/site");
+    expect(await ask(pullRequests().merge({ token, maybeImmutableIds, id: "acme/old/1", expectedHeadCommit: head }))).toEqual({ status: "missing" });
+    expect(await ask(pullRequests().merge({ token, maybeImmutableIds, id: "acme/site/99", expectedHeadCommit: head }))).toEqual({ status: "missing" });
   });
 });

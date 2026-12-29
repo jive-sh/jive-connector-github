@@ -18,7 +18,7 @@ export interface ApiRead extends ApiCall {
 }
 
 export interface ApiWrite extends ApiCall {
-  readonly method: "POST" | "PATCH";
+  readonly method: "POST" | "PATCH" | "PUT";
   readonly body: Readonly<Record<string, unknown>>;
 }
 

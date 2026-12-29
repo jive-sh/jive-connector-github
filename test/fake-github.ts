@@ -82,6 +82,17 @@ export const CHECK_RUN: FakeCheckRun = {
   maybeHeadSha: Option.none(),
 };
 
+/** A file changed by a pull request, as a test sets it. */
+export interface FakePullRequestFile {
+  readonly filename: string;
+  readonly status: "added" | "removed" | "modified" | "renamed" | "copied" | "changed" | "unchanged";
+  readonly additions: number;
+  readonly deletions: number;
+  readonly changes: number;
+  readonly maybePatch: Option.Option<string>;
+  readonly maybePreviousFilename: Option.Option<string>;
+}
+
 /** A pull request as a test sets it. The head can belong to a different owner's fork or a fork of the same owner. */
 export interface FakePullRequest {
   readonly number: number;
@@ -93,10 +104,16 @@ export interface FakePullRequest {
   maybeBody: Option.Option<string>;
   readonly draft: boolean;
   readonly head: string;
+  headSha: string;
   /** None for a branch of the repository itself. */
   readonly maybeHeadOwner: Option.Option<string>;
   readonly maybeHeadRepository: Option.Option<string>;
   readonly base: string;
+  readonly maybeAuthor: Option.Option<string>;
+  readonly labels: ReadonlyArray<string>;
+  files: Array<FakePullRequestFile>;
+  /** Overrides `changed_files` in single-PR reads when set, to test truncation or drift. */
+  readonly maybeChangedFiles: Option.Option<number>;
 }
 
 /** An open pull request of acme/site, which a test spreads before what differs. */
@@ -110,10 +127,17 @@ export const PULL_REQUEST: FakePullRequest = {
   maybeBody: Option.none(),
   draft: false,
   head: "fix-links",
+  headSha: "e".repeat(40),
   maybeHeadOwner: Option.none(),
   maybeHeadRepository: Option.none(),
   base: "main",
+  maybeAuthor: Option.some("Person"),
+  labels: [],
+  files: [],
+  maybeChangedFiles: Option.none(),
 };
+
+export const MERGE_COMMIT = "9".repeat(40);
 
 export interface Seen {
   readonly method: string;
@@ -154,6 +178,13 @@ const ChangedPullRequest = Schema.Struct({
   title: Schema.OptionFromOptionalKey(Schema.String),
   body: Schema.OptionFromOptionalKey(Schema.String),
   state: Schema.OptionFromOptionalKey(Schema.Literals(["open", "closed"])),
+});
+const NewComment = Schema.Struct({ body: Schema.String });
+const MergePullRequest = Schema.Struct({
+  sha: Schema.OptionFromOptionalKey(Schema.String),
+  merge_method: Schema.OptionFromOptionalKey(Schema.Literals(["merge", "squash", "rebase"])),
+  commit_title: Schema.OptionFromOptionalKey(Schema.String),
+  commit_message: Schema.OptionFromOptionalKey(Schema.String),
 });
 const Dispatch = Schema.Struct({ return_run_details: Schema.Boolean });
 const Ended = Schema.Struct({ access_token: Schema.String });
@@ -244,6 +275,14 @@ export class FakeGitHub {
   pullRequestRace = false;
   /** The pull request GitHub answers a write with. */
   pullRequestWriteReply: (written: FakePullRequest) => FakePullRequest = (written) => written;
+  /** Plain GitHub issues (not pull requests), so tests verify pullRequests.comment ignores them. */
+  issues: Array<{ readonly owner: string; readonly name: string; readonly number: number }> = [];
+  pullRequestComments: Array<{ readonly id: number; readonly owner: string; readonly name: string; readonly number: number; readonly body: string }> = [];
+  maybeCommentRefusal: Option.Option<{ readonly status: number; readonly message: string }> = Option.none();
+  maybeMergeRefusal: Option.Option<{ readonly status: number; readonly message: string }> = Option.none();
+  maybeMergeReply: Option.Option<{ readonly sha: string; readonly merged: boolean }> = Option.none();
+  changePullRequestHeadBeforeMerge = false;
+  afterFirstPullRequestFilesPage: (pullRequest: FakePullRequest) => void = () => {};
   /** Every repository's blobs, trees and commits together, each by its own SHA-1 as git names it (a commit's is `COMMIT`). */
   readonly blobs = new Map<string, Uint8Array>();
   readonly trees = new Map<string, ReadonlyArray<{ readonly path: string; readonly sha: string }>>();
@@ -573,6 +612,9 @@ export class FakeGitHub {
       return bodyOf(Dispatch, body).return_run_details ? json({ workflow_run_id: 321 }) : empty(204);
     }
     if (path.is(0, "pulls")) return this.pulls(method, repository, path, body, query);
+    if (path.is(0, "issues") && path.is(2, "comments") && path.count === 3 && method === "POST") {
+      return this.issueComment(repository, path.at(1), body);
+    }
     if (path.is(0, "commits") && path.is(2, "check-runs")) return this.checkRunPage(repository, path.at(1), query);
     if (path.is(0, "commits")) return path.is(1, this.sourceHead) ? json({ sha: this.sourceHead }) : json({ message: "Not Found" }, 404);
     if (path.is(0, "tarball")) return empty(302, { location: this.archiveLocation(repository.owner, repository.name, path.at(1)) });
@@ -671,7 +713,7 @@ export class FakeGitHub {
     return notFound();
   }
 
-  private pullJson(pullRequest: FakePullRequest, repository: FakeRepository) {
+  private pullJson(pullRequest: FakePullRequest, repository: FakeRepository, includeSingleDetails: boolean) {
     const headOwner = Option.getOrElse(pullRequest.maybeHeadOwner, () => repository.owner);
     const headRepository = Option.getOrElse(pullRequest.maybeHeadRepository, () => repository.name);
     return {
@@ -684,13 +726,35 @@ export class FakeGitHub {
       merged_at: pullRequest.merged ? Option.some("2026-12-14T10:00:00Z") : Option.none(),
       locked: false,
       html_url: `https://github.com/${repository.owner}/${repository.name}/pull/${pullRequest.number}`,
-      user: { login: "Person", id: 42 },
-      head: { label: `${headOwner}:${pullRequest.head}`, ref: pullRequest.head, sha: "e".repeat(40), repo: { full_name: `${headOwner}/${headRepository}` } },
+      user: Option.map(pullRequest.maybeAuthor, (login) => ({ login, id: 42 })),
+      labels: pullRequest.labels.map((name, index) => ({ id: index + 1, name })),
+      ...(includeSingleDetails ? { changed_files: Option.getOrElse(pullRequest.maybeChangedFiles, () => pullRequest.files.length) } : {}),
+      head: {
+        label: `${headOwner}:${pullRequest.head}`,
+        ref: pullRequest.head,
+        sha: pullRequest.headSha,
+        repo: { full_name: `${headOwner}/${headRepository}` },
+      },
       base: { label: `${repository.owner}:${pullRequest.base}`, ref: pullRequest.base, sha: "f".repeat(40), repo: this.json(repository) },
     };
   }
 
-  /** GitHub's pulls endpoints: list with `state`, `head` (`owner:branch`) and `base`, open, read and change one. */
+  private issueComment(repository: FakeRepository, numberText: string, body: string): Response {
+    if (Option.isSome(this.maybeCommentRefusal)) {
+      return json({ message: this.maybeCommentRefusal.value.message }, this.maybeCommentRefusal.value.status);
+    }
+    const exists =
+      this.pullRequests.some((one) => one.owner === repository.owner && one.name === repository.name && String(one.number) === numberText) ||
+      this.issues.some((one) => one.owner === repository.owner && one.name === repository.name && String(one.number) === numberText);
+    if (!exists) return notFound();
+    const { body: text } = bodyOf(NewComment, body);
+    const id = 7000 + this.pullRequestComments.length + 1;
+    const number = Number(numberText);
+    this.pullRequestComments.push({ id, owner: repository.owner, name: repository.name, number, body: text });
+    return json({ id, body: text, html_url: `https://github.com/${repository.owner}/${repository.name}/pull/${number}#issuecomment-${id}` }, 201);
+  }
+
+  /** GitHub's pulls endpoints: list with `state`, `head` (`owner:branch`) and `base`, open, read, change, files and merge. */
   private pulls(method: string, repository: FakeRepository, path: Segments, body: string, query: URLSearchParams): Response {
     const own = this.pullRequests.filter((one) => one.owner === repository.owner && one.name === repository.name);
     const headOwnerOf = (one: FakePullRequest) => Option.getOrElse(one.maybeHeadOwner, () => one.owner);
@@ -706,7 +770,7 @@ export class FakeGitHub {
           asks("head", (head) => `${headOwnerOf(one)}:${one.head}`.toLowerCase() === head.toLowerCase()) &&
           asks("base", (base) => one.base === base),
       );
-      return json(pageOf(listed, query).map((one) => this.pullJson(one, repository)));
+      return json(pageOf(listed, query).map((one) => this.pullJson(one, repository, false)));
     }
     if (path.count === 1 && method === "POST") {
       const { title, body: text, head, base, draft } = bodyOf(NewPullRequest, body);
@@ -736,17 +800,53 @@ export class FakeGitHub {
       };
       this.pullRequests.push(added);
       if (this.pullRequestRace) return invalid(`A pull request already exists for ${repository.owner}:${head}.`);
-      return json(this.pullJson(this.pullRequestWriteReply(added), repository), 201);
+      return json(this.pullJson(this.pullRequestWriteReply(added), repository, true), 201);
     }
     const maybePullRequest = Arr.findFirst(own, (one) => path.is(1, String(one.number)));
-    if (Option.isNone(maybePullRequest) || path.count !== 2) return notFound();
+    if (Option.isNone(maybePullRequest)) return notFound();
     const pullRequest = maybePullRequest.value;
-    if (method !== "PATCH") return json(this.pullJson(pullRequest, repository));
+    if (path.count === 3 && path.is(2, "files") && method === "GET") {
+      const answer = json(
+        pageOf(pullRequest.files, query).map((file) => ({
+          filename: file.filename,
+          status: file.status,
+          additions: file.additions,
+          deletions: file.deletions,
+          changes: file.changes,
+          ...Record.getSomes({ patch: file.maybePatch, previous_filename: file.maybePreviousFilename }),
+        })),
+      );
+      if (query.has("page", "1")) this.afterFirstPullRequestFilesPage(pullRequest);
+      return answer;
+    }
+    if (path.count === 3 && path.is(2, "merge") && method === "PUT") {
+      const asked = bodyOf(MergePullRequest, body);
+      if (Option.isSome(this.maybeMergeRefusal)) {
+        return json({ message: this.maybeMergeRefusal.value.message }, this.maybeMergeRefusal.value.status);
+      }
+      if (this.changePullRequestHeadBeforeMerge) {
+        pullRequest.headSha = "d".repeat(40);
+      }
+      if (Option.exists(asked.sha, (sha) => sha !== pullRequest.headSha)) {
+        return json({ message: "Head branch was modified. Review and try the merge again." }, 409);
+      }
+      if (pullRequest.merged || pullRequest.state !== "open" || pullRequest.draft) {
+        return json({ message: "Pull Request is not mergeable" }, 405);
+      }
+      if (Option.isSome(this.maybeMergeReply)) {
+        return json({ ...this.maybeMergeReply.value, message: "Pull Request merge result" }, 200);
+      }
+      pullRequest.state = "closed";
+      pullRequest.merged = true;
+      return json({ sha: MERGE_COMMIT, merged: true, message: "Pull Request successfully merged" }, 200);
+    }
+    if (path.count !== 2) return notFound();
+    if (method !== "PATCH") return json(this.pullJson(pullRequest, repository, true));
     const changes = bodyOf(ChangedPullRequest, body);
     if (Option.contains(changes.state, "open") && pullRequest.merged) return invalid("state cannot be changed. The pull request cannot be reopened.");
     Object.assign(pullRequest, Record.getSomes({ title: changes.title, state: changes.state }));
     if (Option.isSome(changes.body)) pullRequest.maybeBody = changes.body;
-    return json(this.pullJson(this.pullRequestWriteReply(pullRequest), repository));
+    return json(this.pullJson(this.pullRequestWriteReply(pullRequest), repository, true));
   }
 
   /** One page of a ref's check runs, each in the shape of a run GitHub listed for jive-sh/jive-connector-github. */
