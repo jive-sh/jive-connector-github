@@ -143,7 +143,15 @@ describe("the sign-in", () => {
 
   test("a job gets no credential, a site's publish included, and GitHub isn't asked", async () => {
     github.add({ owner: "acme", name: "site" });
-    expect(await ask(system.issue())).toEqual({ status: "refused", reason: NO_NARROWER_CREDENTIAL });
+    expect(
+      await ask(
+        system.issue({
+          token,
+          maybeImmutableIds,
+          grant: { resourceType: "site", instance: "acme/site", permission: "publish" },
+        }),
+      ),
+    ).toEqual({ status: "refused", reason: NO_NARROWER_CREDENTIAL });
     expect(github.seen).toEqual([]);
   });
 

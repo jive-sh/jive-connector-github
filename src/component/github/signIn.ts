@@ -265,6 +265,58 @@ function* askForToken({
 const refusalWithCode = (code: keyof typeof deviceRefusals): GitHubFailure =>
   new GitHubFailure({ message: deviceRefusals[code], maybeCode: Option.some(code), signInExpired: false });
 
+export interface MintedInstallationToken {
+  readonly token: string;
+  readonly expiresAtMs: number;
+  readonly maybePermissions: Option.Option<Readonly<Record<string, string>>>;
+}
+
+/**
+ * Mints a 1-hour installation access token via `POST /app/installations/{installationId}/access_tokens`, optionally
+ * narrowed to specific `repositories` and/or `permissions`.
+ */
+export function* createInstallationAccessToken({
+  installationId,
+  appJwt,
+  maybePermissions,
+  maybeRepositories,
+  doing,
+}: {
+  readonly installationId: number;
+  readonly appJwt: string;
+  readonly maybePermissions: Option.Option<Readonly<Record<string, string>>>;
+  readonly maybeRepositories: Option.Option<ReadonlyArray<string>>;
+  readonly doing: string;
+}): Effect.fn.Return<MintedInstallationToken, GitHubFailure, GitHubHttp> {
+  const http = yield* GitHubHttp;
+  const body: Record<string, unknown> = {};
+  if (Option.isSome(maybeRepositories)) body["repositories"] = [...maybeRepositories.value];
+  if (Option.isSome(maybePermissions)) body["permissions"] = { ...maybePermissions.value };
+  const answer = yield* http.appPost({
+    appJwt,
+    path: ["app", "installations", String(installationId), "access_tokens"],
+    body,
+  });
+  if (answer.status === 404) {
+    return yield* new GitHubFailure({
+      message: `${doing}: the GitHub App installation no longer exists`,
+      maybeCode: Option.none(),
+      signInExpired: true,
+    });
+  }
+  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
+  const minted = yield* decoded({ schema: InstallationTokenAnswer, answer, doing });
+  const expiresAtMs = Date.parse(minted.expires_at);
+  if (!Number.isFinite(expiresAtMs) || minted.token.length === 0) {
+    return yield* gitHubFailure(`${doing}: GitHub returned an invalid installation access token`);
+  }
+  return {
+    token: minted.token,
+    expiresAtMs,
+    maybePermissions: minted.permissions,
+  };
+}
+
 /** Mints a 1-hour installation access token for `installationId` using the configured GitHub App private key. */
 function* mintInstallationToken({
   installationId,
@@ -283,26 +335,14 @@ function* mintInstallationToken({
   readonly appJwt: string;
   readonly doing: string;
 }): Effect.fn.Return<{ readonly credential: Credential; readonly permissions: Readonly<Record<string, string>> }, GitHubFailure, GitHubHttp> {
-  const http = yield* GitHubHttp;
-  const answer = yield* http.appPost({
+  const minted = yield* createInstallationAccessToken({
+    installationId,
     appJwt,
-    path: ["app", "installations", String(installationId), "access_tokens"],
-    body: {},
+    maybePermissions: Option.none(),
+    maybeRepositories: Option.none(),
+    doing,
   });
-  if (answer.status === 404) {
-    return yield* new GitHubFailure({
-      message: `${doing}: the GitHub App installation no longer exists`,
-      maybeCode: Option.none(),
-      signInExpired: true,
-    });
-  }
-  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
-  const minted = yield* decoded({ schema: InstallationTokenAnswer, answer, doing });
-  const expiresAt = Date.parse(minted.expires_at);
-  if (!Number.isFinite(expiresAt) || minted.token.length === 0) {
-    return yield* gitHubFailure(`${doing}: GitHub returned an invalid installation access token`);
-  }
-  const permissions = Option.getOrElse(minted.permissions, () => fallbackPermissions);
+  const permissions = Option.getOrElse(minted.maybePermissions, () => fallbackPermissions);
   return {
     permissions,
     credential: {
@@ -315,7 +355,7 @@ function* mintInstallationToken({
         ownerType,
         permissions,
       }),
-      maybeExpiresAt: Option.some(expiresAt),
+      maybeExpiresAt: Option.some(minted.expiresAtMs),
       refreshable: true,
     },
   };

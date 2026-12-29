@@ -14,10 +14,12 @@ import {
   githubAppResourceTypesCoveredBy,
   missingGitHubAppPermissions,
 } from "../src/client/index";
-import { importGitHubAppPrivateKey, signGitHubAppJwt } from "../src/component/github/appAuth";
+import { importGitHubAppPrivateKey, signGitHubAppJwt, type GitHubAppConfig } from "../src/component/github/appAuth";
 import { EVERY_RESOURCE_TYPE } from "../src/component/github/credential";
-import { isGitHubAppToken } from "../src/component/github/http/interface";
+import { isGitHubAppToken, type GitHubAppInstallationToken } from "../src/component/github/http/interface";
+import { PIN_UNSUPPORTED } from "../src/component/github/issue";
 import { scopesOf, tokenOf } from "../src/component/github/signIn";
+import { gitHubSystem, NO_NARROWER_CREDENTIAL } from "../src/component/github/system";
 import schema from "../src/component/schema";
 import { CODE, FakeGitHub, REDIRECT, VERIFIER } from "./fake-github";
 
@@ -603,5 +605,471 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
       status: "listed",
       resources: [{ id: "acme", name: "acme", url: "https://github.com/acme" }],
     });
+  });
+
+  test("connection:issue enforces grant gate, secret scrubbing, and scoped 1-hour token issuance for jive-app connections", async () => {
+    github.installations.push({
+      id: 9010,
+      owner: "acme",
+      ownerType: "Organization",
+      permissions: FULL_APP_PERMISSIONS,
+      maybeSuspendedAt: Option.none(),
+    });
+    const repo = github.add({ owner: "acme", name: "site" });
+    const uses = [{ organization: "org", reach: ["acme"] }];
+
+    const begun = started(
+      await run("deviceSignIn:start", {
+        owner: "owner-issue",
+        organization: "org",
+        inputs: { organization: "acme" },
+        requested: EVERY_RESOURCE_TYPE,
+        method: GITHUB_APP_OPTION_ID,
+      }),
+    );
+    await permitPoll();
+    const { connectionId } = connected(await run("deviceSignIn:poll", { owner: "owner-issue", requestId: begun.requestId, organization: "org", uses }));
+    const job = { repository: { id: String(repo.id), owner: "acme", name: "site" }, environment: "latest", step: "build", idToken: JSON.parse("null") };
+    const caller = { organization: "org", holder: "job:issue" };
+    const issueFor = (grant: Readonly<Record<string, string>>) => run("connection:issue", { connection: connectionId, caller, grant, job });
+
+    // No grant yet -> refused by defineConnector before touching GitHub.
+    github.seen = [];
+    expect(await issueFor({ resourceType: "repository", instance: "acme/site", permission: "read" })).toMatchObject({ status: "refused" });
+    expect(github.seen).toEqual([]);
+
+    // 1. organization:administer -> narrowed org token (no repositories key, no administration/members/pages/actions).
+    await mutate("connection:allow", {
+      connection: connectionId,
+      organization: "org",
+      holder: caller.holder,
+      grants: [
+        { resourceType: "organization", instance: "acme", permission: "administer" },
+        { resourceType: "organization", instance: "acme", permission: "read" },
+        { resourceType: "repository", instance: "acme/site", permission: "read" },
+        { resourceType: "repository", instance: "acme/site", permission: "write-source", immutableId: String(repo.id) },
+        { resourceType: "repository", instance: "acme/site", permission: "administer" },
+        { resourceType: "site", instance: "acme/site", permission: "publish" },
+      ],
+    });
+
+    github.seen = [];
+    const beforeOrg = Date.now();
+    const orgIssued = await issueFor({ resourceType: "organization", instance: "acme", permission: "administer" });
+    const Issued = Schema.decodeUnknownSync(
+      Schema.Struct({ status: Schema.Literal("issued"), variables: Schema.Struct({ GITHUB_TOKEN: Schema.String }), expiresAt: Schema.Number }),
+    );
+    const orgToken = Issued(orgIssued);
+    expect(orgToken.variables.GITHUB_TOKEN).toStartWith("ghs_installation-token-");
+    expect(orgToken.variables.GITHUB_TOKEN).not.toBe("ghs_installation-token-1");
+    expect(orgToken.expiresAt).toBeGreaterThanOrEqual(beforeOrg + 3_500_000);
+    expect(orgToken.expiresAt).toBeLessThanOrEqual(Date.now() + 3_700_000);
+    expect(github.requests("POST")).toEqual(["/app/installations/9010/access_tokens"]);
+    expect(github.bodies("POST")).toEqual([
+      {
+        permissions: {
+          contents: "write",
+          pull_requests: "write",
+          issues: "write",
+          metadata: "read",
+        },
+      },
+    ]);
+
+    // 2. repository:read -> single-repo read-only token.
+    github.seen = [];
+    const readToken = Issued(await issueFor({ resourceType: "repository", instance: "acme/site", permission: "read" }));
+    expect(readToken.variables.GITHUB_TOKEN).toStartWith("ghs_installation-token-");
+    expect(readToken.variables.GITHUB_TOKEN).not.toBe("ghs_installation-token-1");
+    expect(github.requests("POST")).toEqual(["/app/installations/9010/access_tokens"]);
+    expect(github.bodies("POST")).toEqual([
+      {
+        repositories: ["site"],
+        permissions: {
+          contents: "read",
+          metadata: "read",
+          checks: "read",
+        },
+      },
+    ]);
+
+    // 3. Pinned repository:write-source -> verifies repository ID then mints single-repo write token.
+    github.seen = [];
+    const writeToken = Issued(await issueFor({ resourceType: "repository", instance: "acme/site", permission: "write-source" }));
+    expect(writeToken.variables.GITHUB_TOKEN).toStartWith("ghs_installation-token-");
+    expect(writeToken.variables.GITHUB_TOKEN).not.toBe("ghs_installation-token-1");
+    expect(github.requests("GET")).toEqual(["/repos/acme/site"]);
+    expect(github.requests("POST")).toEqual(["/app/installations/9010/access_tokens"]);
+    expect(github.bodies("POST")).toEqual([
+      {
+        repositories: ["site"],
+        permissions: {
+          contents: "write",
+          pull_requests: "write",
+          issues: "write",
+          metadata: "read",
+        },
+      },
+    ]);
+
+    // Pinned repository mismatch (repo recreated with new ID) -> refused before minting.
+    repo.id = 9999;
+    github.seen = [];
+    expect(await issueFor({ resourceType: "repository", instance: "acme/site", permission: "write-source" })).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining("pinned immutable ID grant"),
+    });
+    expect(github.requests("GET")).toEqual(["/repos/acme/site"]);
+    expect(github.requests("POST")).toEqual([]);
+    repo.id = 1000;
+
+    // 4. Disallowed grants -> refused without calling GitHub.
+    github.seen = [];
+    for (const grant of [
+      { resourceType: "organization", instance: "acme", permission: "read" },
+      { resourceType: "repository", instance: "acme/site", permission: "administer" },
+      { resourceType: "site", instance: "acme/site", permission: "publish" },
+    ]) {
+      expect(await issueFor(grant)).toMatchObject({ status: "refused" });
+    }
+    expect(github.seen).toEqual([]);
+
+    // 5. Connection's own stored token is never returned (both explicit guard and defineConnector secret scrubber).
+    github.maybeNextInstallationToken = Option.some("ghs_installation-token-1");
+    const leakedAttempt = await issueFor({ resourceType: "repository", instance: "acme/site", permission: "read" });
+    expect(leakedAttempt).toMatchObject({ status: "refused" });
+    expect(JSON.stringify(leakedAttempt)).not.toContain("ghs_installation-token-1");
+
+    // 6. Missing GITHUB_APP_PRIVATE_KEY -> unavailable.
+    delete process.env["GITHUB_APP_PRIVATE_KEY"];
+    github.seen = [];
+    expect(await issueFor({ resourceType: "repository", instance: "acme/site", permission: "read" })).toEqual({
+      status: "unavailable",
+      reason: "GITHUB_APP_PRIVATE_KEY is not configured for this GitHub connector.",
+    });
+    expect(github.seen).toEqual([]);
+    process.env["GITHUB_APP_PRIVATE_KEY"] = base64Pem;
+
+    // 7. Personal-account OAuth connection remains refused with NO_NARROWER_CREDENTIAL.
+    const oauthConnected = Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("connected"), connection: Schema.String }))(
+      await run("connection:connectShared", {
+        owner: "owner-issue",
+        uses,
+        blob: JSON.stringify({ code: CODE, codeVerifier: VERIFIER, redirectUri: REDIRECT }),
+        requested: EVERY_RESOURCE_TYPE,
+      }),
+    );
+    await mutate("connection:allow", {
+      connection: oauthConnected.connection,
+      organization: "org",
+      holder: caller.holder,
+      grants: [{ resourceType: "repository", instance: "acme/site", permission: "read" }],
+    });
+    github.seen = [];
+    expect(
+      await run("connection:issue", {
+        connection: oauthConnected.connection,
+        caller,
+        grant: { resourceType: "repository", instance: "acme/site", permission: "read" },
+        job,
+      }),
+    ).toEqual({ status: "refused", reason: NO_NARROWER_CREDENTIAL });
+    expect(github.seen).toEqual([]);
+  });
+});
+
+describe("gitHubSystem.issue for jive-app scoped installation tokens", () => {
+  let github: FakeGitHub;
+  let maybeConfig: Option.Option<GitHubAppConfig>;
+  let system: ReturnType<typeof gitHubSystem>;
+
+  const appToken: GitHubAppInstallationToken = {
+    kind: "github-app",
+    accessToken: "ghs_connection-owned-token",
+    maybeRefreshToken: Option.none(),
+    installationId: 777,
+    appId: GITHUB_APP_DEFAULT_ID,
+    owner: "acme",
+    ownerType: "Organization",
+  };
+  const oauthToken = { accessToken: "gho_personal-token", maybeRefreshToken: Option.none() };
+
+  const ask = <A>(effect: Effect.Effect<A, unknown>): Promise<A> => Effect.runPromise(effect);
+
+  beforeEach(() => {
+    github = new FakeGitHub();
+    github.maybeAppPublicKey = Option.some(publicKey);
+    github.tokens.add(appToken.accessToken);
+    github.installationTokens.set(appToken.accessToken, appToken.installationId);
+    github.installations.push({
+      id: appToken.installationId,
+      owner: "acme",
+      ownerType: "Organization",
+      permissions: FULL_APP_PERMISSIONS,
+      maybeSuspendedAt: Option.none(),
+    });
+    maybeConfig = Option.some({ appId: GITHUB_APP_DEFAULT_ID, privateKey: pkcs1Pem });
+    system = gitHubSystem(
+      () => ({ api: github.address, web: github.address }),
+      () => maybeConfig,
+    );
+  });
+
+  afterEach(() => github.stop());
+
+  test("refuses personal-account OAuth tokens with NO_NARROWER_CREDENTIAL without calling GitHub", async () => {
+    const answer = await ask(
+      system.issue({
+        token: oauthToken,
+        maybeImmutableIds: Option.none(),
+        grant: { resourceType: "organization", instance: "acme", permission: "administer" },
+      }),
+    );
+    expect(answer).toEqual({ status: "refused", reason: NO_NARROWER_CREDENTIAL });
+    expect(github.seen).toEqual([]);
+  });
+
+  test("returns unavailable when GITHUB_APP_PRIVATE_KEY is not configured", async () => {
+    maybeConfig = Option.none();
+    const answer = await ask(
+      system.issue({
+        token: appToken,
+        maybeImmutableIds: Option.none(),
+        grant: { resourceType: "repository", instance: "acme/site", permission: "read" },
+      }),
+    );
+    expect(answer).toEqual({
+      status: "unavailable",
+      reason: "GITHUB_APP_PRIVATE_KEY is not configured for this GitHub connector.",
+    });
+    expect(github.seen).toEqual([]);
+  });
+
+  test("mints narrowed org token for organization:administer without repositories key, and refuses wrong org or pinned grants", async () => {
+    const before = Date.now();
+    const answer = await ask(
+      system.issue({
+        token: appToken,
+        maybeImmutableIds: Option.none(),
+        grant: { resourceType: "organization", instance: "Acme", permission: "administer" },
+      }),
+    );
+    expect(answer.status).toBe("issued");
+    if (answer.status !== "issued") throw new Error("expected issued");
+    expect(answer.variables).toEqual({ GITHUB_TOKEN: "ghs_installation-token-1" });
+    expect(Option.getOrThrow(answer.maybeExpiresAt)).toBeGreaterThanOrEqual(before + 3_500_000);
+    expect(github.requests("POST")).toEqual(["/app/installations/777/access_tokens"]);
+    const [requestBody] = github.bodies("POST");
+    expect(requestBody).toEqual({
+      permissions: {
+        contents: "write",
+        pull_requests: "write",
+        issues: "write",
+        metadata: "read",
+      },
+    });
+    expect(Object.keys(Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Unknown))(requestBody))).toEqual(["permissions"]);
+
+    // Wrong organization -> refused explaining installation owner.
+    github.seen = [];
+    const wrongOrg = await ask(
+      system.issue({
+        token: appToken,
+        maybeImmutableIds: Option.none(),
+        grant: { resourceType: "organization", instance: "other-org", permission: "administer" },
+      }),
+    );
+    expect(wrongOrg).toEqual({
+      status: "refused",
+      reason: expect.stringContaining("acme"),
+    });
+    expect(github.seen).toEqual([]);
+
+    // Immutable ID pin on organization:administer -> refused with PIN_UNSUPPORTED.
+    const pinnedOrg = await ask(
+      system.issue({
+        token: appToken,
+        maybeImmutableIds: Option.some(["1"]),
+        grant: { resourceType: "organization", instance: "acme", permission: "administer" },
+      }),
+    );
+    expect(pinnedOrg).toEqual({ status: "refused", reason: PIN_UNSUPPORTED });
+    expect(github.seen).toEqual([]);
+  });
+
+  test("mints single-repo read-only token for repository:read and verifies owner and optional pinning", async () => {
+    const repo = github.add({ owner: "acme", name: "site" });
+    const answer = await ask(
+      system.issue({
+        token: appToken,
+        maybeImmutableIds: Option.none(),
+        grant: { resourceType: "repository", instance: "acme/site", permission: "read" },
+      }),
+    );
+    expect(answer).toMatchObject({
+      status: "issued",
+      variables: { GITHUB_TOKEN: "ghs_installation-token-1" },
+    });
+    expect(github.bodies("POST")).toEqual([
+      {
+        repositories: ["site"],
+        permissions: {
+          contents: "read",
+          metadata: "read",
+          checks: "read",
+        },
+      },
+    ]);
+
+    // Matching pin succeeds after verifying GET /repos/acme/site.
+    github.seen = [];
+    const pinnedOk = await ask(
+      system.issue({
+        token: appToken,
+        maybeImmutableIds: Option.some([String(repo.id)]),
+        grant: { resourceType: "repository", instance: "acme/site", permission: "read" },
+      }),
+    );
+    expect(pinnedOk).toMatchObject({ status: "issued", variables: { GITHUB_TOKEN: "ghs_installation-token-2" } });
+    expect(github.requests("GET")).toEqual(["/repos/acme/site"]);
+    expect(github.requests("POST")).toEqual(["/app/installations/777/access_tokens"]);
+
+    // Wrong owner -> refused without calling GitHub.
+    github.seen = [];
+    const wrongOwner = await ask(
+      system.issue({
+        token: appToken,
+        maybeImmutableIds: Option.none(),
+        grant: { resourceType: "repository", instance: "other/site", permission: "read" },
+      }),
+    );
+    expect(wrongOwner).toEqual({ status: "refused", reason: expect.stringContaining("acme") });
+    expect(github.seen).toEqual([]);
+  });
+
+  test("mints single-repo write token for repository:write-source and enforces immutable ID pinning", async () => {
+    const repo = github.add({ owner: "acme", name: "site" });
+
+    // Unpinned write-source mints single-repo write token.
+    const unpinned = await ask(
+      system.issue({
+        token: appToken,
+        maybeImmutableIds: Option.none(),
+        grant: { resourceType: "repository", instance: "acme/site", permission: "write-source" },
+      }),
+    );
+    expect(unpinned).toMatchObject({ status: "issued", variables: { GITHUB_TOKEN: "ghs_installation-token-1" } });
+    expect(github.bodies("POST")).toEqual([
+      {
+        repositories: ["site"],
+        permissions: {
+          contents: "write",
+          pull_requests: "write",
+          issues: "write",
+          metadata: "read",
+        },
+      },
+    ]);
+
+    // Pinned with matching ID -> verifies repository then mints.
+    github.seen = [];
+    const pinnedMatch = await ask(
+      system.issue({
+        token: appToken,
+        maybeImmutableIds: Option.some([String(repo.id)]),
+        grant: { resourceType: "repository", instance: "acme/site", permission: "write-source" },
+      }),
+    );
+    expect(pinnedMatch).toMatchObject({ status: "issued", variables: { GITHUB_TOKEN: "ghs_installation-token-2" } });
+    expect(github.requests("GET")).toEqual(["/repos/acme/site"]);
+    expect(github.requests("POST")).toEqual(["/app/installations/777/access_tokens"]);
+
+    // Pinned with wrong ID -> refused before minting.
+    github.seen = [];
+    const pinnedMismatch = await ask(
+      system.issue({
+        token: appToken,
+        maybeImmutableIds: Option.some(["9999"]),
+        grant: { resourceType: "repository", instance: "acme/site", permission: "write-source" },
+      }),
+    );
+    expect(pinnedMismatch).toMatchObject({ status: "refused" });
+    expect(github.requests("GET")).toEqual(["/repos/acme/site"]);
+    expect(github.requests("POST")).toEqual([]);
+
+    // Pinned against renamed repository (301 redirect) -> refused before minting.
+    github.renamed.set("acme/site", "acme/moved");
+    github.seen = [];
+    const pinnedRenamed = await ask(
+      system.issue({
+        token: appToken,
+        maybeImmutableIds: Option.some([String(repo.id)]),
+        grant: { resourceType: "repository", instance: "acme/site", permission: "write-source" },
+      }),
+    );
+    expect(pinnedRenamed).toMatchObject({ status: "refused" });
+    expect(github.requests("GET")).toEqual(["/repos/acme/site"]);
+    expect(github.requests("POST")).toEqual([]);
+    github.renamed.clear();
+
+    // Pinned with non-numeric ID -> refused before touching GitHub.
+    github.seen = [];
+    const pinnedInvalid = await ask(
+      system.issue({
+        token: appToken,
+        maybeImmutableIds: Option.some(["not-a-number"]),
+        grant: { resourceType: "repository", instance: "acme/site", permission: "write-source" },
+      }),
+    );
+    expect(pinnedInvalid).toMatchObject({ status: "refused" });
+    expect(github.seen).toEqual([]);
+  });
+
+  test.each([
+    { resourceType: "organization", instance: "acme", permission: "read" },
+    { resourceType: "organization", instance: "acme", permission: "provision" },
+    { resourceType: "repository", instance: "acme/site", permission: "administer" },
+    { resourceType: "repository", instance: "acme/site", permission: "provision" },
+    { resourceType: "pullRequest", instance: "acme/site/1", permission: "read" },
+    { resourceType: "pullRequest", instance: "acme/site/1", permission: "write-source" },
+    { resourceType: "pullRequest", instance: "acme/site/1", permission: "comment" },
+    { resourceType: "pullRequest", instance: "acme/site/1", permission: "merge" },
+    { resourceType: "site", instance: "acme/site", permission: "read" },
+    { resourceType: "site", instance: "acme/site", permission: "provision" },
+    { resourceType: "site", instance: "acme/site", permission: "administer" },
+    { resourceType: "site", instance: "acme/site", permission: "publish" },
+  ])("refuses disallowed grant $resourceType:$permission without calling GitHub", async (grant) => {
+    const answer = await ask(system.issue({ token: appToken, maybeImmutableIds: Option.none(), grant }));
+    expect(answer).toMatchObject({ status: "refused" });
+    expect(github.seen).toEqual([]);
+  });
+
+  test("refuses if GitHub echoes back the connection's own access token and marks SignInExpired if installation is gone", async () => {
+    github.maybeNextInstallationToken = Option.some(appToken.accessToken);
+    const leaked = await Effect.runPromise(
+      Effect.result(
+        system.issue({
+          token: appToken,
+          maybeImmutableIds: Option.none(),
+          grant: { resourceType: "repository", instance: "acme/site", permission: "read" },
+        }),
+      ),
+    );
+    expect(Result.isFailure(leaked)).toBe(true);
+
+    github.installations = [];
+    const gone = await Effect.runPromise(
+      Effect.result(
+        system.issue({
+          token: appToken,
+          maybeImmutableIds: Option.none(),
+          grant: { resourceType: "repository", instance: "acme/site", permission: "read" },
+        }),
+      ),
+    );
+    expect(Result.isFailure(gone)).toBe(true);
+    if (Result.isFailure(gone)) {
+      expect(gone.failure._tag).toBe("SignInExpired");
+    }
   });
 });

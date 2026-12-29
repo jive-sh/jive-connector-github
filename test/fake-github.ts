@@ -157,6 +157,10 @@ export interface Seen {
   readonly body: string;
 }
 
+const NewInstallationToken = Schema.Struct({
+  repositories: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
+  permissions: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.String)),
+});
 const NewRepository = Schema.Struct({ name: Schema.String, visibility: Schema.String });
 const ChangedRepository = Schema.Struct({ name: Schema.OptionFromOptionalKey(Schema.String), visibility: Schema.OptionFromOptionalKey(Schema.String) });
 const NewRuleset = Schema.Struct({
@@ -253,6 +257,10 @@ export class FakeGitHub {
   installations: Array<FakeInstallation> = [];
   installationTokens = new Map<string, number>();
   installationTokenTtlMs = 3_600_000;
+  /** Optional override for the next minted installation token string (e.g., to test connection-token leak guards). */
+  maybeNextInstallationToken: Option.Option<string> = Option.none();
+  /** Optional HTTP refusal for `POST /app/installations/{id}/access_tokens`. */
+  maybeInstallationTokenRefusal: Option.Option<{ readonly status: number; readonly message: string }> = Option.none();
   /** What GitHub answers every authenticated call with, whatever the call and however good its token. */
   maybeEveryCall: Option.Option<() => Response> = Option.none();
   userBroken = false;
@@ -395,7 +403,7 @@ export class FakeGitHub {
       (request.method === "GET" && (path.is(0, "orgs") || path.is(0, "users")) && path.is(2, "installation") && path.count === 3) ||
       (request.method === "POST" && path.is(0, "app") && path.is(1, "installations") && path.is(3, "access_tokens") && path.count === 4)
     ) {
-      return await this.appApi(request.method, path, maybeAuthorization);
+      return await this.appApi(request.method, path, maybeAuthorization, body);
     }
     if (request.method === "DELETE" && path.is(0, "installation") && path.is(1, "token") && path.count === 2) {
       const maybeBearer = Option.map(
@@ -464,7 +472,7 @@ export class FakeGitHub {
     return await crypto.subtle.verify({ name: "RSASSA-PKCS1-v1_5" }, this.maybeAppPublicKey.value, sigBytes, signingInput);
   }
 
-  private async appApi(method: string, path: Segments, maybeAuthorization: Option.Option<string>): Promise<Response> {
+  private async appApi(method: string, path: Segments, maybeAuthorization: Option.Option<string>, body: string): Promise<Response> {
     if (Option.isSome(this.maybeEveryCall)) return this.maybeEveryCall.value();
     if (!(await this.verifyAppJwt(maybeAuthorization))) {
       return json({ message: "A JSON web token could not be decoded", status: "401" }, 401);
@@ -483,16 +491,30 @@ export class FakeGitHub {
       });
     }
     if (method === "POST" && path.is(0, "app") && path.is(1, "installations") && path.is(3, "access_tokens")) {
+      if (Option.isSome(this.maybeInstallationTokenRefusal)) {
+        return json({ message: this.maybeInstallationTokenRefusal.value.message }, this.maybeInstallationTokenRefusal.value.status);
+      }
       const installationId = Number(path.at(2));
       const maybeInstallation = Arr.findFirst(this.installations, (one) => one.id === installationId);
       if (Option.isNone(maybeInstallation)) return notFound();
       const inst = maybeInstallation.value;
-      const token = `ghs_installation-token-${this.next}`;
-      this.next += 1;
+      const requested = body.trim().length > 0 ? bodyOf(NewInstallationToken, body) : { repositories: Option.none(), permissions: Option.none() };
+      const token = Option.match(this.maybeNextInstallationToken, {
+        onNone: () => {
+          const issuedToken = `ghs_installation-token-${this.next}`;
+          this.next += 1;
+          return issuedToken;
+        },
+        onSome: (forced) => {
+          this.maybeNextInstallationToken = Option.none();
+          return forced;
+        },
+      });
       this.tokens.add(token);
       this.installationTokens.set(token, inst.id);
       const expiresAt = new Date(Date.now() + this.installationTokenTtlMs).toISOString();
-      return json({ token, expires_at: expiresAt, permissions: inst.permissions }, 201);
+      const permissions = Option.getOrElse(requested.permissions, () => inst.permissions);
+      return json({ token, expires_at: expiresAt, permissions }, 201);
     }
     return notFound();
   }

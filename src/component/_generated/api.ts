@@ -18,6 +18,7 @@ import type * as github_credential from "../github/credential.js";
 import type * as github_failure from "../github/failure.js";
 import type * as github_http_impl from "../github/http/impl.js";
 import type * as github_http_interface from "../github/http/interface.js";
+import type * as github_issue from "../github/issue.js";
 import type * as github_names from "../github/names.js";
 import type * as github_orgSshKey from "../github/orgSshKey.js";
 import type * as github_organizations from "../github/organizations.js";
@@ -55,6 +56,7 @@ const fullApi: ApiFromModules<{
   "github/failure": typeof github_failure;
   "github/http/impl": typeof github_http_impl;
   "github/http/interface": typeof github_http_interface;
+  "github/issue": typeof github_issue;
   "github/names": typeof github_names;
   "github/orgSshKey": typeof github_orgSshKey;
   "github/organizations": typeof github_organizations;

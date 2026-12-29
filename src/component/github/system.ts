@@ -8,6 +8,7 @@ import { credentialFor, githubAppCredentialFor, LEGACY_RESOURCE_TYPES, type Requ
 import { gitHubFailure, ofConnection, type GitHubFailure } from "./failure";
 import { gitHubHttpLayer, type GitHubAddresses } from "./http/impl";
 import type { GitHubHttp, GitHubToken } from "./http/interface";
+import { issueCredential, NO_NARROWER_CREDENTIAL, PIN_UNSUPPORTED, type IssueCall } from "./issue";
 import * as organizations from "./organizations";
 import { organizationSshKeySetupStep } from "./orgSshKey";
 import * as pullRequests from "./pullRequests";
@@ -16,11 +17,7 @@ import * as repositories from "./repositories";
 import * as signIn from "./signIn";
 import { commitSource, defaultBranchHead, dispatchLockPreparation, sourceWriteAccess, type SourceCommit } from "./sourceCommit";
 
-const PIN_UNSUPPORTED = "This GitHub connector cannot perform resource operations using an immutable ID grant";
-
-/** No job holds a GitHub credential: it acts on GitHub through the connector's own functions. */
-export const NO_NARROWER_CREDENTIAL =
-  "GitHub makes no narrower credential from this sign-in; a deploy job publishes a site through sites.publish and fetches source by repositories.archiveLink";
+export { NO_NARROWER_CREDENTIAL };
 
 /** A read of a repository as the component hands it over: with the pin its caller may give, in Convex's form. */
 type Pinnable<Input> = Omit<Input, "maybePin"> & Pick<OperationArgs<typeof gitHost.resourceTypes.repository.operations.archiveLink>, "pin">;
@@ -69,7 +66,7 @@ export const gitHubSystem = (addresses: () => GitHubAddresses, maybeAppConfig: (
       return { request: { scopes: [...asked.scopes], parameters: {} }, warning: asked.warning };
     },
     legacyResources: LEGACY_RESOURCE_TYPES,
-    issue: () => Effect.succeed({ status: "refused" as const, reason: NO_NARROWER_CREDENTIAL }),
+    issue: (input: IssueCall) => ofConnection(run(() => issueCredential({ ...input, maybeAppConfig: maybeAppConfig() }))),
     resources: {
       organization: {
         create: byName(organizations.create),
