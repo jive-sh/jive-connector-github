@@ -1,4 +1,5 @@
-import { Array as Arr, Option, Record, Schema, pipe } from "effect";
+import { Array as Arr, Option, Record, Result, Schema, pipe } from "effect";
+import { Base64Url } from "effect/encoding";
 import { gitBlobSha } from "./fake-github-pages";
 import { bodyOf, empty, json, segmentsOf, type Segments } from "./json";
 
@@ -139,6 +140,14 @@ export const PULL_REQUEST: FakePullRequest = {
 
 export const MERGE_COMMIT = "9".repeat(40);
 
+export interface FakeInstallation {
+  readonly id: number;
+  readonly owner: string;
+  readonly ownerType: "Organization" | "User";
+  permissions: Readonly<Record<string, string>>;
+  maybeSuspendedAt: Option.Option<string>;
+}
+
 export interface Seen {
   readonly method: string;
   readonly path: string;
@@ -238,6 +247,12 @@ export class FakeGitHub {
   tokens = new Set<string>(["good-token"]);
   refreshTokens = new Set<string>();
   ended: Array<string> = [];
+  /** Public key used to cryptographically verify RS256 GitHub App JWTs when set by a test. */
+  maybeAppPublicKey: Option.Option<CryptoKey> = Option.none();
+  expectedAppId = "4617825";
+  installations: Array<FakeInstallation> = [];
+  installationTokens = new Map<string, number>();
+  installationTokenTtlMs = 3_600_000;
   /** What GitHub answers every authenticated call with, whatever the call and however good its token. */
   maybeEveryCall: Option.Option<() => Response> = Option.none();
   userBroken = false;
@@ -376,6 +391,25 @@ export class FakeGitHub {
       return json({ device_code: DEVICE_CODE, user_code: USER_CODE, verification_uri: this.deviceVerificationUrl, expires_in: 900, interval: 5 });
     }
     const path = segmentsOf(url.pathname.slice(1));
+    if (
+      (request.method === "GET" && (path.is(0, "orgs") || path.is(0, "users")) && path.is(2, "installation") && path.count === 3) ||
+      (request.method === "POST" && path.is(0, "app") && path.is(1, "installations") && path.is(3, "access_tokens") && path.count === 4)
+    ) {
+      return await this.appApi(request.method, path, maybeAuthorization);
+    }
+    if (request.method === "DELETE" && path.is(0, "installation") && path.is(1, "token") && path.count === 2) {
+      const maybeBearer = Option.map(
+        Option.filter(maybeAuthorization, (sent) => sent.startsWith("Bearer ")),
+        (sent) => sent.slice("Bearer ".length),
+      );
+      if (Option.isNone(maybeBearer) || !this.installationTokens.has(maybeBearer.value)) {
+        return json({ message: "Bad credentials", status: "401" }, 401);
+      }
+      this.installationTokens.delete(maybeBearer.value);
+      this.tokens.delete(maybeBearer.value);
+      this.ended.push(maybeBearer.value);
+      return empty(204);
+    }
     if (request.method === "DELETE" && path.is(0, "applications")) {
       if (!Option.exists(maybeAuthorization, (sent) => sent.startsWith("Basic ")) || !path.is(1, CLIENT_ID) || !path.is(2, "token"))
         return json({ message: "Not Found" }, 404);
@@ -387,8 +421,80 @@ export class FakeGitHub {
     if (Option.isSome(this.maybeEveryCall)) return this.maybeEveryCall.value();
     if (!Option.exists(maybeAuthorization, (sent) => this.tokens.has(sent.replace(/^Bearer /, ""))))
       return json({ message: "Bad credentials", status: "401" }, 401);
+    if (request.method === "GET" && path.is(0, "installation") && path.is(1, "repositories") && path.count === 2) {
+      const bearer = Option.getOrElse(maybeAuthorization, () => "").replace(/^Bearer /, "");
+      const maybeInstallationId = Option.fromUndefinedOr(this.installationTokens.get(bearer));
+      const maybeInstallation = Option.flatMap(maybeInstallationId, (id) => Arr.findFirst(this.installations, (one) => one.id === id));
+      if (Option.isNone(maybeInstallation)) return json({ message: "Resource not accessible by integration" }, 403);
+      const owner = maybeInstallation.value.owner.toLowerCase();
+      const repos = this.repositories.filter((one) => one.owner.toLowerCase() === owner).map((one) => this.json(one));
+      return json({ total_count: repos.length, repositories: pageOf(repos, url.searchParams) });
+    }
     if (request.method === "POST" && url.pathname === "/graphql") return this.source(body);
     return this.api(request.method, path, body, url.searchParams);
+  }
+
+  private async verifyAppJwt(maybeAuthorization: Option.Option<string>): Promise<boolean> {
+    if (Option.isNone(maybeAuthorization) || !maybeAuthorization.value.startsWith("Bearer ")) return false;
+    const jwt = maybeAuthorization.value.slice("Bearer ".length);
+    const parts = jwt.split(".");
+    if (parts.length !== 3) return false;
+    const maybeParts = Option.all([Arr.get(parts, 0), Arr.get(parts, 1), Arr.get(parts, 2)]);
+    if (Option.isNone(maybeParts)) return false;
+    const [headerB64, payloadB64, signatureB64] = maybeParts.value;
+    const headerDecoded = Base64Url.decode(headerB64);
+    const payloadDecoded = Base64Url.decode(payloadB64);
+    const signatureDecoded = Base64Url.decode(signatureB64);
+    if (Result.isFailure(headerDecoded) || Result.isFailure(payloadDecoded) || Result.isFailure(signatureDecoded)) return false;
+    const maybeHeader = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Struct({ alg: Schema.Literal("RS256"), typ: Schema.Literal("JWT") })))(
+      new TextDecoder().decode(headerDecoded.success),
+    );
+    const maybePayload = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Struct({ iss: Schema.String, iat: Schema.Number, exp: Schema.Number })))(
+      new TextDecoder().decode(payloadDecoded.success),
+    );
+    if (Option.isNone(maybeHeader) || Option.isNone(maybePayload)) return false;
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    if (maybePayload.value.iss !== this.expectedAppId || maybePayload.value.exp <= nowSeconds || maybePayload.value.exp - maybePayload.value.iat > 660) {
+      return false;
+    }
+    if (Option.isNone(this.maybeAppPublicKey)) return true;
+    const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+    const sigBytes = new Uint8Array(new ArrayBuffer(signatureDecoded.success.byteLength));
+    sigBytes.set(signatureDecoded.success);
+    return await crypto.subtle.verify({ name: "RSASSA-PKCS1-v1_5" }, this.maybeAppPublicKey.value, sigBytes, signingInput);
+  }
+
+  private async appApi(method: string, path: Segments, maybeAuthorization: Option.Option<string>): Promise<Response> {
+    if (Option.isSome(this.maybeEveryCall)) return this.maybeEveryCall.value();
+    if (!(await this.verifyAppJwt(maybeAuthorization))) {
+      return json({ message: "A JSON web token could not be decoded", status: "401" }, 401);
+    }
+    if (method === "GET" && (path.is(0, "orgs") || path.is(0, "users")) && path.is(2, "installation")) {
+      const wantedType = path.is(0, "orgs") ? "Organization" : "User";
+      const owner = path.at(1).toLowerCase();
+      const maybeInstallation = Arr.findFirst(this.installations, (one) => one.ownerType === wantedType && one.owner.toLowerCase() === owner);
+      if (Option.isNone(maybeInstallation)) return notFound();
+      const inst = maybeInstallation.value;
+      return json({
+        id: inst.id,
+        account: { login: inst.owner, type: inst.ownerType },
+        permissions: inst.permissions,
+        suspended_at: inst.maybeSuspendedAt,
+      });
+    }
+    if (method === "POST" && path.is(0, "app") && path.is(1, "installations") && path.is(3, "access_tokens")) {
+      const installationId = Number(path.at(2));
+      const maybeInstallation = Arr.findFirst(this.installations, (one) => one.id === installationId);
+      if (Option.isNone(maybeInstallation)) return notFound();
+      const inst = maybeInstallation.value;
+      const token = `ghs_installation-token-${this.next}`;
+      this.next += 1;
+      this.tokens.add(token);
+      this.installationTokens.set(token, inst.id);
+      const expiresAt = new Date(Date.now() + this.installationTokenTtlMs).toISOString();
+      return json({ token, expires_at: expiresAt, permissions: inst.permissions }, 201);
+    }
+    return notFound();
   }
 
   private source(body: string): Response {

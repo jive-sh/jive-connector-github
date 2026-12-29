@@ -2,7 +2,7 @@ import { Array as Arr, type Effect, Option, Schema } from "effect";
 import { organizationSshKeyStep, type OrganizationSshKeySetupStep, type SystemError } from "jive-abstract-connector";
 import { decoded, succeeded, unexpected } from "./answers";
 import { gitHubFailure, type GitHubFailure } from "./failure";
-import { GitHubHttp, type GitHubToken } from "./http/interface";
+import { GitHubHttp, isGitHubAppToken, type GitHubToken } from "./http/interface";
 import { pages } from "./pages";
 
 /** Setup step name for verifying the organization's SSH authentication and signing keys on GitHub. */
@@ -52,6 +52,7 @@ export function* proveOrganizationSshKey({
   readonly account: { readonly id: string; readonly name: string };
   readonly sshPublicKey: string;
 }): Effect.fn.Return<void, GitHubFailure, GitHubHttp> {
+  if (isGitHubAppToken(token)) return;
   const maybeWanted = normalizeOpenSshPublicKey(sshPublicKey);
   if (Option.isNone(maybeWanted)) {
     return yield* gitHubFailure("The organization's SSH public key is not a valid OpenSSH public key.");

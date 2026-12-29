@@ -1,11 +1,19 @@
 import { Data, Effect, Option, Schema, pipe } from "effect";
 import { EXPIRING_TOKEN_SCOPE } from "../../oauth-app";
 import { decoded, succeeded, unexpected } from "./answers";
-import { sameScopes, scopeParameter } from "./credential";
+import { GITHUB_APP_BOT_LOGIN, signGitHubAppJwt, type GitHubAppConfig } from "./appAuth";
+import {
+  githubAppResourceTypesCoveredBy,
+  missingGitHubAppPermissions,
+  resourceTypesCoveredBy,
+  sameScopes,
+  scopeParameter,
+  type RequestedResource,
+} from "./credential";
 import { GitHubFailure, gitHubFailure } from "./failure";
-import { GitHubHttp, type GitHubToken } from "./http/interface";
+import { GitHubHttp, isGitHubAppToken, type GitHubToken } from "./http/interface";
 
-/** Exchanges the one-time code, renews the sealed credential, and ends this sign-in. */
+/** Exchanges the one-time code or GitHub App installation, renews the sealed credential, and ends this sign-in. */
 
 export interface Credential {
   readonly blob: string;
@@ -14,7 +22,11 @@ export interface Credential {
 }
 
 const ConnectBlob = Schema.fromJsonString(
-  Schema.Union([Schema.Struct({ code: Schema.String, codeVerifier: Schema.String, redirectUri: Schema.String }), Schema.Struct({ deviceCode: Schema.String })]),
+  Schema.Union([
+    Schema.Struct({ code: Schema.String, codeVerifier: Schema.String, redirectUri: Schema.String }),
+    Schema.Struct({ deviceCode: Schema.String }),
+    Schema.Struct({ kind: Schema.Literal("github-app"), owner: Schema.String }),
+  ]),
 );
 
 /**
@@ -28,6 +40,11 @@ export const deviceRefusals = {
   slowDown: "GitHub asked for a longer polling interval.",
   denied: "GitHub authorization was declined.",
   expired: "The GitHub verification code expired.",
+  installationPending: "Waiting for the jive.sh GitHub App to be installed on GitHub.",
+  installationSuspended: "The jive.sh GitHub App installation is suspended on GitHub. Unsuspend it in GitHub settings and try again.",
+  missingPermissions:
+    "The jive.sh GitHub App installation is missing required permissions for the selected resources. Update the app's permissions on GitHub and try again.",
+  appNotConfigured: "Jive GitHub App is not configured on this server (GITHUB_APP_PRIVATE_KEY is missing or invalid).",
 };
 
 const deviceErrors = new Map<string, keyof typeof deviceRefusals>([
@@ -78,16 +95,44 @@ export function* startDevice({ scopes }: { readonly scopes: ReadonlyArray<string
   };
 }
 
-/** The sealed credential. Organizations hold these bytes, so its keys, their order and its null stay as they are. */
-const StoredToken = Schema.fromJsonString(
+/**
+ * Sealed OAuth credential. Existing organizations hold these exact bytes without a `kind` field, so encoding keeps the
+ * legacy keys, order, and null while decoding accepts both legacy blobs and explicit `kind: "oauth"` blobs.
+ */
+const StoredOAuthToken = Schema.fromJsonString(
   Schema.Struct({
     accessToken: Schema.String,
     refreshToken: Schema.OptionFromNullOr(Schema.String),
     scopes: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
   }),
 );
-const storedTokenOf = Schema.decodeUnknownOption(StoredToken);
-const blobOf = Schema.encodeSync(StoredToken);
+const StoredTaggedOAuthToken = Schema.fromJsonString(
+  Schema.Struct({
+    kind: Schema.Literal("oauth"),
+    accessToken: Schema.String,
+    refreshToken: Schema.OptionFromNullOr(Schema.String),
+    scopes: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
+  }),
+);
+
+/** Sealed GitHub App installation credential, refreshed automatically via App JWT before its 1-hour expiry. */
+const StoredGitHubAppToken = Schema.fromJsonString(
+  Schema.Struct({
+    kind: Schema.Literal("github-app"),
+    accessToken: Schema.String,
+    installationId: Schema.Int.check(Schema.isGreaterThan(0)),
+    appId: Schema.String,
+    owner: Schema.String,
+    ownerType: Schema.Literals(["Organization", "User"]),
+    permissions: Schema.Record(Schema.String, Schema.String),
+  }),
+);
+
+const storedAppTokenOf = Schema.decodeUnknownOption(StoredGitHubAppToken);
+const storedOAuthTokenOf = (blob: string) =>
+  Option.orElse(Schema.decodeUnknownOption(StoredTaggedOAuthToken)(blob), () => Schema.decodeUnknownOption(StoredOAuthToken)(blob));
+const oauthBlobOf = Schema.encodeSync(StoredOAuthToken);
+const appBlobOf = Schema.encodeSync(StoredGitHubAppToken);
 
 /** GitHub answers 200 for a refused exchange too, with `error` in the body. */
 const TokenAnswer = Schema.fromJsonString(
@@ -101,23 +146,54 @@ const TokenAnswer = Schema.fromJsonString(
   }),
 );
 
+const InstallationAnswer = Schema.fromJsonString(
+  Schema.Struct({
+    id: Schema.Int.check(Schema.isGreaterThan(0)),
+    account: Schema.Struct({
+      login: Schema.String,
+      type: Schema.Literals(["Organization", "User"]),
+    }),
+    permissions: Schema.Record(Schema.String, Schema.String),
+    suspended_at: Schema.OptionFromOptionalNullOr(Schema.String),
+  }),
+);
+
+const InstallationTokenAnswer = Schema.fromJsonString(
+  Schema.Struct({
+    token: Schema.String,
+    expires_at: Schema.String,
+    permissions: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.String)),
+  }),
+);
+
 const User = Schema.fromJsonString(Schema.Struct({ id: Schema.Number, login: Schema.String }));
 
 const namesOf = (scope: string): ReadonlyArray<string> => scope.split(/[\s,]+/).filter((name) => name !== "" && name !== EXPIRING_TOKEN_SCOPE);
 
-/** The scopes a sealed credential holds. */
-export const scopesOf = (blob: string): ReadonlyArray<string> =>
-  pipe(storedTokenOf(blob), Option.match({ onNone: () => [], onSome: ({ scopes }) => Option.getOrElse(scopes, () => SCOPES_BEFORE_THEY_WERE_STORED) }));
+/** The OAuth scopes a sealed credential holds (empty for non-OAuth or unreadable blobs). */
+export const scopesOf = (blob: string): ReadonlyArray<string> => {
+  if (Option.isSome(storedAppTokenOf(blob))) return [];
+  return pipe(
+    storedOAuthTokenOf(blob),
+    Option.match({ onNone: () => [], onSome: ({ scopes }) => Option.getOrElse(scopes, () => SCOPES_BEFORE_THEY_WERE_STORED) }),
+  );
+};
 
 /** The token GitHub's own calls carry, out of a sealed blob. A blob this connector didn't write holds none. */
-export const tokenOf = (blob: string): GitHubToken =>
-  pipe(
-    storedTokenOf(blob),
+export const tokenOf = (blob: string): GitHubToken => {
+  const maybeApp = storedAppTokenOf(blob);
+  if (Option.isSome(maybeApp)) {
+    const { accessToken, installationId, appId, owner, ownerType } = maybeApp.value;
+    return { kind: "github-app", accessToken, maybeRefreshToken: Option.none(), installationId, appId, owner, ownerType };
+  }
+  return pipe(
+    storedOAuthTokenOf(blob),
     Option.match({
       onNone: (): GitHubToken => ({ accessToken: "", maybeRefreshToken: Option.none() }),
       onSome: ({ accessToken, refreshToken }) => ({ accessToken, maybeRefreshToken: refreshToken }),
     }),
   );
+};
 
 /** Every secret in the token. Never an empty text, which every answer would hold. */
 export const secretsOf = ({ accessToken, maybeRefreshToken }: GitHubToken): ReadonlyArray<string> =>
@@ -126,6 +202,11 @@ export const secretsOf = ({ accessToken, maybeRefreshToken }: GitHubToken): Read
 /** Ends this one token at GitHub. One already ended is fine. */
 export function* endToken(token: GitHubToken): Effect.fn.Return<void, GitHubFailure, GitHubHttp> {
   const http = yield* GitHubHttp;
+  if (isGitHubAppToken(token)) {
+    const answer = yield* http.endInstallationToken(token);
+    if (!succeeded(answer) && answer.status !== 401 && answer.status !== 404) return yield* unexpected({ answer, doing: "ending the installation token" });
+    return;
+  }
   const answer = yield* http.endToken(token);
   if (!succeeded(answer) && answer.status !== 404 && answer.status !== 422) return yield* unexpected({ answer, doing: "ending the token" });
 }
@@ -174,24 +255,152 @@ function* askForToken({
   return {
     token,
     credential: {
-      blob: blobOf({ accessToken: token.accessToken, refreshToken: token.maybeRefreshToken, scopes: Option.some(scopes) }),
+      blob: oauthBlobOf({ accessToken: token.accessToken, refreshToken: token.maybeRefreshToken, scopes: Option.some(scopes) }),
       maybeExpiresAt: Option.map(body.expires_in, (seconds) => askedAt + seconds * 1000),
       refreshable: Option.isSome(body.refresh_token),
     },
   };
 }
 
+const refusalWithCode = (code: keyof typeof deviceRefusals): GitHubFailure =>
+  new GitHubFailure({ message: deviceRefusals[code], maybeCode: Option.some(code), signInExpired: false });
+
+/** Mints a 1-hour installation access token for `installationId` using the configured GitHub App private key. */
+function* mintInstallationToken({
+  installationId,
+  appId,
+  owner,
+  ownerType,
+  fallbackPermissions,
+  appJwt,
+  doing,
+}: {
+  readonly installationId: number;
+  readonly appId: string;
+  readonly owner: string;
+  readonly ownerType: "Organization" | "User";
+  readonly fallbackPermissions: Readonly<Record<string, string>>;
+  readonly appJwt: string;
+  readonly doing: string;
+}): Effect.fn.Return<{ readonly credential: Credential; readonly permissions: Readonly<Record<string, string>> }, GitHubFailure, GitHubHttp> {
+  const http = yield* GitHubHttp;
+  const answer = yield* http.appPost({
+    appJwt,
+    path: ["app", "installations", String(installationId), "access_tokens"],
+    body: {},
+  });
+  if (answer.status === 404) {
+    return yield* new GitHubFailure({
+      message: `${doing}: the GitHub App installation no longer exists`,
+      maybeCode: Option.none(),
+      signInExpired: true,
+    });
+  }
+  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
+  const minted = yield* decoded({ schema: InstallationTokenAnswer, answer, doing });
+  const expiresAt = Date.parse(minted.expires_at);
+  if (!Number.isFinite(expiresAt) || minted.token.length === 0) {
+    return yield* gitHubFailure(`${doing}: GitHub returned an invalid installation access token`);
+  }
+  const permissions = Option.getOrElse(minted.permissions, () => fallbackPermissions);
+  return {
+    permissions,
+    credential: {
+      blob: appBlobOf({
+        kind: "github-app",
+        accessToken: minted.token,
+        installationId,
+        appId,
+        owner,
+        ownerType,
+        permissions,
+      }),
+      maybeExpiresAt: Option.some(expiresAt),
+      refreshable: true,
+    },
+  };
+}
+
+function* exchangeGitHubApp({
+  owner,
+  requested,
+  maybeAppConfig,
+}: {
+  readonly owner: string;
+  readonly requested: ReadonlyArray<RequestedResource>;
+  readonly maybeAppConfig: Option.Option<GitHubAppConfig>;
+}): Effect.fn.Return<
+  {
+    readonly credential: Credential;
+    readonly account: { readonly id: string; readonly name: string };
+    readonly covers: ReadonlyArray<RequestedResource>;
+  },
+  GitHubFailure,
+  GitHubHttp
+> {
+  const doing = "connecting Jive GitHub App";
+  if (Option.isNone(maybeAppConfig)) return yield* refusalWithCode("appNotConfigured");
+  const appConfig = maybeAppConfig.value;
+  const appJwt = yield* pipe(
+    signGitHubAppJwt({ appId: appConfig.appId, privateKey: appConfig.privateKey, nowMs: Date.now() }),
+    Effect.mapError(() => refusalWithCode("appNotConfigured")),
+  );
+  const http = yield* GitHubHttp;
+  let answer = yield* http.appRead({ appJwt, path: ["orgs", owner, "installation"] });
+  if (answer.status === 404) {
+    answer = yield* http.appRead({ appJwt, path: ["users", owner, "installation"] });
+  }
+  if (answer.status === 404) return yield* refusalWithCode("installationPending");
+  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
+  const installation = yield* decoded({ schema: InstallationAnswer, answer, doing });
+  if (Option.isSome(installation.suspended_at)) return yield* refusalWithCode("installationSuspended");
+  if (installation.account.login.toLowerCase() !== owner.toLowerCase()) {
+    return yield* gitHubFailure(`${doing}: GitHub returned installation for ${installation.account.login}, not ${owner}`);
+  }
+  const missing = missingGitHubAppPermissions({ requested, granted: installation.permissions });
+  if (missing.length > 0) return yield* refusalWithCode("missingPermissions");
+  const { credential, permissions } = yield* mintInstallationToken({
+    installationId: installation.id,
+    appId: appConfig.appId,
+    owner: installation.account.login,
+    ownerType: installation.account.type,
+    fallbackPermissions: installation.permissions,
+    appJwt,
+    doing,
+  });
+  return {
+    credential,
+    account: { id: `app:${installation.id}`, name: `${GITHUB_APP_BOT_LOGIN} (${installation.account.login})` },
+    covers: [...githubAppResourceTypesCoveredBy(permissions)],
+  };
+}
+
 export function* exchange({
   blob,
   scopes,
+  requested,
+  maybeAppConfig,
 }: {
   readonly blob: string;
   readonly scopes: ReadonlyArray<string>;
-}): Effect.fn.Return<{ readonly credential: Credential; readonly account: { readonly id: string; readonly name: string } }, GitHubFailure, GitHubHttp> {
+  readonly requested: ReadonlyArray<RequestedResource>;
+  readonly maybeAppConfig: Option.Option<GitHubAppConfig>;
+}): Effect.fn.Return<
+  {
+    readonly credential: Credential;
+    readonly account: { readonly id: string; readonly name: string };
+    readonly covers: ReadonlyArray<RequestedResource>;
+  },
+  GitHubFailure,
+  GitHubHttp
+> {
   const doing = "connecting GitHub";
   const maybeBrought = Schema.decodeUnknownOption(ConnectBlob)(blob);
   if (Option.isNone(maybeBrought)) return yield* gitHubFailure(`${doing}: what the connect code brought isn't a GitHub sign-in`);
   const brought = maybeBrought.value;
+  if ("kind" in brought) {
+    return yield* exchangeGitHubApp({ owner: brought.owner, requested, maybeAppConfig });
+  }
   const request =
     "deviceCode" in brought
       ? TokenRequest.DeviceCode({ deviceCode: brought.deviceCode })
@@ -207,11 +416,41 @@ export function* exchange({
     // A connection is stored only with its account, so a token whose account can't be read isn't left behind.
     Effect.tapError(() => Effect.ignore(Effect.gen(() => endToken(token)))),
   );
-  return { credential, account: { id: String(account.id), name: account.login } };
+  return {
+    credential,
+    account: { id: String(account.id), name: account.login },
+    covers: [...resourceTypesCoveredBy(scopesOf(credential.blob))],
+  };
 }
 
-export function* refresh({ blob }: { readonly blob: string }): Effect.fn.Return<Credential, GitHubFailure, GitHubHttp> {
+export function* refresh({
+  blob,
+  maybeAppConfig,
+}: {
+  readonly blob: string;
+  readonly maybeAppConfig: Option.Option<GitHubAppConfig>;
+}): Effect.fn.Return<Credential, GitHubFailure, GitHubHttp> {
   const doing = "renewing the GitHub sign-in";
+  const maybeApp = storedAppTokenOf(blob);
+  if (Option.isSome(maybeApp)) {
+    const stored = maybeApp.value;
+    if (Option.isNone(maybeAppConfig)) return yield* refusalWithCode("appNotConfigured");
+    const appConfig = maybeAppConfig.value;
+    const appJwt = yield* pipe(
+      signGitHubAppJwt({ appId: appConfig.appId, privateKey: appConfig.privateKey, nowMs: Date.now() }),
+      Effect.mapError(() => refusalWithCode("appNotConfigured")),
+    );
+    const { credential } = yield* mintInstallationToken({
+      installationId: stored.installationId,
+      appId: appConfig.appId,
+      owner: stored.owner,
+      ownerType: stored.ownerType,
+      fallbackPermissions: stored.permissions,
+      appJwt,
+      doing,
+    });
+    return credential;
+  }
   const { maybeRefreshToken } = tokenOf(blob);
   if (Option.isNone(maybeRefreshToken)) return yield* gitHubFailure(`${doing}: the credential has no refresh token`);
   // GitHub renews a token with the scopes it had, so the renewed one must still have exactly those.

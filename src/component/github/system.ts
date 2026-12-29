@@ -1,9 +1,10 @@
 import { Effect, Layer, Option, pipe } from "effect";
 import type { OperationArgs, SystemError } from "jive-abstract-connector";
 import type { gitHost } from "jive-resource-provider-git-host";
-import { githubIdentity } from "../../identity";
+import { GITHUB_APP_OPTION_ID, githubIdentity } from "../../identity";
+import { readGitHubAppConfigFromEnv, type GitHubAppConfig } from "./appAuth";
 import { checkRuns } from "./checkRuns";
-import { credentialFor, LEGACY_RESOURCE_TYPES, resourceTypesCoveredBy, type RequestedResource } from "./credential";
+import { credentialFor, githubAppCredentialFor, LEGACY_RESOURCE_TYPES, type RequestedResource } from "./credential";
 import { gitHubFailure, ofConnection, type GitHubFailure } from "./failure";
 import { gitHubHttpLayer, type GitHubAddresses } from "./http/impl";
 import type { GitHubHttp, GitHubToken } from "./http/interface";
@@ -35,7 +36,7 @@ type Merged = Omit<pullRequests.PullRequestMerge, "maybeMethod" | "maybeCommitTi
  * GitHub as a connector's system: what `defineConnector` runs, each function after the grant it needs was checked. The
  * token is only ever in memory, and no function answers with it.
  */
-export const gitHubSystem = (addresses: () => GitHubAddresses) => {
+export const gitHubSystem = (addresses: () => GitHubAddresses, maybeAppConfig: () => Option.Option<GitHubAppConfig> = readGitHubAppConfigFromEnv) => {
   const run = <A>(step: () => Effect.fn.Return<A, GitHubFailure, GitHubHttp>): Effect.Effect<A, GitHubFailure> =>
     pipe(Effect.gen(step), Effect.provide(Layer.suspend(() => gitHubHttpLayer(addresses()))));
   const byName =
@@ -51,15 +52,19 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
       run(function* () {
         const asked = credentialFor({ requested });
         if (asked.status === "refused") return yield* gitHubFailure(asked.reason);
-        const exchanged = yield* signIn.exchange({ blob, scopes: asked.scopes });
-        return { ...exchanged, covers: [...resourceTypesCoveredBy(signIn.scopesOf(exchanged.credential.blob))] };
+        return yield* signIn.exchange({ blob, scopes: asked.scopes, requested, maybeAppConfig: maybeAppConfig() });
       }),
-    refresh: (input: { readonly blob: string }) => ofConnection(run(() => signIn.refresh(input))),
+    refresh: (input: { readonly blob: string }) => ofConnection(run(() => signIn.refresh({ blob: input.blob, maybeAppConfig: maybeAppConfig() }))),
     end: (input: { readonly token: GitHubToken }) => run(() => signIn.endToken(input.token)),
     secretsOf: (token: GitHubToken): ReadonlyArray<string> => signIn.secretsOf(token),
     tokenOf: (blob: string): GitHubToken => signIn.tokenOf(blob),
-    credentialFor: (input: { readonly requested: ReadonlyArray<RequestedResource> }) => {
-      const asked = credentialFor(input);
+    credentialFor: (input: { readonly requested: ReadonlyArray<RequestedResource>; readonly maybeMethod: Option.Option<string> }) => {
+      if (Option.contains(input.maybeMethod, GITHUB_APP_OPTION_ID)) {
+        const asked = githubAppCredentialFor({ requested: input.requested });
+        if (asked.status === "refused") throw new Error(asked.reason);
+        return { request: { scopes: [...asked.scopes], parameters: { ...asked.parameters } }, warning: asked.warning };
+      }
+      const asked = credentialFor({ requested: input.requested });
       if (asked.status === "refused") throw new Error(asked.reason);
       return { request: { scopes: [...asked.scopes], parameters: {} }, warning: asked.warning };
     },

@@ -1,10 +1,17 @@
-export { githubIdentity } from "../identity";
+export { GITHUB_APP_OPTION_ID, GITHUB_PERSONAL_ACCOUNT_OPTION_ID, githubIdentity } from "../identity";
+export { GITHUB_APP_BOT_LOGIN, GITHUB_APP_DEFAULT_ID, GITHUB_APP_INSTALL_URL, GITHUB_APP_SLUG } from "../component/github/appAuth";
 export {
   credentialFor,
   EVERY_RESOURCE_TYPE,
+  githubAppCredentialFor,
+  githubAppResourceTypesCoveredBy,
+  missingGitHubAppPermissions,
   resourceTypesCoveredBy,
   type CredentialRequest,
+  type GitHubAppCredentialRequest,
+  type GitHubAppPermissionLevel,
+  type GitHubAppPermissionName,
   type RequestedResource,
   type Scope,
 } from "../component/github/credential";
-export type { GitHubToken } from "../component/github/http/interface";
+export type { GitHubAppInstallationToken, GitHubOAuthToken, GitHubToken } from "../component/github/http/interface";

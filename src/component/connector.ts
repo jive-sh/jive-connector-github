@@ -1,7 +1,8 @@
 import { Option } from "effect";
-import { defineConnector } from "jive-abstract-connector";
+import { connectionOptionsOf, defineConnector } from "jive-abstract-connector";
 import { gitHost } from "jive-resource-provider-git-host";
 import { staticSiteHost } from "jive-resource-provider-static-site-host";
+import { githubIdentity } from "../identity";
 import { GITHUB } from "./github/http/impl";
 import type { GitHubToken } from "./github/http/interface";
 import { gitHubSystem } from "./github/system";
@@ -16,5 +17,6 @@ export const github = gitHubSystem(() => ({
 export const connector: ReturnType<typeof defineConnector<readonly [typeof gitHost, typeof staticSiteHost], GitHubToken>> = defineConnector({
   providers: [gitHost, staticSiteHost],
   system: github,
+  connectionOptions: connectionOptionsOf(githubIdentity.signIn),
   requireAccountActivation: () => Option.contains(Option.fromUndefinedOr(process.env["REQUIRE_ACCOUNT_ACTIVATION"]), "true"),
 });

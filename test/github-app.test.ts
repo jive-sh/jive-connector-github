@@ -1,0 +1,607 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { createPrivateKey } from "node:crypto";
+import { convexTest, type TestConvex } from "convex-test";
+import { makeFunctionReference } from "convex/server";
+import { Array as Arr, Effect, Option, Result, Schema } from "effect";
+import { Base64, Base64Url } from "effect/encoding";
+import {
+  GITHUB_APP_BOT_LOGIN,
+  GITHUB_APP_DEFAULT_ID,
+  GITHUB_APP_INSTALL_URL,
+  GITHUB_APP_OPTION_ID,
+  GITHUB_PERSONAL_ACCOUNT_OPTION_ID,
+  githubAppCredentialFor,
+  githubAppResourceTypesCoveredBy,
+  missingGitHubAppPermissions,
+} from "../src/client/index";
+import { importGitHubAppPrivateKey, signGitHubAppJwt } from "../src/component/github/appAuth";
+import { EVERY_RESOURCE_TYPE } from "../src/component/github/credential";
+import { isGitHubAppToken } from "../src/component/github/http/interface";
+import { scopesOf, tokenOf } from "../src/component/github/signIn";
+import schema from "../src/component/schema";
+import { CODE, FakeGitHub, REDIRECT, VERIFIER } from "./fake-github";
+
+/**
+ * Dual-option GitHub connector tests covering `jive-app` (RS256 App JWT via Web Crypto, installation polling,
+ * fine-grained permission verification, 1-hour installation token minting/refresh, revocation) and backwards
+ * compatibility with `personal-account` OAuth connections and legacy blobs.
+ */
+
+const modules = {
+  "/convex/_generated/api.js": async () => ({}),
+  "/convex/connection.ts": () => import("../src/component/connection"),
+  "/convex/deviceSignIn.ts": () => import("../src/component/deviceSignIn"),
+  "/convex/organizations.ts": () => import("../src/component/organizations"),
+  "/convex/pullRequests.ts": () => import("../src/component/pullRequests"),
+  "/convex/repositories.ts": () => import("../src/component/repositories"),
+  "/convex/sites.ts": () => import("../src/component/sites"),
+};
+
+const ENVIRONMENT = ["CONNECTION_KEY", "GITHUB_API_URL", "GITHUB_WEB_URL", "GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY"] as const;
+const savedEnv = ENVIRONMENT.map((name) => ({ name, maybeValue: Option.fromUndefinedOr(process.env[name]) }));
+
+const ORGANIZATION = { provider: "git-host", resourceType: "organization" };
+const REPOSITORY = { provider: "git-host", resourceType: "repository" };
+const PULL_REQUEST = { provider: "git-host", resourceType: "pullRequest" };
+const SITE = { provider: "static-site-host", resourceType: "site" };
+
+const FULL_APP_PERMISSIONS: Readonly<Record<string, string>> = {
+  actions: "write",
+  administration: "write",
+  checks: "read",
+  contents: "write",
+  issues: "write",
+  members: "read",
+  metadata: "read",
+  pages: "write",
+  pull_requests: "write",
+};
+
+const toPem = (label: string, bytes: Uint8Array): string => {
+  const b64 = Base64.encode(bytes);
+  const lines = Option.getOrElse(Option.fromNullOr(b64.match(/.{1,64}/g)), () => []);
+  return `-----BEGIN ${label}-----\n${lines.join("\n")}\n-----END ${label}-----\n`;
+};
+
+let pkcs8Pem = "";
+let pkcs1Pem = "";
+let base64Pem = "";
+let publicKey: CryptoKey;
+
+beforeAll(async () => {
+  const keyPair = await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true,
+    ["sign", "verify"],
+  );
+  publicKey = keyPair.publicKey;
+  const pkcs8Bytes = new Uint8Array(await crypto.subtle.exportKey("pkcs8", keyPair.privateKey));
+  pkcs8Pem = toPem("PRIVATE KEY", pkcs8Bytes);
+  // Convert to PKCS#1 (`BEGIN RSA PRIVATE KEY`), which is the format GitHub App private key downloads ship in.
+  const pkcs1Exported = createPrivateKey(pkcs8Pem).export({ type: "pkcs1", format: "pem" });
+  pkcs1Pem = typeof pkcs1Exported === "string" ? pkcs1Exported : new TextDecoder().decode(pkcs1Exported);
+  base64Pem = Base64.encode(new TextEncoder().encode(pkcs1Pem));
+});
+
+afterAll(() => {
+  for (const { name, maybeValue } of savedEnv) {
+    delete process.env[name];
+    if (Option.isSome(maybeValue)) process.env[name] = maybeValue.value;
+  }
+});
+
+describe("Web Crypto RS256 GitHub App JWT signing", () => {
+  const verifyJwt = async (jwt: string, expectedIss: string) => {
+    const parts = jwt.split(".");
+    expect(parts).toHaveLength(3);
+    const maybeParts = Option.all([Arr.get(parts, 0), Arr.get(parts, 1), Arr.get(parts, 2)]);
+    if (Option.isNone(maybeParts)) throw new Error("malformed jwt");
+    const [headerB64, payloadB64, sigB64] = maybeParts.value;
+    const header = Base64Url.decode(headerB64);
+    const payload = Base64Url.decode(payloadB64);
+    const sig = Base64Url.decode(sigB64);
+    if (Result.isFailure(header) || Result.isFailure(payload) || Result.isFailure(sig)) throw new Error("bad base64url");
+    expect(JSON.parse(new TextDecoder().decode(header.success))).toEqual({ alg: "RS256", typ: "JWT" });
+    const claims = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Struct({ iss: Schema.String, iat: Schema.Number, exp: Schema.Number })))(
+      new TextDecoder().decode(payload.success),
+    );
+    expect(claims.iss).toBe(expectedIss);
+    expect(claims.exp - claims.iat).toBe(600);
+    const sigBytes = new Uint8Array(new ArrayBuffer(sig.success.byteLength));
+    sigBytes.set(sig.success);
+    const ok = await crypto.subtle.verify({ name: "RSASSA-PKCS1-v1_5" }, publicKey, sigBytes, new TextEncoder().encode(`${headerB64}.${payloadB64}`));
+    expect(ok).toBe(true);
+  };
+
+  test("signs valid RS256 JWTs from PKCS#8 PEM, PKCS#1 PEM, escaped-newline PEM, and single-line base64 PEM", async () => {
+    const nowMs = Date.now();
+    for (const keyText of [pkcs8Pem, pkcs1Pem, pkcs8Pem.replaceAll("\n", "\\n"), base64Pem]) {
+      const jwt = await Effect.runPromise(signGitHubAppJwt({ appId: GITHUB_APP_DEFAULT_ID, privateKey: keyText, nowMs }));
+      await verifyJwt(jwt, GITHUB_APP_DEFAULT_ID);
+    }
+  });
+
+  test("rejects malformed private keys without leaking key text", async () => {
+    const secretJunk = "SUPER_SECRET_INVALID_KEY_MATERIAL_12345";
+    const result = await Effect.runPromise(Effect.result(importGitHubAppPrivateKey(secretJunk)));
+    expect(Result.isFailure(result)).toBe(true);
+    if (Result.isFailure(result)) {
+      expect(result.failure.message).not.toContain(secretJunk);
+    }
+  });
+});
+
+describe("GitHub App fine-grained permissions and legacy blob compatibility", () => {
+  test.each([
+    { name: "organization", requested: [ORGANIZATION], scopes: ["members:read"] },
+    {
+      name: "repository",
+      requested: [REPOSITORY],
+      scopes: ["actions:write", "administration:write", "checks:read", "contents:write", "metadata:read"],
+    },
+    {
+      name: "pullRequest",
+      requested: [PULL_REQUEST],
+      scopes: ["contents:write", "issues:write", "metadata:read", "pull_requests:write"],
+    },
+    { name: "site", requested: [SITE], scopes: ["contents:write", "metadata:read", "pages:write"] },
+    {
+      name: "all resources",
+      requested: EVERY_RESOURCE_TYPE,
+      scopes: [
+        "actions:write",
+        "administration:write",
+        "checks:read",
+        "contents:write",
+        "issues:write",
+        "members:read",
+        "metadata:read",
+        "pages:write",
+        "pull_requests:write",
+      ],
+    },
+  ])("computes exact fine-grained GitHub App permissions for $name", ({ requested, scopes }) => {
+    const answer = githubAppCredentialFor({ requested });
+    expect(answer.status).toBe("requested");
+    if (answer.status !== "requested") throw new Error(answer.reason);
+    expect(answer.scopes).toEqual(scopes);
+    expect(answer.parameters).toEqual({ app: "jive-sh", appId: GITHUB_APP_DEFAULT_ID, method: GITHUB_APP_OPTION_ID });
+    expect(answer.warning).toContain(GITHUB_APP_BOT_LOGIN);
+  });
+
+  test("respects read < write < admin permission hierarchy when checking coverage", () => {
+    expect(githubAppResourceTypesCoveredBy(FULL_APP_PERMISSIONS)).toEqual(EVERY_RESOURCE_TYPE);
+    expect(githubAppResourceTypesCoveredBy({ metadata: "read", pages: "admin", contents: "write" })).toEqual([SITE]);
+    expect(githubAppResourceTypesCoveredBy({ metadata: "read", pages: "read", contents: "write" })).toEqual([]);
+    expect(missingGitHubAppPermissions({ requested: [SITE], granted: { metadata: "read", pages: "read", contents: "write" } })).toEqual(["pages:write"]);
+  });
+
+  test("reads legacy OAuth blobs (no kind), tagged OAuth blobs, and github-app blobs cleanly", () => {
+    const legacy = '{"accessToken":"gho_legacy","refreshToken":"ghr_legacy","scopes":["repo","read:org"]}';
+    const tagged = '{"kind":"oauth","accessToken":"gho_tagged","refreshToken":null,"scopes":["repo"]}';
+    const app = JSON.stringify({
+      kind: "github-app",
+      accessToken: "ghs_app",
+      installationId: 777,
+      appId: GITHUB_APP_DEFAULT_ID,
+      owner: "acme",
+      ownerType: "Organization",
+      permissions: FULL_APP_PERMISSIONS,
+    });
+
+    const legacyToken = tokenOf(legacy);
+    expect(isGitHubAppToken(legacyToken)).toBe(false);
+    expect(legacyToken).toEqual({ accessToken: "gho_legacy", maybeRefreshToken: Option.some("ghr_legacy") });
+    expect(scopesOf(legacy)).toEqual(["repo", "read:org"]);
+
+    const taggedToken = tokenOf(tagged);
+    expect(isGitHubAppToken(taggedToken)).toBe(false);
+    expect(taggedToken).toEqual({ accessToken: "gho_tagged", maybeRefreshToken: Option.none() });
+    expect(scopesOf(tagged)).toEqual(["repo"]);
+
+    const appToken = tokenOf(app);
+    expect(isGitHubAppToken(appToken)).toBe(true);
+    expect(appToken).toEqual({
+      kind: "github-app",
+      accessToken: "ghs_app",
+      maybeRefreshToken: Option.none(),
+      installationId: 777,
+      appId: GITHUB_APP_DEFAULT_ID,
+      owner: "acme",
+      ownerType: "Organization",
+    });
+    expect(scopesOf(app)).toEqual([]);
+  });
+});
+
+describe("dual-option GitHub component with Jive GitHub App", () => {
+  let github: FakeGitHub;
+  let t: TestConvex<typeof schema>;
+
+  const run = (name: string, args: Readonly<Record<string, unknown>>): Promise<unknown> => t.action(makeFunctionReference<"action">(name), args);
+  const ask = (name: string, args: Readonly<Record<string, unknown>>): Promise<unknown> => t.query(makeFunctionReference<"query">(name), args);
+  const mutate = (name: string, args: Readonly<Record<string, unknown>>): Promise<unknown> => t.mutation(makeFunctionReference<"mutation">(name), args);
+  const started = Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("started"), requestId: Schema.String }));
+  const connected = Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("connected"), connectionId: Schema.String, account: Schema.String }));
+
+  const permitPoll = () =>
+    t.run(async ({ db }) => {
+      for (const { _id, state } of await db.query("deviceSignIns").withIndex("by_creation_time").take(256)) {
+        if (state.status === "waiting") await db.patch(_id, { state: { ...state, pollAt: Date.now() - 1 } });
+      }
+    });
+
+  beforeEach(() => {
+    github = new FakeGitHub();
+    github.maybeAppPublicKey = Option.some(publicKey);
+    process.env["CONNECTION_KEY"] = `1:${btoa(String.fromCharCode(...new Uint8Array(32).fill(9)))}`;
+    process.env["GITHUB_API_URL"] = github.address;
+    process.env["GITHUB_WEB_URL"] = github.address;
+    process.env["GITHUB_APP_ID"] = GITHUB_APP_DEFAULT_ID;
+    process.env["GITHUB_APP_PRIVATE_KEY"] = base64Pem;
+    t = convexTest(schema, modules);
+  });
+
+  afterEach(() => github.stop());
+
+  test("connection:options lists both options and connection:request / deviceSignIn:start enforce method selection", async () => {
+    expect(await ask("connection:options", {})).toEqual([
+      {
+        id: GITHUB_PERSONAL_ACCOUNT_OPTION_ID,
+        label: "Personal account",
+        description: "Sign in with your GitHub account via device authorization (OAuth)",
+        inputs: [],
+        steps: [{ kind: "device-code" }, { kind: "done" }],
+      },
+      {
+        id: GITHUB_APP_OPTION_ID,
+        label: "Jive GitHub App",
+        description: "Install the jive.sh GitHub App (jive-sh[bot]) for org-level permissions and higher rate limits",
+        inputs: [{ name: "organization", input: { _tag: "FreeText" } }],
+        steps: [{ kind: "device-code" }, { kind: "done" }],
+      },
+    ]);
+
+    expect(await ask("connection:request", { requested: [REPOSITORY] })).toEqual({
+      status: "refused",
+      reason: "github requires a connection option (method); valid options: personal-account, jive-app",
+    });
+    expect(await ask("connection:request", { requested: [REPOSITORY], method: "token" })).toEqual({
+      status: "refused",
+      reason: 'github has no connection option "token"; valid options: personal-account, jive-app',
+    });
+    expect(await ask("connection:request", { requested: [REPOSITORY], method: GITHUB_APP_OPTION_ID })).toMatchObject({
+      status: "ready",
+      request: {
+        scopes: ["actions:write", "administration:write", "checks:read", "contents:write", "metadata:read"],
+        parameters: { app: "jive-sh", appId: GITHUB_APP_DEFAULT_ID, method: GITHUB_APP_OPTION_ID },
+      },
+    });
+    expect(await run("deviceSignIn:start", { owner: "u1", organization: "org", requested: [REPOSITORY] })).toEqual({
+      status: "refused",
+      reason: "GitHub requires a connection option (method); valid options: personal-account, jive-app.",
+    });
+    expect(await run("deviceSignIn:start", { owner: "u1", organization: "org", requested: [REPOSITORY], method: "pat" })).toEqual({
+      status: "refused",
+      reason: 'GitHub has no connection option "pat"; valid options: personal-account, jive-app.',
+    });
+    expect(github.seen).toEqual([]);
+  });
+
+  test("refuses jive-app start cleanly when GITHUB_APP_PRIVATE_KEY is missing or invalid", async () => {
+    delete process.env["GITHUB_APP_PRIVATE_KEY"];
+    expect(
+      await run("deviceSignIn:start", {
+        owner: "u1",
+        organization: "org",
+        inputs: { organization: "acme" },
+        requested: [REPOSITORY],
+        method: GITHUB_APP_OPTION_ID,
+      }),
+    ).toEqual({
+      status: "refused",
+      reason: "Jive GitHub App is not configured on this server (GITHUB_APP_PRIVATE_KEY is missing or invalid).",
+    });
+
+    process.env["GITHUB_APP_PRIVATE_KEY"] = "not-a-valid-key";
+    expect(
+      await run("deviceSignIn:start", {
+        owner: "u1",
+        organization: "org",
+        inputs: { organization: "acme" },
+        requested: [REPOSITORY],
+        method: GITHUB_APP_OPTION_ID,
+      }),
+    ).toEqual({
+      status: "refused",
+      reason: "Jive GitHub App is not configured on this server (GITHUB_APP_PRIVATE_KEY is missing or invalid).",
+    });
+    expect(github.seen).toEqual([]);
+  });
+
+  test("completes full jive-app install polling, permission check, resource access, automatic refresh, coexistence, and token revocation", async () => {
+    github.add({ owner: "acme", name: "site" });
+    const uses = [{ organization: "org", reach: ["acme"] }];
+
+    const begunReply = await run("deviceSignIn:start", {
+      owner: "owner-1",
+      organization: "org",
+      inputs: { organization: "acme" },
+      requested: EVERY_RESOURCE_TYPE,
+      method: GITHUB_APP_OPTION_ID,
+    });
+    expect(begunReply).toMatchObject({
+      status: "started",
+      userCode: "",
+      verificationUrl: GITHUB_APP_INSTALL_URL,
+      verificationUrlComplete: GITHUB_APP_INSTALL_URL,
+    });
+    const { requestId } = started(begunReply);
+
+    // 1. Not installed yet -> poll returns pending (retries).
+    await permitPoll();
+    expect(await run("deviceSignIn:poll", { owner: "owner-1", requestId, organization: "org", uses })).toEqual({
+      status: "pending",
+      pollAfterMs: 5000,
+    });
+    expect(github.requests("GET")).toEqual(["/orgs/acme/installation", "/users/acme/installation"]);
+
+    // 2. Installed, but missing `pages: write` -> refuses cleanly without minting an installation token.
+    github.installations.push({
+      id: 9001,
+      owner: "acme",
+      ownerType: "Organization",
+      permissions: { ...FULL_APP_PERMISSIONS, pages: "read" },
+      maybeSuspendedAt: Option.none(),
+    });
+    await permitPoll();
+    const missingPermReply = await run("deviceSignIn:poll", { owner: "owner-1", requestId, organization: "org", uses });
+    expect(missingPermReply).toEqual({
+      status: "refused",
+      reason: expect.stringContaining("missing required permissions"),
+    });
+    expect(github.requests("POST")).toEqual([]);
+
+    // 3. Grant full permissions, start a fresh sign-in (with empty inputs so it discovers `acme` from reach!), and complete!
+    const inst = Option.getOrThrow(Arr.head(github.installations));
+    inst.permissions = FULL_APP_PERMISSIONS;
+    const begun2 = started(
+      await run("deviceSignIn:start", {
+        owner: "owner-1",
+        organization: "org",
+        requested: EVERY_RESOURCE_TYPE,
+        method: GITHUB_APP_OPTION_ID,
+      }),
+    );
+    await permitPoll();
+    const connectedReply = connected(await run("deviceSignIn:poll", { owner: "owner-1", requestId: begun2.requestId, organization: "org", uses }));
+    expect(connectedReply.account).toBe(`${GITHUB_APP_BOT_LOGIN} (acme)`);
+    expect(github.requests("POST")).toEqual(["/app/installations/9001/access_tokens"]);
+
+    // Account is immediately Connected (no personal SSH key step needed for GitHub App).
+    const accounts = Schema.decodeUnknownSync(
+      Schema.Array(
+        Schema.Struct({
+          connection: Schema.String,
+          account: Schema.Struct({ id: Schema.String, name: Schema.String }),
+          status: Schema.Struct({ _tag: Schema.String }),
+        }),
+      ),
+    )(await ask("connection:forOrganization", { organization: "org" }));
+    expect(accounts).toEqual([
+      {
+        connection: connectedReply.connectionId,
+        account: { id: "app:9001", name: `${GITHUB_APP_BOT_LOGIN} (acme)` },
+        status: { _tag: "Connected" },
+      },
+    ]);
+
+    // Stored rows never leak the installation access token or private key.
+    const rawRows = JSON.stringify(await t.run(({ db }) => db.query("connections").withIndex("by_creation_time").take(256)));
+    expect(rawRows).not.toContain("ghs_installation-token");
+    expect(rawRows).not.toContain("PRIVATE KEY");
+
+    // Grant permissions and verify repositories:get + organizations:list work with the installation token.
+    await mutate("connection:allow", {
+      connection: connectedReply.connectionId,
+      organization: "org",
+      holder: "job:1",
+      grants: [
+        { resourceType: "repository", instance: "acme/site", permission: "read" },
+        { resourceType: "organization", instance: "*", permission: "read" },
+      ],
+    });
+    expect(
+      await run("repositories:get", {
+        connection: connectedReply.connectionId,
+        caller: { organization: "org", holder: "job:1" },
+        id: "acme/site",
+      }),
+    ).toMatchObject({ status: "found", resource: { id: "acme/site" } });
+    expect(
+      await run("organizations:get", {
+        connection: connectedReply.connectionId,
+        caller: { organization: "org", holder: "job:1" },
+        id: "acme",
+      }),
+    ).toEqual({
+      status: "found",
+      resource: { id: "acme", name: "acme", url: "https://github.com/acme" },
+    });
+
+    // Simulate near-expiry (< 60s remaining) and verify automatic installation token refresh via App JWT!
+    await t.run(async ({ db }) => {
+      for (const row of await db.query("connections").withIndex("by_creation_time").take(256)) {
+        await db.patch(row._id, { expiresAt: Date.now() + 1_000 });
+      }
+    });
+    github.seen = [];
+    expect(
+      await run("repositories:get", {
+        connection: connectedReply.connectionId,
+        caller: { organization: "org", holder: "job:1" },
+        id: "acme/site",
+      }),
+    ).toMatchObject({ status: "found", resource: { id: "acme/site" } });
+    expect(github.requests("POST")).toEqual(["/app/installations/9001/access_tokens"]);
+
+    // Coexistence: connect a personal-account OAuth connection to the same org without overwriting the GitHub App connection.
+    const oauthReply = await run("connection:connectShared", {
+      owner: "owner-1",
+      uses,
+      blob: JSON.stringify({ code: CODE, codeVerifier: VERIFIER, redirectUri: REDIRECT }),
+      requested: EVERY_RESOURCE_TYPE,
+    });
+    expect(oauthReply).toMatchObject({ status: "connected", account: { id: "42", name: "Person" } });
+    const bothAccounts = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ account: Schema.Struct({ id: Schema.String }) })))(
+      await ask("connection:forOrganization", { organization: "org" }),
+    );
+    expect(bothAccounts.map(({ account }) => account.id).sort()).toEqual(["42", "app:9001"]);
+
+    // Uninstalling the GitHub App causes the next refresh to mark the account SignInExpired.
+    github.installations = [];
+    await t.run(async ({ db }) => {
+      for (const row of await db.query("connections").withIndex("by_creation_time").take(256)) {
+        if (row.account.id === "app:9001") await db.patch(row._id, { expiresAt: Date.now() + 1_000 });
+      }
+    });
+    expect(
+      await run("repositories:get", {
+        connection: connectedReply.connectionId,
+        caller: { organization: "org", holder: "job:1" },
+        id: "acme/site",
+      }),
+    ).toMatchObject({ status: "refused" });
+    const afterUninstall = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ connection: Schema.String, status: Schema.Struct({ _tag: Schema.String }) })))(
+      await ask("connection:forOrganization", { organization: "org" }),
+    );
+    expect(afterUninstall).toContainEqual({ connection: connectedReply.connectionId, status: { _tag: "SignInExpired" } });
+  });
+
+  test("supports personal user installations (GET /users/{owner}/installation + /installation/repositories) and revokes token on single-org disconnect", async () => {
+    github.installations.push({
+      id: 9002,
+      owner: "ozyman42",
+      ownerType: "User",
+      permissions: FULL_APP_PERMISSIONS,
+      maybeSuspendedAt: Option.none(),
+    });
+    Object.assign(github.add({ owner: "ozyman42", name: "private-repo" }), { ownerId: 4242, visibility: "private" });
+
+    const begun = started(
+      await run("deviceSignIn:start", {
+        owner: "owner-2",
+        organization: "personal-org",
+        inputs: { organization: "ozyman42" },
+        requested: [REPOSITORY],
+        method: GITHUB_APP_OPTION_ID,
+      }),
+    );
+    await permitPoll();
+    const reply = connected(
+      await run("deviceSignIn:poll", {
+        owner: "owner-2",
+        requestId: begun.requestId,
+        organization: "personal-org",
+        uses: [{ organization: "personal-org", reach: ["*"] }],
+      }),
+    );
+    expect(reply.account).toBe(`${GITHUB_APP_BOT_LOGIN} (ozyman42)`);
+
+    await mutate("connection:allow", {
+      connection: reply.connectionId,
+      organization: "personal-org",
+      holder: "job:2",
+      grants: [{ resourceType: "repository", instance: "*", permission: "read" }],
+    });
+    expect(
+      await run("repositories:list", {
+        connection: reply.connectionId,
+        caller: { organization: "personal-org", holder: "job:2" },
+        parent: { organization: "ozyman42" },
+      }),
+    ).toMatchObject({
+      status: "listed",
+      resources: [expect.objectContaining({ id: "ozyman42/private-repo", visibility: "private" })],
+    });
+
+    // Disconnect revokes the installation access token via DELETE /installation/token (never /applications/{client_id}/token).
+    github.seen = [];
+    expect(
+      await run("connection:disconnect", {
+        connection: reply.connectionId,
+        organization: "personal-org",
+      }),
+    ).toEqual({ status: "disconnected" });
+    expect(github.requests("DELETE")).toEqual(["/installation/token"]);
+    expect(github.ended).toEqual(["ghs_installation-token-1"]);
+  });
+
+  test("lists the installed organization on wildcard reach and refuses suspended installations", async () => {
+    github.installations.push({
+      id: 9003,
+      owner: "acme",
+      ownerType: "Organization",
+      permissions: FULL_APP_PERMISSIONS,
+      maybeSuspendedAt: Option.some("2026-12-28T00:00:00Z"),
+    });
+    const begunSuspended = started(
+      await run("deviceSignIn:start", {
+        owner: "owner-3",
+        organization: "org-3",
+        inputs: { organization: "acme" },
+        requested: [ORGANIZATION],
+        method: GITHUB_APP_OPTION_ID,
+      }),
+    );
+    await permitPoll();
+    expect(
+      await run("deviceSignIn:poll", {
+        owner: "owner-3",
+        requestId: begunSuspended.requestId,
+        organization: "org-3",
+        uses: [{ organization: "org-3", reach: ["*"] }],
+      }),
+    ).toEqual({
+      status: "refused",
+      reason: expect.stringContaining("suspended on GitHub"),
+    });
+
+    const inst = Option.getOrThrow(Arr.head(github.installations));
+    inst.maybeSuspendedAt = Option.none();
+    const begunActive = started(
+      await run("deviceSignIn:start", {
+        owner: "owner-3",
+        organization: "org-3",
+        inputs: { organization: "acme" },
+        requested: [ORGANIZATION],
+        method: GITHUB_APP_OPTION_ID,
+      }),
+    );
+    await permitPoll();
+    const connectedActive = connected(
+      await run("deviceSignIn:poll", {
+        owner: "owner-3",
+        requestId: begunActive.requestId,
+        organization: "org-3",
+        uses: [{ organization: "org-3", reach: ["*"] }],
+      }),
+    );
+    await mutate("connection:allow", {
+      connection: connectedActive.connectionId,
+      organization: "org-3",
+      holder: "job:3",
+      grants: [{ resourceType: "organization", instance: "*", permission: "read" }],
+    });
+    expect(
+      await run("organizations:list", {
+        connection: connectedActive.connectionId,
+        caller: { organization: "org-3", holder: "job:3" },
+        parent: {},
+      }),
+    ).toEqual({
+      status: "listed",
+      resources: [{ id: "acme", name: "acme", url: "https://github.com/acme" }],
+    });
+  });
+});

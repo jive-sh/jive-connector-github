@@ -4,7 +4,7 @@ import type { gitHost } from "jive-resource-provider-git-host";
 import { decoded, isMissing, reasonOf, succeeded, unexpected } from "./answers";
 import type { RepositoryPin } from "./checkRuns";
 import { gitHubFailure, type GitHubFailure } from "./failure";
-import { GitHubHttp, type GitHubToken } from "./http/interface";
+import { GitHubHttp, isGitHubAppToken, type GitHubToken } from "./http/interface";
 import { isArchiveRef, isNumericId, isOrganizationName, isRepositoryName, parseRepositoryId, repositoryId, type RepositoryName } from "./names";
 import * as organizations from "./organizations";
 import { getPages, pages } from "./pages";
@@ -36,6 +36,7 @@ const GitHubRepository = Schema.Struct({
 type GitHubRepository = typeof GitHubRepository.Type;
 const One = Schema.fromJsonString(GitHubRepository);
 const Many = Schema.fromJsonString(Schema.Array(GitHubRepository));
+const InstallationRepositoriesPage = Schema.fromJsonString(Schema.Struct({ repositories: Schema.Array(GitHubRepository) }));
 const AuthenticatedUser = Schema.fromJsonString(Schema.Struct({ login: Schema.String }));
 
 /** What the git-host provider says a repository is, and what a caller may ask of one. */
@@ -207,6 +208,22 @@ function* listOwnerRepositories({
     doing,
   });
   if (Option.isSome(maybeOrgRepositories)) return maybeOrgRepositories.value;
+  if (isGitHubAppToken(token)) {
+    const http = yield* GitHubHttp;
+    const collected: Array<GitHubRepository> = [];
+    for (let page = 1; page <= 100; page += 1) {
+      const answer = yield* http.read({
+        token,
+        path: ["installation", "repositories"],
+        query: { per_page: "100", page: String(page) },
+      });
+      if (!succeeded(answer)) return yield* unexpected({ answer, doing });
+      const { repositories } = yield* decoded({ schema: InstallationRepositoriesPage, answer, doing });
+      collected.push(...repositories);
+      if (repositories.length < 100) break;
+    }
+    return collected.filter((repository) => repository.owner.login.toLowerCase() === owner.toLowerCase());
+  }
   const http = yield* GitHubHttp;
   const userAnswer = yield* http.read({ token, path: ["user"], query: {} });
   if (!succeeded(userAnswer)) return yield* unexpected({ answer: userAnswer, doing });

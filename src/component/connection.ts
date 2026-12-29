@@ -5,6 +5,7 @@ export const {
   forOrganization,
   types,
   schema,
+  options,
   forget,
   allow,
   issue,

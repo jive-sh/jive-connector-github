@@ -2,7 +2,17 @@ import { Effect, Layer, pipe } from "effect";
 import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from "effect/http";
 import { OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET } from "../../../oauth-app";
 import { gitHubFailure, refusedToken, SIGN_IN_REFUSED_STATUS, type GitHubFailure } from "../failure";
-import { GitHubHttp, type ApiRead, type ApiWrite, type GitHubAnswer, type GitHubToken, type IGitHubHttp } from "./interface";
+import {
+  GitHubHttp,
+  type ApiRead,
+  type ApiWrite,
+  type AppApiPost,
+  type AppApiRead,
+  type GitHubAnswer,
+  type GitHubAppInstallationToken,
+  type GitHubToken,
+  type IGitHubHttp,
+} from "./interface";
 
 const API_VERSION = "2026-03-10";
 const TIMEOUT = "20 seconds";
@@ -34,6 +44,20 @@ class GitHubHttpImpl implements IGitHubHttp {
   *write({ token, method, path, body }: ApiWrite): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
     const request = pipe(HttpClientRequest.make(method)(this.addressOf(path)), HttpClientRequest.bodyText(JSON.stringify(body), "application/json"));
     return yield* this.api({ token, path, request });
+  }
+
+  *appRead({ appJwt, path }: AppApiRead): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
+    const request = HttpClientRequest.bearerToken(HttpClientRequest.get(this.addressOf(path)), appJwt);
+    return yield* this.send({ request, named: `GET /${path.join("/")}` });
+  }
+
+  *appPost({ appJwt, path, body }: AppApiPost): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
+    const request = pipe(
+      HttpClientRequest.post(this.addressOf(path)),
+      HttpClientRequest.bearerToken(appJwt),
+      HttpClientRequest.bodyText(JSON.stringify(body), "application/json"),
+    );
+    return yield* this.send({ request, named: `POST /${path.join("/")}` });
   }
 
   private addressOf(path: ReadonlyArray<string>): string {
@@ -91,6 +115,13 @@ class GitHubHttpImpl implements IGitHubHttp {
         HttpClientRequest.bodyText(JSON.stringify({ access_token: token.accessToken }), "application/json"),
       ),
       named: "DELETE /applications/{client_id}/token",
+    });
+  }
+
+  *endInstallationToken(token: GitHubAppInstallationToken): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
+    return yield* this.send({
+      request: pipe(HttpClientRequest.make("DELETE")(`${this.addresses.api}/installation/token`), HttpClientRequest.bearerToken(token.accessToken)),
+      named: "DELETE /installation/token",
     });
   }
 

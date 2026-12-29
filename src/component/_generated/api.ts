@@ -12,6 +12,7 @@ import type * as connection from "../connection.js";
 import type * as connector from "../connector.js";
 import type * as deviceSignIn from "../deviceSignIn.js";
 import type * as github_answers from "../github/answers.js";
+import type * as github_appAuth from "../github/appAuth.js";
 import type * as github_checkRuns from "../github/checkRuns.js";
 import type * as github_credential from "../github/credential.js";
 import type * as github_failure from "../github/failure.js";
@@ -48,6 +49,7 @@ const fullApi: ApiFromModules<{
   connector: typeof connector;
   deviceSignIn: typeof deviceSignIn;
   "github/answers": typeof github_answers;
+  "github/appAuth": typeof github_appAuth;
   "github/checkRuns": typeof github_checkRuns;
   "github/credential": typeof github_credential;
   "github/failure": typeof github_failure;

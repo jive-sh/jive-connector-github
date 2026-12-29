@@ -240,10 +240,28 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      options: FunctionReference<
+        "query",
+        "internal",
+        {},
+        Array<{
+          description: string;
+          id: string;
+          inputs: Array<{
+            input:
+              { _tag: "FreeText" } | { _tag: "Choice"; options: Array<string> };
+            name: string;
+          }>;
+          label: string;
+          steps: Array<{ kind: "device-code" | "oauth-pkce" | "done" }>;
+        }>,
+        Name
+      >;
       request: FunctionReference<
         "query",
         "internal",
         {
+          method?: string;
           replacing?: { connection: string; organization: string };
           requested: Array<{ provider: string; resourceType: string }>;
         },
@@ -381,6 +399,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           inputs?: Record<string, string>;
+          method?: string;
           organization: string;
           owner: string;
           requested: Array<{ provider: string; resourceType: string }>;

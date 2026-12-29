@@ -1,7 +1,7 @@
 import { Option, Schema, type Effect } from "effect";
 import { decoded, isMissing, succeeded, unexpected } from "./answers";
 import type { GitHubFailure } from "./failure";
-import { GitHubHttp, type GitHubToken } from "./http/interface";
+import { GitHubHttp, isGitHubAppToken, type GitHubToken } from "./http/interface";
 import { isOrganizationName } from "./names";
 import { pages } from "./pages";
 
@@ -82,6 +82,11 @@ export function* get(
 }
 
 export function* list({ token }: { readonly token: GitHubToken }): Effect.fn.Return<ReadonlyArray<Organization>, GitHubFailure, GitHubHttp> {
+  if (isGitHubAppToken(token)) {
+    if (token.ownerType !== "Organization") return [];
+    const maybeOrg = yield* found({ token, id: token.owner });
+    return Option.match(maybeOrg, { onNone: () => [], onSome: ({ organization }) => [organization] });
+  }
   const memberships = yield* pages({ token, path: ["user", "orgs"], query: {}, schema: Memberships, doing: "listing the organizations" });
   return memberships.map(({ login }) => organizationOf(login));
 }

@@ -92,7 +92,8 @@ afterAll(() => {
 });
 
 describe("GitHub device authorization", () => {
-  const start = (organization = "org", requested = EVERY_RESOURCE_TYPE) => run("deviceSignIn:start", { owner: "owner", organization, requested });
+  const start = (organization = "org", requested = EVERY_RESOURCE_TYPE) =>
+    run("deviceSignIn:start", { owner: "owner", organization, requested, method: "personal-account" });
   const uses = [
     { organization: "org", reach: ["acme"] },
     { organization: "org2", reach: ["freebies"] },
@@ -236,7 +237,7 @@ describe("the replacement warning", () => {
     warning: Schema.String,
   });
   const request = async (args: Readonly<Record<string, unknown>>) =>
-    Schema.decodeUnknownSync(Asked, { onExcessProperty: "error" })(await ask("connection:request", args));
+    Schema.decodeUnknownSync(Asked, { onExcessProperty: "error" })(await ask("connection:request", { method: "personal-account", ...args }));
   const replacing = () => ({ connection, organization: "org" });
 
   test("names every enabled type omitted from the selection, even when it uses the same GitHub scope", async () => {
@@ -600,7 +601,7 @@ describe("a job", () => {
     github.grantedScope = "repo";
     Object.assign(github.add({ owner: "ozyman42", name: "public-site" }), { ownerId: 4242, visibility: "public" });
     Object.assign(github.add({ owner: "ozyman42", name: "private-infra" }), { ownerId: 4242, visibility: "private" });
-    const begun = started(await run("deviceSignIn:start", { owner: "owner", organization: "ozyman42", requested: [REPOSITORY] }));
+    const begun = started(await run("deviceSignIn:start", { owner: "owner", organization: "ozyman42", requested: [REPOSITORY], method: "personal-account" }));
     await t.run(async ({ db }) => {
       const { _id, state } = Option.getOrThrow(Option.fromNullOr(await db.query("deviceSignIns").withIndex("by_creation_time").unique()));
       if (state.status !== "waiting") throw new Error("Expected pending authorization");

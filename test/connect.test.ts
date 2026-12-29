@@ -45,12 +45,29 @@ const run = async (value: ConnectHost) => {
 const answered = (opened: URL, parameters: Readonly<Record<string, string>>) => `${redirectOf(opened)}?${new URLSearchParams(parameters).toString()}`;
 
 describe("the GitHub sign-in page", () => {
-  test("declares the extension redirect flow and the app device flow", () => {
+  test("declares the extension redirect flow and both personal-account and jive-app connection options", () => {
     expect(githubIdentity).toMatchObject({
       system: "github",
       name: "GitHub",
       connectHosts: [...connect.hosts, "app"],
-      signIn: { _tag: "Offered", declaration: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] } },
+      signIn: {
+        _tag: "Options",
+        options: [
+          {
+            id: "personal-account",
+            label: "Personal account",
+            declaration: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
+          },
+          {
+            id: "jive-app",
+            label: "Jive GitHub App",
+            declaration: {
+              inputs: [{ name: "organization", input: { _tag: "FreeText" } }],
+              steps: [{ kind: "device-code" }, { kind: "done" }],
+            },
+          },
+        ],
+      },
     });
   });
 
