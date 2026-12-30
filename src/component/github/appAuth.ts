@@ -2,11 +2,11 @@ import { Effect, Option, Result, pipe } from "effect";
 import { Base64, Base64Url } from "effect/encoding";
 import { gitHubFailure, type GitHubFailure } from "./failure";
 
-/** The dedicated `jive.sh` GitHub App metadata (`https://github.com/apps/jive-sh`). */
+/** The shared Jive GitHub App metadata (`https://github.com/apps/clanker-jive`). */
 export const GITHUB_APP_DEFAULT_ID = "4617825";
-export const GITHUB_APP_SLUG = "jive-sh";
-export const GITHUB_APP_BOT_LOGIN = "jive-sh[bot]";
-export const GITHUB_APP_INSTALL_URL = "https://github.com/apps/jive-sh/installations/new";
+export const GITHUB_APP_SLUG = "clanker-jive";
+export const GITHUB_APP_BOT_LOGIN = "clanker-jive[bot]";
+export const GITHUB_APP_INSTALL_URL = "https://github.com/apps/clanker-jive/installations/new";
 
 /** GitHub allows App JWTs up to 10 minutes; 9 minutes plus 60s clock-skew backdate stays safely within limits. */
 const JWT_CLOCK_SKEW_SECONDS = 60;

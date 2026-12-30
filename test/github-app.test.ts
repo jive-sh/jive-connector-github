@@ -5,14 +5,20 @@ import { makeFunctionReference } from "convex/server";
 import { Array as Arr, Effect, Option, Result, Schema } from "effect";
 import { Base64, Base64Url } from "effect/encoding";
 import {
+  customGitHubAppCredentialFor,
   GITHUB_APP_BOT_LOGIN,
   GITHUB_APP_DEFAULT_ID,
   GITHUB_APP_INSTALL_URL,
   GITHUB_APP_OPTION_ID,
+  GITHUB_APP_SLUG,
+  GITHUB_CUSTOM_APP_OPTION_ID,
+  GITHUB_INDIVIDUAL_ACCOUNT_OPTION_ID,
   GITHUB_PERSONAL_ACCOUNT_OPTION_ID,
   githubAppCredentialFor,
   githubAppResourceTypesCoveredBy,
+  INDIVIDUAL_ACCOUNT_OPTION_ID,
   missingGitHubAppPermissions,
+  PERSONAL_ACCOUNT_OPTION_ID,
 } from "../src/client/index";
 import { importGitHubAppPrivateKey, signGitHubAppJwt, type GitHubAppConfig } from "../src/component/github/appAuth";
 import { EVERY_RESOURCE_TYPE } from "../src/component/github/credential";
@@ -167,8 +173,18 @@ describe("GitHub App fine-grained permissions and legacy blob compatibility", ()
     expect(answer.status).toBe("requested");
     if (answer.status !== "requested") throw new Error(answer.reason);
     expect(answer.scopes).toEqual(scopes);
-    expect(answer.parameters).toEqual({ app: "jive-sh", appId: GITHUB_APP_DEFAULT_ID, method: GITHUB_APP_OPTION_ID });
+    expect(answer.parameters).toEqual({ app: GITHUB_APP_SLUG, appId: GITHUB_APP_DEFAULT_ID, method: GITHUB_APP_OPTION_ID });
+    expect(GITHUB_APP_SLUG).toBe("clanker-jive");
+    expect(GITHUB_APP_BOT_LOGIN).toBe("clanker-jive[bot]");
+    expect(GITHUB_APP_INSTALL_URL).toBe("https://github.com/apps/clanker-jive/installations/new");
     expect(answer.warning).toContain(GITHUB_APP_BOT_LOGIN);
+
+    const customAnswer = customGitHubAppCredentialFor({ requested });
+    expect(customAnswer.status).toBe("requested");
+    if (customAnswer.status !== "requested") throw new Error(customAnswer.reason);
+    expect(customAnswer.scopes).toEqual(scopes);
+    expect(customAnswer.parameters).toEqual({ method: GITHUB_CUSTOM_APP_OPTION_ID });
+    expect(customAnswer.warning).toContain("private key and webhook secret stay sealed");
   });
 
   test("respects read < write < admin permission hierarchy when checking coverage", () => {
@@ -178,9 +194,16 @@ describe("GitHub App fine-grained permissions and legacy blob compatibility", ()
     expect(missingGitHubAppPermissions({ requested: [SITE], granted: { metadata: "read", pages: "read", contents: "write" } })).toEqual(["pages:write"]);
   });
 
-  test("reads legacy OAuth blobs (no kind), tagged OAuth blobs, and github-app blobs cleanly", () => {
+  test("reads legacy OAuth blobs (no kind), personal-account/individual-account/oauth tagged blobs, and github-app blobs cleanly", () => {
+    expect(INDIVIDUAL_ACCOUNT_OPTION_ID).toBe("individual-account");
+    expect(GITHUB_INDIVIDUAL_ACCOUNT_OPTION_ID).toBe("individual-account");
+    expect(PERSONAL_ACCOUNT_OPTION_ID).toBe("individual-account");
+    expect(GITHUB_PERSONAL_ACCOUNT_OPTION_ID).toBe("individual-account");
+
     const legacy = '{"accessToken":"gho_legacy","refreshToken":"ghr_legacy","scopes":["repo","read:org"]}';
     const tagged = '{"kind":"oauth","accessToken":"gho_tagged","refreshToken":null,"scopes":["repo"]}';
+    const personalTagged = '{"kind":"personal-account","accessToken":"gho_personal","refreshToken":"ghr_personal","scopes":["repo","read:org"]}';
+    const individualTagged = '{"kind":"individual-account","accessToken":"gho_individual","refreshToken":null,"scopes":["read:org"]}';
     const app = JSON.stringify({
       kind: "github-app",
       accessToken: "ghs_app",
@@ -200,6 +223,16 @@ describe("GitHub App fine-grained permissions and legacy blob compatibility", ()
     expect(isGitHubAppToken(taggedToken)).toBe(false);
     expect(taggedToken).toEqual({ accessToken: "gho_tagged", maybeRefreshToken: Option.none() });
     expect(scopesOf(tagged)).toEqual(["repo"]);
+
+    const personalToken = tokenOf(personalTagged);
+    expect(isGitHubAppToken(personalToken)).toBe(false);
+    expect(personalToken).toEqual({ accessToken: "gho_personal", maybeRefreshToken: Option.some("ghr_personal") });
+    expect(scopesOf(personalTagged)).toEqual(["repo", "read:org"]);
+
+    const individualToken = tokenOf(individualTagged);
+    expect(isGitHubAppToken(individualToken)).toBe(false);
+    expect(individualToken).toEqual({ accessToken: "gho_individual", maybeRefreshToken: Option.none() });
+    expect(scopesOf(individualTagged)).toEqual(["read:org"]);
 
     const appToken = tokenOf(app);
     expect(isGitHubAppToken(appToken)).toBe(true);
@@ -246,19 +279,29 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
 
   afterEach(() => github.stop());
 
-  test("connection:options lists both options and connection:request / deviceSignIn:start enforce method selection", async () => {
+  test("connection:options lists all 3 options and connection:request / deviceSignIn:start enforce method selection", async () => {
     expect(await ask("connection:options", {})).toEqual([
       {
-        id: GITHUB_PERSONAL_ACCOUNT_OPTION_ID,
-        label: "Personal account",
+        id: INDIVIDUAL_ACCOUNT_OPTION_ID,
+        label: "Individual account",
         description: "Sign in with your GitHub account via device authorization (OAuth)",
         inputs: [],
         steps: [{ kind: "device-code" }, { kind: "done" }],
       },
       {
+        id: GITHUB_CUSTOM_APP_OPTION_ID,
+        label: "Custom GitHub App",
+        description: "Connect your organization's own GitHub App (private key and webhook secret stay sealed in your organization's Convex server).",
+        inputs: [
+          { name: "appId", input: { _tag: "FreeText" } },
+          { name: "installationId", input: { _tag: "FreeText" } },
+        ],
+        steps: [{ kind: "done" }],
+      },
+      {
         id: GITHUB_APP_OPTION_ID,
         label: "Jive GitHub App",
-        description: "Install the jive.sh GitHub App (jive-sh[bot]) for org-level permissions and higher rate limits",
+        description: "Install the shared Jive GitHub App (clanker-jive) for short-lived scoped tokens.",
         inputs: [{ name: "organization", input: { _tag: "FreeText" } }],
         steps: [{ kind: "device-code" }, { kind: "done" }],
       },
@@ -266,26 +309,33 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
 
     expect(await ask("connection:request", { requested: [REPOSITORY] })).toEqual({
       status: "refused",
-      reason: "github requires a connection option (method); valid options: personal-account, jive-app",
+      reason: "github requires a connection option (method); valid options: individual-account, custom-app, jive-app",
     });
     expect(await ask("connection:request", { requested: [REPOSITORY], method: "token" })).toEqual({
       status: "refused",
-      reason: 'github has no connection option "token"; valid options: personal-account, jive-app',
+      reason: 'github has no connection option "token"; valid options: individual-account, custom-app, jive-app',
     });
     expect(await ask("connection:request", { requested: [REPOSITORY], method: GITHUB_APP_OPTION_ID })).toMatchObject({
       status: "ready",
       request: {
         scopes: ["actions:write", "administration:write", "checks:read", "contents:write", "metadata:read"],
-        parameters: { app: "jive-sh", appId: GITHUB_APP_DEFAULT_ID, method: GITHUB_APP_OPTION_ID },
+        parameters: { app: "clanker-jive", appId: GITHUB_APP_DEFAULT_ID, method: GITHUB_APP_OPTION_ID },
+      },
+    });
+    expect(await ask("connection:request", { requested: [REPOSITORY], method: GITHUB_CUSTOM_APP_OPTION_ID })).toMatchObject({
+      status: "ready",
+      request: {
+        scopes: ["actions:write", "administration:write", "checks:read", "contents:write", "metadata:read"],
+        parameters: { method: GITHUB_CUSTOM_APP_OPTION_ID },
       },
     });
     expect(await run("deviceSignIn:start", { owner: "u1", organization: "org", requested: [REPOSITORY] })).toEqual({
       status: "refused",
-      reason: "GitHub requires a connection option (method); valid options: personal-account, jive-app.",
+      reason: "GitHub requires a connection option (method); valid options: individual-account, jive-app.",
     });
     expect(await run("deviceSignIn:start", { owner: "u1", organization: "org", requested: [REPOSITORY], method: "pat" })).toEqual({
       status: "refused",
-      reason: 'GitHub has no connection option "pat"; valid options: personal-account, jive-app.',
+      reason: 'GitHub has no connection option "pat"; valid options: individual-account, jive-app.',
     });
     expect(github.seen).toEqual([]);
   });
@@ -302,7 +352,7 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
       }),
     ).toEqual({
       status: "refused",
-      reason: "Jive GitHub App is not configured on this server (GITHUB_APP_PRIVATE_KEY is missing or invalid).",
+      reason: "GitHub App is not configured on this server (GITHUB_APP_PRIVATE_KEY is missing or invalid).",
     });
 
     process.env["GITHUB_APP_PRIVATE_KEY"] = "not-a-valid-key";
@@ -316,7 +366,112 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
       }),
     ).toEqual({
       status: "refused",
-      reason: "Jive GitHub App is not configured on this server (GITHUB_APP_PRIVATE_KEY is missing or invalid).",
+      reason: "GitHub App is not configured on this server (GITHUB_APP_PRIVATE_KEY is missing or invalid).",
+    });
+    expect(github.seen).toEqual([]);
+  });
+
+  test("connects custom-app with per-app appId, refreshes with stored appId, and issues scoped 1-hour tokens", async () => {
+    const customAppId = "999111";
+    const customInstallationId = 55501;
+    github.installations.push({
+      id: customInstallationId,
+      owner: "acme",
+      ownerType: "Organization",
+      permissions: FULL_APP_PERMISSIONS,
+      maybeSuspendedAt: Option.none(),
+    });
+    github.installationAppMeta.set(customInstallationId, { appId: customAppId, appSlug: "acme-internal" });
+    const repo = github.add({ owner: "acme", name: "site" });
+
+    // Connect using custom-app blob with per-app appId and installationId (while GITHUB_APP_ID stays at default 4617825!).
+    const connectAnswer = await run("connection:connect", {
+      organization: "org",
+      reach: ["acme"],
+      method: GITHUB_CUSTOM_APP_OPTION_ID,
+      requested: EVERY_RESOURCE_TYPE,
+      blob: JSON.stringify({ kind: "custom-app", appId: customAppId, installationId: String(customInstallationId) }),
+    });
+    const customConnected = Schema.decodeUnknownSync(
+      Schema.Struct({
+        status: Schema.Literal("connected"),
+        connection: Schema.String,
+        account: Schema.Struct({ id: Schema.String, name: Schema.String }),
+      }),
+    )(connectAnswer);
+    expect(customConnected.account).toEqual({
+      id: `custom-app:${customAppId}:${customInstallationId}`,
+      name: "acme-internal[bot] (acme)",
+    });
+    expect(github.lastVerifiedAppJwtIss).toEqual(Option.some(customAppId));
+    expect(github.requests("GET")).toEqual([`/app/installations/${customInstallationId}`]);
+    expect(github.requests("POST")).toEqual([`/app/installations/${customInstallationId}/access_tokens`]);
+
+    // Reported method is `custom-app`.
+    expect(await ask("connection:forOrganization", { organization: "org" })).toEqual([
+      expect.objectContaining({
+        connection: customConnected.connection,
+        method: GITHUB_CUSTOM_APP_OPTION_ID,
+        account: { id: `custom-app:${customAppId}:${customInstallationId}`, name: "acme-internal[bot] (acme)" },
+      }),
+    ]);
+
+    // Grant access and verify near-expiry automatic refresh signs JWT with custom appId (not default 4617825).
+    await mutate("connection:allow", {
+      connection: customConnected.connection,
+      organization: "org",
+      holder: "job:custom",
+      grants: [
+        { resourceType: "repository", instance: "acme/site", permission: "read" },
+        { resourceType: "repository", instance: "acme/site", permission: "write-source", immutableId: String(repo.id) },
+      ],
+    });
+    await t.run(async ({ db }) => {
+      for (const row of await db.query("connections").withIndex("by_creation_time").take(256)) {
+        await db.patch(row._id, { expiresAt: Date.now() + 1_000 });
+      }
+    });
+    github.seen = [];
+    github.lastVerifiedAppJwtIss = Option.none();
+    expect(
+      await run("repositories:get", {
+        connection: customConnected.connection,
+        caller: { organization: "org", holder: "job:custom" },
+        id: "acme/site",
+      }),
+    ).toMatchObject({ status: "found", resource: { id: "acme/site" } });
+    expect(github.lastVerifiedAppJwtIss).toEqual(Option.some(customAppId));
+    expect(github.requests("POST")).toEqual([`/app/installations/${customInstallationId}/access_tokens`]);
+
+    // connection:issue reuses the same RS256 JWT + scoped 1-hour token path with the custom appId.
+    github.seen = [];
+    github.lastVerifiedAppJwtIss = Option.none();
+    const issued = await run("connection:issue", {
+      connection: customConnected.connection,
+      caller: { organization: "org", holder: "job:custom" },
+      grant: { resourceType: "repository", instance: "acme/site", permission: "write-source" },
+      job: { repository: { id: String(repo.id), owner: "acme", name: "site" }, environment: "latest", step: "build", idToken: JSON.parse("null") },
+    });
+    expect(issued).toMatchObject({
+      status: "issued",
+      variables: { GITHUB_TOKEN: expect.stringMatching(/^ghs_installation-token-/) },
+    });
+    expect(github.lastVerifiedAppJwtIss).toEqual(Option.some(customAppId));
+    expect(github.requests("POST")).toEqual([`/app/installations/${customInstallationId}/access_tokens`]);
+
+    // Invalid custom-app inputs are refused cleanly before touching GitHub.
+    github.seen = [];
+    expect(
+      await run("connection:connect", {
+        organization: "org",
+        reach: ["acme"],
+        method: GITHUB_CUSTOM_APP_OPTION_ID,
+        requested: [REPOSITORY],
+        blob: JSON.stringify({ kind: "custom-app", appId: "not-numeric", installationId: "55501" }),
+      }),
+    ).toEqual({
+      status: "refused",
+      reason: "connecting failed: Custom GitHub App requires a numeric appId and a positive numeric installationId.",
     });
     expect(github.seen).toEqual([]);
   });

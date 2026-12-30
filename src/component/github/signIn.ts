@@ -1,5 +1,5 @@
 import { Data, Effect, Option, Schema, pipe } from "effect";
-import { GITHUB_APP_OPTION_ID, GITHUB_PERSONAL_ACCOUNT_OPTION_ID } from "../../identity";
+import { GITHUB_APP_OPTION_ID, GITHUB_CUSTOM_APP_OPTION_ID, INDIVIDUAL_ACCOUNT_OPTION_ID } from "../../identity";
 import { EXPIRING_TOKEN_SCOPE } from "../../oauth-app";
 import { decoded, succeeded, unexpected } from "./answers";
 import { GITHUB_APP_BOT_LOGIN, signGitHubAppJwt, type GitHubAppConfig } from "./appAuth";
@@ -16,10 +16,15 @@ import { GitHubHttp, isGitHubAppToken, type GitHubToken } from "./http/interface
 import { isNumericId } from "./names";
 
 const APP_ACCOUNT_PREFIX = "app:";
+const CUSTOM_APP_ACCOUNT_PREFIX = "custom-app:";
 
 export const legacyMethod = ({ id }: { readonly id: string; readonly name: string }): Option.Option<string> => {
-  if (isNumericId(id)) return Option.some(GITHUB_PERSONAL_ACCOUNT_OPTION_ID);
+  if (isNumericId(id)) return Option.some(INDIVIDUAL_ACCOUNT_OPTION_ID);
   if (id.startsWith(APP_ACCOUNT_PREFIX) && isNumericId(id.slice(APP_ACCOUNT_PREFIX.length))) return Option.some(GITHUB_APP_OPTION_ID);
+  if (id.startsWith(CUSTOM_APP_ACCOUNT_PREFIX)) {
+    const parts = id.slice(CUSTOM_APP_ACCOUNT_PREFIX.length).split(":");
+    if (parts.length === 2 && parts.every(isNumericId)) return Option.some(GITHUB_CUSTOM_APP_OPTION_ID);
+  }
   return Option.none();
 };
 
@@ -36,6 +41,11 @@ const ConnectBlob = Schema.fromJsonString(
     Schema.Struct({ code: Schema.String, codeVerifier: Schema.String, redirectUri: Schema.String }),
     Schema.Struct({ deviceCode: Schema.String }),
     Schema.Struct({ kind: Schema.Literal("github-app"), owner: Schema.String }),
+    Schema.Struct({
+      kind: Schema.Literal("custom-app"),
+      appId: Schema.String,
+      installationId: Schema.Union([Schema.Int.check(Schema.isGreaterThan(0)), Schema.String]),
+    }),
   ]),
 );
 
@@ -50,11 +60,12 @@ export const deviceRefusals = {
   slowDown: "GitHub asked for a longer polling interval.",
   denied: "GitHub authorization was declined.",
   expired: "The GitHub verification code expired.",
-  installationPending: "Waiting for the jive.sh GitHub App to be installed on GitHub.",
-  installationSuspended: "The jive.sh GitHub App installation is suspended on GitHub. Unsuspend it in GitHub settings and try again.",
+  installationPending: "Waiting for the GitHub App to be installed on GitHub.",
+  installationSuspended: "The GitHub App installation is suspended on GitHub. Unsuspend it in GitHub settings and try again.",
   missingPermissions:
-    "The jive.sh GitHub App installation is missing required permissions for the selected resources. Update the app's permissions on GitHub and try again.",
-  appNotConfigured: "Jive GitHub App is not configured on this server (GITHUB_APP_PRIVATE_KEY is missing or invalid).",
+    "The GitHub App installation is missing required permissions for the selected resources. Update the app's permissions on GitHub and try again.",
+  appNotConfigured: "GitHub App is not configured on this server (GITHUB_APP_PRIVATE_KEY is missing or invalid).",
+  invalidCustomApp: "Custom GitHub App requires a numeric appId and a positive numeric installationId.",
 };
 
 const deviceErrors = new Map<string, keyof typeof deviceRefusals>([
@@ -118,7 +129,7 @@ const StoredOAuthToken = Schema.fromJsonString(
 );
 const StoredTaggedOAuthToken = Schema.fromJsonString(
   Schema.Struct({
-    kind: Schema.Literal("oauth"),
+    kind: Schema.Literals(["oauth", "personal-account", "individual-account"]),
     accessToken: Schema.String,
     refreshToken: Schema.OptionFromNullOr(Schema.String),
     scopes: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
@@ -165,6 +176,7 @@ const InstallationAnswer = Schema.fromJsonString(
     }),
     permissions: Schema.Record(Schema.String, Schema.String),
     suspended_at: Schema.OptionFromOptionalNullOr(Schema.String),
+    app_slug: Schema.OptionFromOptionalKey(Schema.String),
   }),
 );
 
@@ -425,6 +437,69 @@ function* exchangeGitHubApp({
   };
 }
 
+function* exchangeCustomGitHubApp({
+  appId,
+  installationId,
+  requested,
+  maybeAppConfig,
+}: {
+  readonly appId: string;
+  readonly installationId: number | string;
+  readonly requested: ReadonlyArray<RequestedResource>;
+  readonly maybeAppConfig: Option.Option<GitHubAppConfig>;
+}): Effect.fn.Return<
+  {
+    readonly credential: Credential;
+    readonly account: { readonly id: string; readonly name: string };
+    readonly covers: ReadonlyArray<RequestedResource>;
+  },
+  GitHubFailure,
+  GitHubHttp
+> {
+  const doing = "connecting Custom GitHub App";
+  const normalizedAppId = appId.trim();
+  const normalizedInstallationId = typeof installationId === "number" ? String(installationId) : installationId.trim();
+  if (!isNumericId(normalizedAppId) || !isNumericId(normalizedInstallationId)) {
+    return yield* refusalWithCode("invalidCustomApp");
+  }
+  const parsedInstallationId = Number(normalizedInstallationId);
+  if (!Number.isSafeInteger(parsedInstallationId) || parsedInstallationId <= 0) {
+    return yield* refusalWithCode("invalidCustomApp");
+  }
+  if (Option.isNone(maybeAppConfig)) return yield* refusalWithCode("appNotConfigured");
+  const appConfig = maybeAppConfig.value;
+  const appJwt = yield* pipe(
+    signGitHubAppJwt({ appId: normalizedAppId, privateKey: appConfig.privateKey, nowMs: Date.now() }),
+    Effect.mapError(() => refusalWithCode("appNotConfigured")),
+  );
+  const http = yield* GitHubHttp;
+  const answer = yield* http.appRead({ appJwt, path: ["app", "installations", normalizedInstallationId] });
+  if (answer.status === 404) return yield* refusalWithCode("installationPending");
+  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
+  const installation = yield* decoded({ schema: InstallationAnswer, answer, doing });
+  if (Option.isSome(installation.suspended_at)) return yield* refusalWithCode("installationSuspended");
+  const missing = missingGitHubAppPermissions({ requested, granted: installation.permissions });
+  if (missing.length > 0) return yield* refusalWithCode("missingPermissions");
+  const { credential, permissions } = yield* mintInstallationToken({
+    installationId: installation.id,
+    appId: normalizedAppId,
+    owner: installation.account.login,
+    ownerType: installation.account.type,
+    fallbackPermissions: installation.permissions,
+    appJwt,
+    doing,
+  });
+  const label = Option.match(installation.app_slug, {
+    onNone: () => `github-app:${normalizedAppId}`,
+    onSome: (slug) => `${slug}[bot]`,
+  });
+  return {
+    credential,
+    account: { id: `${CUSTOM_APP_ACCOUNT_PREFIX}${normalizedAppId}:${installation.id}`, name: `${label} (${installation.account.login})` },
+    covers: [...githubAppResourceTypesCoveredBy(permissions)],
+  };
+}
+
 export function* exchange({
   blob,
   scopes,
@@ -449,6 +524,9 @@ export function* exchange({
   if (Option.isNone(maybeBrought)) return yield* gitHubFailure(`${doing}: what the connect code brought isn't a GitHub sign-in`);
   const brought = maybeBrought.value;
   if ("kind" in brought) {
+    if (brought.kind === "custom-app") {
+      return yield* exchangeCustomGitHubApp({ appId: brought.appId, installationId: brought.installationId, requested, maybeAppConfig });
+    }
     return yield* exchangeGitHubApp({ owner: brought.owner, requested, maybeAppConfig });
   }
   const request =
@@ -486,13 +564,14 @@ export function* refresh({
     const stored = maybeApp.value;
     if (Option.isNone(maybeAppConfig)) return yield* refusalWithCode("appNotConfigured");
     const appConfig = maybeAppConfig.value;
+    const appId = stored.appId.trim().length > 0 ? stored.appId.trim() : appConfig.appId;
     const appJwt = yield* pipe(
-      signGitHubAppJwt({ appId: appConfig.appId, privateKey: appConfig.privateKey, nowMs: Date.now() }),
+      signGitHubAppJwt({ appId, privateKey: appConfig.privateKey, nowMs: Date.now() }),
       Effect.mapError(() => refusalWithCode("appNotConfigured")),
     );
     const { credential } = yield* mintInstallationToken({
       installationId: stored.installationId,
-      appId: appConfig.appId,
+      appId,
       owner: stored.owner,
       ownerType: stored.ownerType,
       fallbackPermissions: stored.permissions,

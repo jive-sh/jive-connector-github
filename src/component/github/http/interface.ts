@@ -31,6 +31,10 @@ export interface ApiRead extends ApiCall {
   readonly query: Readonly<Record<string, string>>;
 }
 
+export interface ApiConditionalRead extends ApiRead {
+  readonly maybeIfNoneMatch: Option.Option<string>;
+}
+
 export interface ApiWrite extends ApiCall {
   readonly method: "POST" | "PATCH" | "PUT";
   readonly body: Readonly<Record<string, unknown>>;
@@ -51,12 +55,15 @@ export interface GitHubAnswer {
   readonly status: number;
   /** The `Location` header, whose address is never requested here. */
   readonly maybeLocation: Option.Option<string>;
+  /** The `ETag` response header, used for conditional `If-None-Match` event polling. */
+  readonly maybeEtag: Option.Option<string>;
   readonly text: string;
 }
 
 /** GitHub over HTTPS. No redirect is followed, so a token reaches only the host a request names. */
 export interface IGitHubHttp {
   read(request: ApiRead): Effect.fn.Return<GitHubAnswer, GitHubFailure>;
+  readConditional(request: ApiConditionalRead): Effect.fn.Return<GitHubAnswer, GitHubFailure>;
   write(request: ApiWrite): Effect.fn.Return<GitHubAnswer, GitHubFailure>;
   /** GitHub App API read authenticated with a short-lived RS256 App JWT. */
   appRead(request: AppApiRead): Effect.fn.Return<GitHubAnswer, GitHubFailure>;

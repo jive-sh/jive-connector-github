@@ -289,6 +289,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           resourceTypes: Array<{
             changes: any;
             description: string;
+            events?: Array<{ description: string; name: string; payload: any }>;
             idParts?: Array<string>;
             label: string;
             module: string;
@@ -417,6 +418,59 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             verificationUrl: string;
             verificationUrlComplete?: string;
           }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+    };
+    events: {
+      poll: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          cursor?: string;
+        },
+        | {
+            events: Array<{
+              eventId: string;
+              eventType: string;
+              instance: string;
+              occurredAt: number;
+              payload: Record<string, any>;
+              provider: string;
+              resourceType: string;
+            }>;
+            hasMore: boolean;
+            nextCursor: string | null;
+            status: "polled";
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      receive: FunctionReference<
+        "action",
+        "internal",
+        {
+          body: string;
+          connectionId?: string;
+          headers: Record<string, string>;
+          organization: string;
+          secret?: string;
+        },
+        | {
+            events: Array<{
+              eventId: string;
+              eventType: string;
+              instance: string;
+              occurredAt: number;
+              payload: Record<string, any>;
+              provider: string;
+              resourceType: string;
+            }>;
+            status: "received";
+          }
+        | { reason: string; status: "ignored" }
         | { reason: string; status: "refused" },
         Name
       >;

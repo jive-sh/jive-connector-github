@@ -1,7 +1,16 @@
-export { GITHUB_APP_OPTION_ID, GITHUB_PERSONAL_ACCOUNT_OPTION_ID, githubIdentity } from "../identity";
+export {
+  GITHUB_APP_OPTION_ID,
+  GITHUB_CUSTOM_APP_OPTION_ID,
+  GITHUB_INDIVIDUAL_ACCOUNT_OPTION_ID,
+  GITHUB_PERSONAL_ACCOUNT_OPTION_ID,
+  githubIdentity,
+  INDIVIDUAL_ACCOUNT_OPTION_ID,
+  PERSONAL_ACCOUNT_OPTION_ID,
+} from "../identity";
 export { GITHUB_APP_BOT_LOGIN, GITHUB_APP_DEFAULT_ID, GITHUB_APP_INSTALL_URL, GITHUB_APP_SLUG } from "../component/github/appAuth";
 export {
   credentialFor,
+  customGitHubAppCredentialFor,
   EVERY_RESOURCE_TYPE,
   githubAppCredentialFor,
   githubAppResourceTypesCoveredBy,

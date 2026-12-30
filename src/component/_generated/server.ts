@@ -43,6 +43,7 @@ type Env = {
   readonly GITHUB_API_URL: string | undefined;
   readonly GITHUB_APP_ID: string | undefined;
   readonly GITHUB_APP_PRIVATE_KEY: string | undefined;
+  readonly GITHUB_WEBHOOK_SECRET: string | undefined;
   readonly GITHUB_WEB_URL: string | undefined;
   readonly REQUIRE_ACCOUNT_ACTIVATION: "true" | undefined;
 };

@@ -1,7 +1,7 @@
 import { v } from "convex/values";
 import { Array as Arr, Effect, Option, Record, Result, Schema } from "effect";
 import { defineDeviceSignIn, DeviceVerification, recordSetupStep, type DeviceSignInAttempt, type SystemCtx } from "jive-abstract-connector";
-import { GITHUB_APP_OPTION_ID, GITHUB_PERSONAL_ACCOUNT_OPTION_ID } from "../identity";
+import { GITHUB_APP_OPTION_ID, INDIVIDUAL_ACCOUNT_OPTION_ID } from "../identity";
 import { api } from "./_generated/api";
 import { query } from "./_generated/server";
 import { github } from "./connector";
@@ -86,7 +86,7 @@ const deviceSignIn = defineDeviceSignIn({
   name: "GitHub",
   maybeSealingKey: () => Option.fromUndefinedOr(process.env["CONNECTION_KEY"]),
   methods: {
-    [GITHUB_PERSONAL_ACCOUNT_OPTION_ID]: {
+    [INDIVIDUAL_ACCOUNT_OPTION_ID]: {
       verification: DeviceVerification.Page({ url: verificationUrl }),
       begin: async ({ requested }) => {
         const asked = credentialFor({ requested });

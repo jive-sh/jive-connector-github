@@ -1,10 +1,10 @@
 import { Option } from "effect";
 import { connectionOptionsOf, defineConnector } from "jive-abstract-connector";
 import { gitHost } from "jive-resource-provider-git-host";
-import { staticSiteHost } from "jive-resource-provider-static-site-host";
 import { githubIdentity } from "../identity";
 import { GITHUB } from "./github/http/impl";
 import type { GitHubToken } from "./github/http/interface";
+import { staticSiteHostProvider } from "./github/pages/provider";
 import { legacyMethod } from "./github/signIn";
 import { gitHubSystem } from "./github/system";
 
@@ -15,8 +15,8 @@ export const github = gitHubSystem(() => ({
 }));
 
 /** One GitHub sign-in for both providers: organizations and repositories (git-host), and GitHub Pages sites (static-site-host). */
-export const connector: ReturnType<typeof defineConnector<readonly [typeof gitHost, typeof staticSiteHost], GitHubToken>> = defineConnector({
-  providers: [gitHost, staticSiteHost],
+export const connector: ReturnType<typeof defineConnector<readonly [typeof gitHost, typeof staticSiteHostProvider], GitHubToken>> = defineConnector({
+  providers: [gitHost, staticSiteHostProvider],
   system: github,
   connectionOptions: connectionOptionsOf(githubIdentity.signIn),
   legacyMethod,

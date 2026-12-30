@@ -154,6 +154,7 @@ export interface Seen {
   /** The query string, `?` included, or "" for none. */
   readonly query: string;
   readonly maybeAuthorization: Option.Option<string>;
+  readonly maybeIfNoneMatch: Option.Option<string>;
   readonly body: string;
 }
 
@@ -254,7 +255,14 @@ export class FakeGitHub {
   /** Public key used to cryptographically verify RS256 GitHub App JWTs when set by a test. */
   maybeAppPublicKey: Option.Option<CryptoKey> = Option.none();
   expectedAppId = "4617825";
+  lastVerifiedAppJwtIss: Option.Option<string> = Option.none();
   installations: Array<FakeInstallation> = [];
+  /** Optional per-installation app ID & slug overrides (e.g., for testing custom GitHub Apps alongside jive-app). */
+  installationAppMeta = new Map<number, { readonly appId: string; readonly appSlug: string }>();
+  /** Org events keyed by lowercase org login, plus optional ETag for conditional `If-None-Match` polling. */
+  orgEvents = new Map<string, { readonly etag: string; readonly events: ReadonlyArray<unknown> }>();
+  /** User received events keyed by lowercase user login, plus optional ETag for conditional `If-None-Match` polling. */
+  userReceivedEvents = new Map<string, { readonly etag: string; readonly events: ReadonlyArray<unknown> }>();
   installationTokens = new Map<string, number>();
   installationTokenTtlMs = 3_600_000;
   /** Optional override for the next minted installation token string (e.g., to test connection-token leak guards). */
@@ -390,7 +398,8 @@ export class FakeGitHub {
     const url = new URL(request.url);
     const body = await request.text();
     const maybeAuthorization = Option.fromNullOr(request.headers.get("authorization"));
-    this.seen.push({ method: request.method, path: url.pathname, query: url.search, maybeAuthorization, body });
+    const maybeIfNoneMatch = Option.fromNullOr(request.headers.get("if-none-match"));
+    this.seen.push({ method: request.method, path: url.pathname, query: url.search, maybeAuthorization, maybeIfNoneMatch, body });
     if (request.method === "POST" && url.pathname === "/login/oauth/access_token") return this.oauth(new URLSearchParams(body));
     if (request.method === "POST" && url.pathname === "/login/device/code") {
       const form = new URLSearchParams(body);
@@ -401,6 +410,7 @@ export class FakeGitHub {
     const path = segmentsOf(url.pathname.slice(1));
     if (
       (request.method === "GET" && (path.is(0, "orgs") || path.is(0, "users")) && path.is(2, "installation") && path.count === 3) ||
+      (request.method === "GET" && path.is(0, "app") && path.is(1, "installations") && path.count === 3) ||
       (request.method === "POST" && path.is(0, "app") && path.is(1, "installations") && path.is(3, "access_tokens") && path.count === 4)
     ) {
       return await this.appApi(request.method, path, maybeAuthorization, body);
@@ -439,63 +449,94 @@ export class FakeGitHub {
       return json({ total_count: repos.length, repositories: pageOf(repos, url.searchParams) });
     }
     if (request.method === "POST" && url.pathname === "/graphql") return this.source(body);
-    return this.api(request.method, path, body, url.searchParams);
+    return this.api(request.method, path, body, url.searchParams, maybeIfNoneMatch);
   }
 
-  private async verifyAppJwt(maybeAuthorization: Option.Option<string>): Promise<boolean> {
-    if (Option.isNone(maybeAuthorization) || !maybeAuthorization.value.startsWith("Bearer ")) return false;
+  private async verifyAppJwt(maybeAuthorization: Option.Option<string>): Promise<Option.Option<string>> {
+    if (Option.isNone(maybeAuthorization) || !maybeAuthorization.value.startsWith("Bearer ")) return Option.none();
     const jwt = maybeAuthorization.value.slice("Bearer ".length);
     const parts = jwt.split(".");
-    if (parts.length !== 3) return false;
+    if (parts.length !== 3) return Option.none();
     const maybeParts = Option.all([Arr.get(parts, 0), Arr.get(parts, 1), Arr.get(parts, 2)]);
-    if (Option.isNone(maybeParts)) return false;
+    if (Option.isNone(maybeParts)) return Option.none();
     const [headerB64, payloadB64, signatureB64] = maybeParts.value;
     const headerDecoded = Base64Url.decode(headerB64);
     const payloadDecoded = Base64Url.decode(payloadB64);
     const signatureDecoded = Base64Url.decode(signatureB64);
-    if (Result.isFailure(headerDecoded) || Result.isFailure(payloadDecoded) || Result.isFailure(signatureDecoded)) return false;
+    if (Result.isFailure(headerDecoded) || Result.isFailure(payloadDecoded) || Result.isFailure(signatureDecoded)) return Option.none();
     const maybeHeader = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Struct({ alg: Schema.Literal("RS256"), typ: Schema.Literal("JWT") })))(
       new TextDecoder().decode(headerDecoded.success),
     );
     const maybePayload = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Struct({ iss: Schema.String, iat: Schema.Number, exp: Schema.Number })))(
       new TextDecoder().decode(payloadDecoded.success),
     );
-    if (Option.isNone(maybeHeader) || Option.isNone(maybePayload)) return false;
+    if (Option.isNone(maybeHeader) || Option.isNone(maybePayload)) return Option.none();
     const nowSeconds = Math.floor(Date.now() / 1000);
-    if (maybePayload.value.iss !== this.expectedAppId || maybePayload.value.exp <= nowSeconds || maybePayload.value.exp - maybePayload.value.iat > 660) {
-      return false;
+    const allowedAppIds = new Set<string>([this.expectedAppId]);
+    for (const meta of this.installationAppMeta.values()) {
+      allowedAppIds.add(meta.appId);
     }
-    if (Option.isNone(this.maybeAppPublicKey)) return true;
-    const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
-    const sigBytes = new Uint8Array(new ArrayBuffer(signatureDecoded.success.byteLength));
-    sigBytes.set(signatureDecoded.success);
-    return await crypto.subtle.verify({ name: "RSASSA-PKCS1-v1_5" }, this.maybeAppPublicKey.value, sigBytes, signingInput);
+    if (!allowedAppIds.has(maybePayload.value.iss) || maybePayload.value.exp <= nowSeconds || maybePayload.value.exp - maybePayload.value.iat > 660) {
+      return Option.none();
+    }
+    if (Option.isSome(this.maybeAppPublicKey)) {
+      const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+      const sigBytes = new Uint8Array(new ArrayBuffer(signatureDecoded.success.byteLength));
+      sigBytes.set(signatureDecoded.success);
+      const ok = await crypto.subtle.verify({ name: "RSASSA-PKCS1-v1_5" }, this.maybeAppPublicKey.value, sigBytes, signingInput);
+      if (!ok) return Option.none();
+    }
+    this.lastVerifiedAppJwtIss = Option.some(maybePayload.value.iss);
+    return Option.some(maybePayload.value.iss);
+  }
+
+  private appIdOf(installationId: number): string {
+    return Option.match(Option.fromUndefinedOr(this.installationAppMeta.get(installationId)), {
+      onNone: () => this.expectedAppId,
+      onSome: ({ appId }) => appId,
+    });
+  }
+
+  private installationBody(inst: FakeInstallation): Readonly<Record<string, unknown>> {
+    const maybeMeta = Option.fromUndefinedOr(this.installationAppMeta.get(inst.id));
+    return {
+      id: inst.id,
+      account: { login: inst.owner, type: inst.ownerType },
+      permissions: inst.permissions,
+      suspended_at: inst.maybeSuspendedAt,
+      ...Option.match(maybeMeta, { onNone: () => ({}), onSome: ({ appSlug }) => ({ app_slug: appSlug }) }),
+    };
   }
 
   private async appApi(method: string, path: Segments, maybeAuthorization: Option.Option<string>, body: string): Promise<Response> {
     if (Option.isSome(this.maybeEveryCall)) return this.maybeEveryCall.value();
-    if (!(await this.verifyAppJwt(maybeAuthorization))) {
+    const maybeIss = await this.verifyAppJwt(maybeAuthorization);
+    if (Option.isNone(maybeIss)) {
       return json({ message: "A JSON web token could not be decoded", status: "401" }, 401);
+    }
+    const iss = maybeIss.value;
+    if (method === "GET" && path.is(0, "app") && path.is(1, "installations") && path.count === 3) {
+      const installationId = Number(path.at(2));
+      const maybeInstallation = Arr.findFirst(this.installations, (one) => one.id === installationId && this.appIdOf(one.id) === iss);
+      if (Option.isNone(maybeInstallation)) return notFound();
+      return json(this.installationBody(maybeInstallation.value));
     }
     if (method === "GET" && (path.is(0, "orgs") || path.is(0, "users")) && path.is(2, "installation")) {
       const wantedType = path.is(0, "orgs") ? "Organization" : "User";
       const owner = path.at(1).toLowerCase();
-      const maybeInstallation = Arr.findFirst(this.installations, (one) => one.ownerType === wantedType && one.owner.toLowerCase() === owner);
+      const maybeInstallation = Arr.findFirst(
+        this.installations,
+        (one) => one.ownerType === wantedType && one.owner.toLowerCase() === owner && this.appIdOf(one.id) === iss,
+      );
       if (Option.isNone(maybeInstallation)) return notFound();
-      const inst = maybeInstallation.value;
-      return json({
-        id: inst.id,
-        account: { login: inst.owner, type: inst.ownerType },
-        permissions: inst.permissions,
-        suspended_at: inst.maybeSuspendedAt,
-      });
+      return json(this.installationBody(maybeInstallation.value));
     }
     if (method === "POST" && path.is(0, "app") && path.is(1, "installations") && path.is(3, "access_tokens")) {
       if (Option.isSome(this.maybeInstallationTokenRefusal)) {
         return json({ message: this.maybeInstallationTokenRefusal.value.message }, this.maybeInstallationTokenRefusal.value.status);
       }
       const installationId = Number(path.at(2));
-      const maybeInstallation = Arr.findFirst(this.installations, (one) => one.id === installationId);
+      const maybeInstallation = Arr.findFirst(this.installations, (one) => one.id === installationId && this.appIdOf(one.id) === iss);
       if (Option.isNone(maybeInstallation)) return notFound();
       const inst = maybeInstallation.value;
       const requested = body.trim().length > 0 ? bodyOf(NewInstallationToken, body) : { repositories: Option.none(), permissions: Option.none() };
@@ -588,7 +629,7 @@ export class FakeGitHub {
     return this.issue();
   }
 
-  private api(method: string, path: Segments, body: string, query: URLSearchParams): Response {
+  private api(method: string, path: Segments, body: string, query: URLSearchParams, maybeIfNoneMatch: Option.Option<string>): Response {
     if (path.is(0, "user")) {
       if (path.is(1, "orgs"))
         return json(
@@ -622,6 +663,17 @@ export class FakeGitHub {
           ),
         );
       }
+      if (path.is(2, "received_events")) {
+        const target = path.at(1).toLowerCase();
+        const maybeFeed = Option.fromUndefinedOr(this.userReceivedEvents.get(target));
+        if (Option.isNone(maybeFeed)) return notFound();
+        const feed = maybeFeed.value;
+        if (Option.contains(maybeIfNoneMatch, feed.etag)) return empty(304, { etag: feed.etag });
+        return new Response(JSON.stringify(pageOf(feed.events, query)), {
+          status: 200,
+          headers: { "content-type": "application/json", etag: feed.etag },
+        });
+      }
       if (path.at(1).toLowerCase() !== this.userLogin.toLowerCase()) return notFound();
       if (path.is(2, "keys")) {
         if (Option.isSome(this.maybeUserKeysRefusal)) {
@@ -638,6 +690,17 @@ export class FakeGitHub {
       return notFound();
     }
     if (path.is(0, "orgs")) {
+      if (path.is(2, "events") && method === "GET") {
+        const target = path.at(1).toLowerCase();
+        const maybeFeed = Option.fromUndefinedOr(this.orgEvents.get(target));
+        if (Option.isNone(maybeFeed)) return notFound();
+        const feed = maybeFeed.value;
+        if (Option.contains(maybeIfNoneMatch, feed.etag)) return empty(304, { etag: feed.etag });
+        return new Response(JSON.stringify(pageOf(feed.events, query)), {
+          status: 200,
+          headers: { "content-type": "application/json", etag: feed.etag },
+        });
+      }
       if (path.is(2, "repos") && method === "GET" && Option.isSome(this.maybeOrgReposRefusal)) {
         return json({ message: this.maybeOrgReposRefusal.value.message }, this.maybeOrgReposRefusal.value.status);
       }

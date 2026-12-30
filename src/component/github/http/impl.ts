@@ -1,9 +1,10 @@
-import { Effect, Layer, pipe } from "effect";
+import { Effect, Layer, Option, pipe } from "effect";
 import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from "effect/http";
 import { OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET } from "../../../oauth-app";
 import { gitHubFailure, refusedToken, SIGN_IN_REFUSED_STATUS, type GitHubFailure } from "../failure";
 import {
   GitHubHttp,
+  type ApiConditionalRead,
   type ApiRead,
   type ApiWrite,
   type AppApiPost,
@@ -39,6 +40,15 @@ class GitHubHttpImpl implements IGitHubHttp {
 
   *read({ token, path, query }: ApiRead): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
     return yield* this.api({ token, path, request: pipe(HttpClientRequest.get(this.addressOf(path)), HttpClientRequest.setUrlParams(query)) });
+  }
+
+  *readConditional({ token, path, query, maybeIfNoneMatch }: ApiConditionalRead): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
+    const base = pipe(HttpClientRequest.get(this.addressOf(path)), HttpClientRequest.setUrlParams(query));
+    const request = Option.match(maybeIfNoneMatch, {
+      onNone: () => base,
+      onSome: (etag) => HttpClientRequest.setHeader(base, "if-none-match", etag),
+    });
+    return yield* this.api({ token, path, request });
   }
 
   *write({ token, method, path, body }: ApiWrite): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
@@ -139,7 +149,12 @@ class GitHubHttpImpl implements IGitHubHttp {
       const response = yield* this.client.execute(
         pipe(request, HttpClientRequest.setHeaders({ accept: "application/json", "x-github-api-version": API_VERSION, "user-agent": "jive-connector" })),
       );
-      return { status: response.status, maybeLocation: Headers.get(response.headers, "location"), text: yield* response.text };
+      return {
+        status: response.status,
+        maybeLocation: Headers.get(response.headers, "location"),
+        maybeEtag: Headers.get(response.headers, "etag"),
+        text: yield* response.text,
+      };
     });
     return yield* pipe(
       exchange,

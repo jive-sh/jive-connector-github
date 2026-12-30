@@ -1,10 +1,10 @@
 import { Effect, Layer, Option, pipe } from "effect";
-import type { OperationArgs, SystemError } from "jive-abstract-connector";
+import type { OperationArgs, SystemError, SystemWebhookInput } from "jive-abstract-connector";
 import type { gitHost } from "jive-resource-provider-git-host";
-import { GITHUB_APP_OPTION_ID, githubIdentity } from "../../identity";
+import { GITHUB_APP_OPTION_ID, GITHUB_CUSTOM_APP_OPTION_ID, githubIdentity } from "../../identity";
 import { readGitHubAppConfigFromEnv, type GitHubAppConfig } from "./appAuth";
 import { checkRuns } from "./checkRuns";
-import { credentialFor, githubAppCredentialFor, LEGACY_RESOURCE_TYPES, type RequestedResource } from "./credential";
+import { credentialFor, customGitHubAppCredentialFor, githubAppCredentialFor, LEGACY_RESOURCE_TYPES, type RequestedResource } from "./credential";
 import { gitHubFailure, ofConnection, type GitHubFailure } from "./failure";
 import { gitHubHttpLayer, type GitHubAddresses } from "./http/impl";
 import type { GitHubHttp, GitHubToken } from "./http/interface";
@@ -16,6 +16,7 @@ import { githubPagesSites } from "./pages/sites";
 import * as repositories from "./repositories";
 import * as signIn from "./signIn";
 import { commitSource, defaultBranchHead, dispatchLockPreparation, sourceWriteAccess, type SourceCommit } from "./sourceCommit";
+import { pollEvents, receiveWebhook } from "./webhooks";
 
 export { NO_NARROWER_CREDENTIAL };
 
@@ -61,12 +62,19 @@ export const gitHubSystem = (addresses: () => GitHubAddresses, maybeAppConfig: (
         if (asked.status === "refused") throw new Error(asked.reason);
         return { request: { scopes: [...asked.scopes], parameters: { ...asked.parameters } }, warning: asked.warning };
       }
+      if (Option.contains(input.maybeMethod, GITHUB_CUSTOM_APP_OPTION_ID)) {
+        const asked = customGitHubAppCredentialFor({ requested: input.requested });
+        if (asked.status === "refused") throw new Error(asked.reason);
+        return { request: { scopes: [...asked.scopes], parameters: { ...asked.parameters } }, warning: asked.warning };
+      }
       const asked = credentialFor({ requested: input.requested });
       if (asked.status === "refused") throw new Error(asked.reason);
       return { request: { scopes: [...asked.scopes], parameters: {} }, warning: asked.warning };
     },
     legacyResources: LEGACY_RESOURCE_TYPES,
     issue: (input: IssueCall) => ofConnection(run(() => issueCredential({ ...input, maybeAppConfig: maybeAppConfig() }))),
+    receiveWebhook: (input: SystemWebhookInput) => ofConnection(receiveWebhook(input)),
+    pollEvents: (input: { readonly token: GitHubToken; readonly maybeCursor: Option.Option<string> }) => ofConnection(run(() => pollEvents(input))),
     resources: {
       organization: {
         create: byName(organizations.create),

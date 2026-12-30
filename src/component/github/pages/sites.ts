@@ -2,7 +2,7 @@ import type { Infer } from "convex/values";
 import { Array as Arr, Effect, Equal, Layer, Option, Record, Schema, pipe } from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import type { SystemError, SystemResource } from "jive-abstract-connector";
-import type { staticSiteHost } from "jive-resource-provider-static-site-host";
+import type { staticSiteHostProvider } from "./provider";
 import { githubIdentity } from "../../../identity";
 import { gitHubFailure, ofConnection, type GitHubFailure } from "../failure";
 import { mayReceiveToken, type GitHubAddresses } from "../http/impl";
@@ -11,7 +11,7 @@ import { isNumericId, parseRepositoryId, repositoryId } from "../names";
 import { GitHub, repositoryName, type PagesSite, type Repository } from "./client";
 import { PUBLISHING_BRANCH, PUBLISHING_PATH, publishedFiles, publishSite, sourceProblem, stageFiles } from "./publishing";
 
-type StaticSiteResource = SystemResource<typeof staticSiteHost.resourceTypes.site, GitHubToken>;
+type StaticSiteResource = SystemResource<typeof staticSiteHostProvider.resourceTypes.site, GitHubToken>;
 
 /** The site resource type of the static-site-host provider, on GitHub Pages. */
 export interface GitHubPagesSites extends StaticSiteResource {}
@@ -22,7 +22,7 @@ function* repositoryOf(id: string): Effect.fn.Return<Repository, GitHubFailure> 
   return maybeRepository.value;
 }
 
-type SiteResource = Infer<typeof staticSiteHost.resourceTypes.site.resource>;
+type SiteResource = Infer<typeof staticSiteHostProvider.resourceTypes.site.resource>;
 
 /** What the site serves now as a caller reads it: a null head before the first publish. */
 const encodePublishedFiles = Schema.encodeSync(

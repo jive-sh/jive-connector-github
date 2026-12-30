@@ -45,7 +45,7 @@ const run = async (value: ConnectHost) => {
 const answered = (opened: URL, parameters: Readonly<Record<string, string>>) => `${redirectOf(opened)}?${new URLSearchParams(parameters).toString()}`;
 
 describe("the GitHub sign-in page", () => {
-  test("declares the extension redirect flow and both personal-account and jive-app connection options", () => {
+  test("declares the extension redirect flow, all three connection options, and secret-free webhookIngress", () => {
     expect(githubIdentity).toMatchObject({
       system: "github",
       name: "GitHub",
@@ -54,9 +54,20 @@ describe("the GitHub sign-in page", () => {
         _tag: "Options",
         options: [
           {
-            id: "personal-account",
-            label: "Personal account",
+            id: "individual-account",
+            label: "Individual account",
             declaration: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
+          },
+          {
+            id: "custom-app",
+            label: "Custom GitHub App",
+            declaration: {
+              inputs: [
+                { name: "appId", input: { _tag: "FreeText" } },
+                { name: "installationId", input: { _tag: "FreeText" } },
+              ],
+              steps: [{ kind: "done" }],
+            },
           },
           {
             id: "jive-app",
@@ -67,6 +78,21 @@ describe("the GitHub sign-in page", () => {
             },
           },
         ],
+      },
+      webhookIngress: {
+        connector: "github",
+        edgeVerify: [
+          {
+            kind: "ip-allowlist-feed",
+            url: "https://api.github.com/meta",
+            jsonPath: ["hooks"],
+            refreshIntervalSeconds: 3600,
+          },
+        ],
+        handshake: { kind: "header-equals-ok", header: "x-github-event", value: "ping" },
+        routingKey: { from: "jsonPath", path: ["installation", "id"] },
+        deliveryId: { from: "header", name: "x-github-delivery" },
+        maxBodyBytes: 1_048_576,
       },
     });
   });

@@ -141,7 +141,8 @@ export function* issueCredential({
   }
 
   const appConfig = maybeAppConfig.value;
-  const appJwt = yield* signGitHubAppJwt({ appId: appConfig.appId, privateKey: appConfig.privateKey, nowMs: Date.now() });
+  const appId = token.appId.trim().length > 0 ? token.appId.trim() : appConfig.appId;
+  const appJwt = yield* signGitHubAppJwt({ appId, privateKey: appConfig.privateKey, nowMs: Date.now() });
   const minted = yield* createInstallationAccessToken({
     installationId: token.installationId,
     appJwt,

@@ -203,7 +203,7 @@ describe("GitHub organization SSH key setup step", () => {
   });
 
   test("preserves existing OAuth scopes (repo and read:org only) without requesting key-read scopes", async () => {
-    const request = await ask("connection:request", { requested: EVERY_RESOURCE_TYPE, method: "personal-account" });
+    const request = await ask("connection:request", { requested: EVERY_RESOURCE_TYPE, method: "individual-account" });
     expect(request).toMatchObject({ status: "ready", request: { scopes: ["repo", "read:org"], parameters: {} } });
   });
 });

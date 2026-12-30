@@ -2,6 +2,7 @@ import { Array as Arr, Option, Record } from "effect";
 import type { ResourceTypeRef } from "jive-abstract-connector";
 import { gitHost } from "jive-resource-provider-git-host";
 import { staticSiteHost } from "jive-resource-provider-static-site-host";
+import { GITHUB_APP_OPTION_ID, GITHUB_CUSTOM_APP_OPTION_ID } from "../../identity";
 import { EXPIRING_TOKEN_SCOPE } from "../../oauth-app";
 import { GITHUB_APP_BOT_LOGIN, GITHUB_APP_DEFAULT_ID, GITHUB_APP_SLUG } from "./appAuth";
 
@@ -89,8 +90,8 @@ export const sameScopes = ({ granted, asked }: { readonly granted: ReadonlyArray
 export const scopeParameter = (scopes: ReadonlyArray<string>): string => [...scopes, EXPIRING_TOKEN_SCOPE].join(" ");
 
 /**
- * Fine-grained GitHub App installation permissions required for each resource type when connecting via the dedicated
- * `jive.sh` GitHub App (`jive-app`).
+ * Fine-grained GitHub App installation permissions required for each resource type when connecting via the shared
+ * Jive GitHub App (`jive-app`) or an organization's own custom GitHub App (`custom-app`).
  */
 export type GitHubAppPermissionLevel = "read" | "write" | "admin";
 
@@ -190,11 +191,16 @@ export type GitHubAppCredentialRequest =
     }
   | { readonly status: "refused"; readonly reason: string };
 
-/**
- * The exact fine-grained GitHub App permissions required to cover `requested`, in deterministic order, plus a plain-language
- * warning describing what the `jive.sh` GitHub App (`jive-sh[bot]`) can do on the installed organization or account.
- */
-export const githubAppCredentialFor = ({ requested }: { readonly requested: ReadonlyArray<RequestedResource> }): GitHubAppCredentialRequest => {
+const collectAppPermissions = (
+  requested: ReadonlyArray<RequestedResource>,
+):
+  | {
+      readonly status: "requested";
+      readonly permissions: Readonly<Record<string, GitHubAppPermissionLevel>>;
+      readonly scopes: ReadonlyArray<string>;
+      readonly abilities: ReadonlyArray<string>;
+    }
+  | { readonly status: "refused"; readonly reason: string } => {
   if (requested.length === 0) return { status: "refused", reason: "no resource is checked" };
   const merged = new Map<GitHubAppPermissionName, GitHubAppPermissionLevel>();
   for (const { provider, resourceType } of requested) {
@@ -214,12 +220,38 @@ export const githubAppCredentialFor = ({ requested }: { readonly requested: Read
     scopes.push(`${name}:${maybeLevel.value}`);
     abilities.push(`${APP_PERMISSION_SUMMARY[name]} (${name}: ${maybeLevel.value})`);
   }
+  return { status: "requested", permissions, scopes, abilities };
+};
+
+/**
+ * The exact fine-grained GitHub App permissions required to cover `requested`, in deterministic order, plus a plain-language
+ * warning describing what the shared Jive GitHub App (`clanker-jive[bot]`) can do on the installed organization or account.
+ */
+export const githubAppCredentialFor = ({ requested }: { readonly requested: ReadonlyArray<RequestedResource> }): GitHubAppCredentialRequest => {
+  const collected = collectAppPermissions(requested);
+  if (collected.status === "refused") return collected;
   return {
     status: "requested",
-    permissions,
-    scopes,
-    parameters: { app: GITHUB_APP_SLUG, appId: GITHUB_APP_DEFAULT_ID, method: "jive-app" },
-    warning: `Installing the ${GITHUB_APP_SLUG} GitHub App (${GITHUB_APP_BOT_LOGIN}) grants short-lived 1-hour installation tokens scoped to the installed organization or account to ${abilities.join(", and ")}. You can adjust repository access or uninstall the app anytime at https://github.com/apps/${GITHUB_APP_SLUG}.`,
+    permissions: collected.permissions,
+    scopes: collected.scopes,
+    parameters: { app: GITHUB_APP_SLUG, appId: GITHUB_APP_DEFAULT_ID, method: GITHUB_APP_OPTION_ID },
+    warning: `Installing the ${GITHUB_APP_SLUG} GitHub App (${GITHUB_APP_BOT_LOGIN}) grants short-lived 1-hour installation tokens scoped to the installed organization or account to ${collected.abilities.join(", and ")}. You can adjust repository access or uninstall the app anytime at https://github.com/apps/${GITHUB_APP_SLUG}.`,
+  };
+};
+
+/**
+ * The exact fine-grained GitHub App permissions required to cover `requested` for an organization's own custom GitHub
+ * App (`custom-app`), whose private key and webhook secret stay sealed in that organization's Convex server.
+ */
+export const customGitHubAppCredentialFor = ({ requested }: { readonly requested: ReadonlyArray<RequestedResource> }): GitHubAppCredentialRequest => {
+  const collected = collectAppPermissions(requested);
+  if (collected.status === "refused") return collected;
+  return {
+    status: "requested",
+    permissions: collected.permissions,
+    scopes: collected.scopes,
+    parameters: { method: GITHUB_CUSTOM_APP_OPTION_ID },
+    warning: `Connecting your custom GitHub App grants short-lived 1-hour installation tokens scoped to your organization's installation to ${collected.abilities.join(", and ")}. Your App's private key and webhook secret stay sealed in your organization's Convex server.`,
   };
 };
 

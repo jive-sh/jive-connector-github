@@ -95,8 +95,9 @@ describe("GitHub connections stored before sign-in methods", () => {
   const accounts = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ connection: Schema.String, method: Schema.OptionFromOptionalKey(Schema.String) })));
 
   test.each([
-    { id: "42", maybeMethod: Option.some("personal-account") },
+    { id: "42", maybeMethod: Option.some("individual-account") },
     { id: "app:9001", maybeMethod: Option.some("jive-app") },
+    { id: "custom-app:999111:55501", maybeMethod: Option.some("custom-app") },
     { id: "app:unknown", maybeMethod: Option.none() },
   ])("infers the method only for a recognized account ID ($id)", async ({ id, maybeMethod }) => {
     await t.run(async ({ db }) => {
@@ -110,7 +111,7 @@ describe("GitHub connections stored before sign-in methods", () => {
 
 describe("GitHub device authorization", () => {
   const start = (organization = "org", requested = EVERY_RESOURCE_TYPE) =>
-    run("deviceSignIn:start", { owner: "owner", organization, requested, method: "personal-account" });
+    run("deviceSignIn:start", { owner: "owner", organization, requested, method: "individual-account" });
   const uses = [
     { organization: "org", reach: ["acme"] },
     { organization: "org2", reach: ["freebies"] },
@@ -208,14 +209,14 @@ describe("GitHub device authorization", () => {
     const { connectionId } = Schema.decodeUnknownSync(Schema.Struct({ connectionId: Schema.String }))(result);
     const list = "connection:forOrganization";
     expect(await ask(list, { organization: "fresh" })).toEqual([
-      expect.objectContaining({ connection: connectionId, method: "personal-account", resources: [SITE] }),
+      expect.objectContaining({ connection: connectionId, method: "individual-account", resources: [SITE] }),
     ]);
     for (const organization of ["other", "account:owner"]) {
       expect(await ask(list, { organization })).toEqual([]);
     }
     await t.run(async ({ db }) => {
       expect(await db.query("connections").withIndex("by_creation_time").take(256)).toEqual([
-        expect.objectContaining({ organization: "fresh", reach: ["*"], method: "personal-account" }),
+        expect.objectContaining({ organization: "fresh", reach: ["*"], method: "individual-account" }),
       ]);
       expect(await db.query("connectionUses").withIndex("by_creation_time").take(256)).toEqual([]);
     });
@@ -258,7 +259,7 @@ describe("the replacement warning", () => {
     warning: Schema.String,
   });
   const request = async (args: Readonly<Record<string, unknown>>) =>
-    Schema.decodeUnknownSync(Asked, { onExcessProperty: "error" })(await ask("connection:request", { method: "personal-account", ...args }));
+    Schema.decodeUnknownSync(Asked, { onExcessProperty: "error" })(await ask("connection:request", { method: "individual-account", ...args }));
   const replacing = () => ({ connection, organization: "org" });
 
   test("names every enabled type omitted from the selection, even when it uses the same GitHub scope", async () => {
@@ -622,7 +623,7 @@ describe("a job", () => {
     github.grantedScope = "repo";
     Object.assign(github.add({ owner: "ozyman42", name: "public-site" }), { ownerId: 4242, visibility: "public" });
     Object.assign(github.add({ owner: "ozyman42", name: "private-infra" }), { ownerId: 4242, visibility: "private" });
-    const begun = started(await run("deviceSignIn:start", { owner: "owner", organization: "ozyman42", requested: [REPOSITORY], method: "personal-account" }));
+    const begun = started(await run("deviceSignIn:start", { owner: "owner", organization: "ozyman42", requested: [REPOSITORY], method: "individual-account" }));
     await t.run(async ({ db }) => {
       const { _id, state } = Option.getOrThrow(Option.fromNullOr(await db.query("deviceSignIns").withIndex("by_creation_time").unique()));
       if (state.status !== "waiting") throw new Error("Expected pending authorization");
