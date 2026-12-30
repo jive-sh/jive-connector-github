@@ -1,4 +1,5 @@
 import { Data, Effect, Option, Schema, pipe } from "effect";
+import { GITHUB_APP_OPTION_ID, GITHUB_PERSONAL_ACCOUNT_OPTION_ID } from "../../identity";
 import { EXPIRING_TOKEN_SCOPE } from "../../oauth-app";
 import { decoded, succeeded, unexpected } from "./answers";
 import { GITHUB_APP_BOT_LOGIN, signGitHubAppJwt, type GitHubAppConfig } from "./appAuth";
@@ -12,6 +13,15 @@ import {
 } from "./credential";
 import { GitHubFailure, gitHubFailure } from "./failure";
 import { GitHubHttp, isGitHubAppToken, type GitHubToken } from "./http/interface";
+import { isNumericId } from "./names";
+
+const APP_ACCOUNT_PREFIX = "app:";
+
+export const legacyMethod = ({ id }: { readonly id: string; readonly name: string }): Option.Option<string> => {
+  if (isNumericId(id)) return Option.some(GITHUB_PERSONAL_ACCOUNT_OPTION_ID);
+  if (id.startsWith(APP_ACCOUNT_PREFIX) && isNumericId(id.slice(APP_ACCOUNT_PREFIX.length))) return Option.some(GITHUB_APP_OPTION_ID);
+  return Option.none();
+};
 
 /** Exchanges the one-time code or GitHub App installation, renews the sealed credential, and ends this sign-in. */
 
@@ -410,7 +420,7 @@ function* exchangeGitHubApp({
   });
   return {
     credential,
-    account: { id: `app:${installation.id}`, name: `${GITHUB_APP_BOT_LOGIN} (${installation.account.login})` },
+    account: { id: `${APP_ACCOUNT_PREFIX}${installation.id}`, name: `${GITHUB_APP_BOT_LOGIN} (${installation.account.login})` },
     covers: [...githubAppResourceTypesCoveredBy(permissions)],
   };
 }

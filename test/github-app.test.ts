@@ -386,6 +386,7 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
         Schema.Struct({
           connection: Schema.String,
           account: Schema.Struct({ id: Schema.String, name: Schema.String }),
+          method: Schema.String,
           status: Schema.Struct({ _tag: Schema.String }),
         }),
       ),
@@ -394,12 +395,15 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
       {
         connection: connectedReply.connectionId,
         account: { id: "app:9001", name: `${GITHUB_APP_BOT_LOGIN} (acme)` },
+        method: "jive-app",
         status: { _tag: "Connected" },
       },
     ]);
 
     // Stored rows never leak the installation access token or private key.
-    const rawRows = JSON.stringify(await t.run(({ db }) => db.query("connections").withIndex("by_creation_time").take(256)));
+    const rows = await t.run(({ db }) => db.query("connections").withIndex("by_creation_time").take(256));
+    expect(rows).toEqual([expect.objectContaining({ _id: connectedReply.connectionId, method: "jive-app" })]);
+    const rawRows = JSON.stringify(rows);
     expect(rawRows).not.toContain("ghs_installation-token");
     expect(rawRows).not.toContain("PRIVATE KEY");
 

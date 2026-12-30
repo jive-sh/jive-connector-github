@@ -91,6 +91,23 @@ afterAll(() => {
   }
 });
 
+describe("GitHub connections stored before sign-in methods", () => {
+  const accounts = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ connection: Schema.String, method: Schema.OptionFromOptionalKey(Schema.String) })));
+
+  test.each([
+    { id: "42", maybeMethod: Option.some("personal-account") },
+    { id: "app:9001", maybeMethod: Option.some("jive-app") },
+    { id: "app:unknown", maybeMethod: Option.none() },
+  ])("infers the method only for a recognized account ID ($id)", async ({ id, maybeMethod }) => {
+    await t.run(async ({ db }) => {
+      const row = Option.getOrThrow(Option.fromNullOr(await db.query("connections").withIndex("by_creation_time").unique()));
+      expect(row).not.toHaveProperty("method");
+      await db.patch(row._id, { account: { id, name: "Person" } });
+    });
+    expect(accounts(await ask("connection:forOrganization", { organization: "org" }))).toEqual([{ connection, method: maybeMethod }]);
+  });
+});
+
 describe("GitHub device authorization", () => {
   const start = (organization = "org", requested = EVERY_RESOURCE_TYPE) =>
     run("deviceSignIn:start", { owner: "owner", organization, requested, method: "personal-account" });
@@ -190,12 +207,16 @@ describe("GitHub device authorization", () => {
     expect(result).toEqual({ status: "connected", account: "Person", connectionId: expect.any(String) });
     const { connectionId } = Schema.decodeUnknownSync(Schema.Struct({ connectionId: Schema.String }))(result);
     const list = "connection:forOrganization";
-    expect(await ask(list, { organization: "fresh" })).toEqual([expect.objectContaining({ connection: connectionId, resources: [SITE] })]);
+    expect(await ask(list, { organization: "fresh" })).toEqual([
+      expect.objectContaining({ connection: connectionId, method: "personal-account", resources: [SITE] }),
+    ]);
     for (const organization of ["other", "account:owner"]) {
       expect(await ask(list, { organization })).toEqual([]);
     }
     await t.run(async ({ db }) => {
-      expect(await db.query("connections").withIndex("by_creation_time").take(256)).toEqual([expect.objectContaining({ organization: "fresh", reach: ["*"] })]);
+      expect(await db.query("connections").withIndex("by_creation_time").take(256)).toEqual([
+        expect.objectContaining({ organization: "fresh", reach: ["*"], method: "personal-account" }),
+      ]);
       expect(await db.query("connectionUses").withIndex("by_creation_time").take(256)).toEqual([]);
     });
   });

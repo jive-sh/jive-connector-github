@@ -5,6 +5,7 @@ import { staticSiteHost } from "jive-resource-provider-static-site-host";
 import { githubIdentity } from "../identity";
 import { GITHUB } from "./github/http/impl";
 import type { GitHubToken } from "./github/http/interface";
+import { legacyMethod } from "./github/signIn";
 import { gitHubSystem } from "./github/system";
 
 /** GitHub behind `defineConnector`'s check of the grant and the connection's reach, which every function here goes through. */
@@ -18,5 +19,6 @@ export const connector: ReturnType<typeof defineConnector<readonly [typeof gitHo
   providers: [gitHost, staticSiteHost],
   system: github,
   connectionOptions: connectionOptionsOf(githubIdentity.signIn),
+  legacyMethod,
   requireAccountActivation: () => Option.contains(Option.fromUndefinedOr(process.env["REQUIRE_ACCOUNT_ACTIVATION"]), "true"),
 });

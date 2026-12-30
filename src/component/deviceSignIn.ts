@@ -28,12 +28,14 @@ const connectWithReach = async (
     owner,
     organization,
     uses,
+    method,
     requested,
     blob,
   }: {
     readonly owner: string;
     readonly organization: string;
     readonly uses: Array<{ readonly organization: string; readonly reach: Array<string> }>;
+    readonly method: string;
     readonly requested: Array<{ readonly provider: string; readonly resourceType: string }>;
     readonly blob: string;
   },
@@ -44,8 +46,8 @@ const connectWithReach = async (
     (use) => uses.length === 1 && use.organization === organization && use.reach.length === 1 && use.reach.includes("*"),
   );
   return Option.isSome(maybeUnconfigured)
-    ? await ctx.runAction(api.connection.connect, { organization, reach: maybeUnconfigured.value.reach, requested, blob })
-    : await ctx.runAction(api.connection.connectShared, { owner, uses, requested, blob });
+    ? await ctx.runAction(api.connection.connect, { organization, reach: maybeUnconfigured.value.reach, method, requested, blob })
+    : await ctx.runAction(api.connection.connectShared, { owner, uses, method, requested, blob });
 };
 
 const connectedAttemptOf = (answer: {
@@ -93,9 +95,9 @@ const deviceSignIn = defineDeviceSignIn({
         if (Result.isFailure(answer)) return { status: "failed" };
         return { status: "granted", grant: { ...answer.success, maybeVerificationUrl: Option.none(), maybeVerificationUrlComplete: Option.none() } };
       },
-      approve: async (ctx, { owner, organization, uses, deviceCode, requested }): Promise<DeviceSignInAttempt> => {
+      approve: async (ctx, { owner, organization, uses, method, deviceCode, requested }): Promise<DeviceSignInAttempt> => {
         const blob = JSON.stringify({ deviceCode });
-        const answer = await connectWithReach(ctx, { owner, organization, uses, requested, blob });
+        const answer = await connectWithReach(ctx, { owner, organization, uses, method, requested, blob });
         if (answer.status === "connected") return connectedAttemptOf(answer);
         switch (answer.reason) {
           case `connecting failed: ${deviceRefusals.pending}`:
@@ -144,7 +146,7 @@ const deviceSignIn = defineDeviceSignIn({
           },
         };
       },
-      approve: async (ctx, { owner, organization, uses, deviceCode, requested }): Promise<DeviceSignInAttempt> => {
+      approve: async (ctx, { owner, organization, uses, method, deviceCode, requested }): Promise<DeviceSignInAttempt> => {
         const maybeState = Schema.decodeUnknownOption(SealedAppInstallState)(deviceCode);
         if (Option.isNone(maybeState)) {
           return { status: "refused", reason: "The Jive GitHub App installation request could not be read. Start again." };
@@ -155,7 +157,7 @@ const deviceSignIn = defineDeviceSignIn({
         }
         const targetOwner = maybeTargetOwner.value;
         const blob = encodeAppInstallState({ kind: "github-app", owner: targetOwner });
-        const answer = await connectWithReach(ctx, { owner, organization, uses, requested, blob });
+        const answer = await connectWithReach(ctx, { owner, organization, uses, method, requested, blob });
         if (answer.status === "connected") {
           const servedOrgs = Arr.dedupe([organization, ...uses.map((use) => use.organization)]);
           for (const org of servedOrgs) {
