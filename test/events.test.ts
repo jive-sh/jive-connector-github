@@ -254,6 +254,188 @@ describe("events:receive and events:poll on the GitHub Convex component", () => 
     });
   });
 
+  const receivePush = (body: string, delivery: string) =>
+    run("events:receive", {
+      organization: "org",
+      secret: WEBHOOK_SECRET,
+      headers: { "x-hub-signature-256": signWebhook(body), "x-github-event": "push", "x-github-delivery": delivery },
+      body,
+    });
+  const pushOf = (payload: Readonly<Record<string, unknown>>, eventId: string, occurredAt: number) => ({
+    provider: "git-host",
+    resourceType: "repository",
+    instance: "acme/site",
+    eventType: "push",
+    eventId,
+    occurredAt,
+    payload,
+  });
+
+  test.each([
+    {
+      name: "commits pushed to a branch",
+      body: { ref: "refs/heads/main", before: "a".repeat(40), after: "b".repeat(40), forced: false, deleted: false },
+      expected: { branch: "main", before: "a".repeat(40), after: "b".repeat(40), forced: false, deleted: false },
+    },
+    {
+      name: "a forced push to a branch with a slash in its name",
+      body: { ref: "refs/heads/release/v2", before: "a".repeat(40), after: "c".repeat(40), forced: true, deleted: false },
+      expected: { branch: "release/v2", before: "a".repeat(40), after: "c".repeat(40), forced: true, deleted: false },
+    },
+    {
+      name: "a deleted branch",
+      body: { ref: "refs/heads/old", before: "a".repeat(40), after: "0".repeat(40), forced: false, deleted: true },
+      expected: { branch: "old", before: "a".repeat(40), after: "0".repeat(40), forced: false, deleted: true },
+    },
+  ])("events:receive normalizes a push webhook of $name into a git-host.repository push event", async ({ body, expected }) => {
+    // GitHub sends `"head_commit": null` for a deleted branch, written here as the JSON text it arrives as.
+    const headCommit = body.deleted ? '"head_commit":null' : '"head_commit":{"timestamp":"2026-12-31T08:00:00Z"}';
+    const delivered = JSON.stringify({
+      ...body,
+      created: false,
+      installation: { id: 9001 },
+      repository: { full_name: "Acme/Site", default_branch: "main" },
+    }).replace(/}$/, `,${headCommit}}`);
+    expect(await receivePush(delivered, "delivery-push-1")).toEqual({
+      status: "received",
+      events: [
+        pushOf(
+          { repository: "Acme/Site", defaultBranch: "main", ...expected },
+          "delivery-push-1",
+          body.deleted ? expect.any(Number) : Date.parse("2026-12-31T08:00:00Z"),
+        ),
+      ],
+    });
+  });
+
+  test("events:receive ignores a push of a tag, which moves no branch, and refuses a push payload it can't read", async () => {
+    const tag = JSON.stringify({
+      ref: "refs/tags/v1.0.0",
+      before: "0".repeat(40),
+      after: "d".repeat(40),
+      forced: false,
+      deleted: false,
+      repository: { full_name: "Acme/Site", default_branch: "main" },
+    });
+    expect(await receivePush(tag, "delivery-tag")).toEqual({ status: "ignored", reason: "GitHub push of refs/tags/v1.0.0 moves no branch" });
+    expect(await receivePush(JSON.stringify({ ref: "refs/heads/main" }), "delivery-bad")).toEqual({
+      status: "refused",
+      reason: "Invalid GitHub push webhook payload.",
+    });
+  });
+
+  test("events:poll normalizes branch PushEvents, reading the default branch once and comparing commits for a forced push", async () => {
+    github.add({ owner: "Acme", name: "Site" });
+    const pushEvent = (id: string, ref: string, before: string, head: string) => ({
+      id,
+      type: "PushEvent",
+      created_at: "2026-12-31T09:00:00Z",
+      repo: { name: "Acme/Site" },
+      payload: { repository_id: 1000, push_id: Number(id), ref, head, before },
+    });
+    github.compares.set(`${"1".repeat(40)}...${"2".repeat(40)}`, "ahead");
+    github.compares.set(`${"2".repeat(40)}...${"3".repeat(40)}`, "diverged");
+    github.orgEvents.set("acme", {
+      etag: '"etag-push"',
+      // Newest first, as GitHub answers: a tag, a push whose old commit is gone, a deleted branch, a new branch, a forced
+      // push, a fast-forward.
+      events: [
+        pushEvent("60", "refs/tags/v1", "0".repeat(40), "9".repeat(40)),
+        pushEvent("50", "refs/heads/main", "4".repeat(40), "5".repeat(40)),
+        pushEvent("40", "refs/heads/old", "6".repeat(40), "0".repeat(40)),
+        pushEvent("30", "refs/heads/feature", "0".repeat(40), "7".repeat(40)),
+        pushEvent("20", "refs/heads/main", "2".repeat(40), "3".repeat(40)),
+        pushEvent("10", "refs/heads/main", "1".repeat(40), "2".repeat(40)),
+      ],
+    });
+    const polled = await run("events:poll", {
+      connection,
+      caller: { organization: "org", holder: "events:poller" },
+      cursor: JSON.stringify({ owner: "acme" }),
+    });
+    const at = Date.parse("2026-12-31T09:00:00Z");
+    const payload = (branch: string, before: string, after: string, forced: boolean, deleted: boolean) => ({
+      repository: "Acme/Site",
+      branch,
+      defaultBranch: "main",
+      before,
+      after,
+      forced,
+      deleted,
+    });
+    expect(polled).toMatchObject({
+      status: "polled",
+      events: [
+        pushOf(payload("main", "1".repeat(40), "2".repeat(40), false, false), "gh-event:10", at),
+        pushOf(payload("main", "2".repeat(40), "3".repeat(40), true, false), "gh-event:20", at),
+        pushOf(payload("feature", "0".repeat(40), "7".repeat(40), false, false), "gh-event:30", at),
+        pushOf(payload("old", "6".repeat(40), "0".repeat(40), false, true), "gh-event:40", at),
+        pushOf(payload("main", "4".repeat(40), "5".repeat(40), true, false), "gh-event:50", at),
+      ],
+    });
+    // One read of the repository for its default branch, and a compare only for the three pushes that have two commits.
+    const reads = github.seen.map(({ path }) => path);
+    expect(reads.filter((path) => path === "/repos/Acme/Site")).toHaveLength(1);
+    expect(reads.filter((path) => path.includes("/compare/"))).toHaveLength(3);
+  });
+
+  const pushApiEvent = (id: string, repository: string, before: string, head: string) => ({
+    id,
+    type: "PushEvent",
+    created_at: "2026-12-31T10:00:00Z",
+    repo: { name: repository },
+    payload: { repository_id: 1000, push_id: Number(id), ref: "refs/heads/main", head, before },
+  });
+  const poller = { organization: "org", holder: "events:poller" };
+
+  test.each([
+    { name: "a repository that was deleted (404)", repository: "Acme/Gone", refusal: Option.none<{ status: number; message: string }>() },
+    {
+      name: "a repository this connection may no longer read (403)",
+      repository: "Acme/Site",
+      refusal: Option.some({ status: 403, message: "Resource not accessible by integration" }),
+    },
+  ])("events:poll leaves out a push to $name, and still delivers the events after it", async ({ repository, refusal }) => {
+    github.add({ owner: "Acme", name: "Site" });
+    github.maybeRepositoryRefusal = refusal;
+    github.orgEvents.set("acme", {
+      etag: '"etag-gone"',
+      events: [
+        pullRequestApiEvent({
+          id: "300",
+          action: "opened",
+          prNumber: 9,
+          title: "After",
+          headSha: "9".repeat(40),
+          createdAt: "2026-12-31T10:05:00Z",
+          draft: false,
+        }),
+        pushApiEvent("200", repository, "1".repeat(40), "2".repeat(40)),
+      ],
+    });
+    const polled = await run("events:poll", { connection, caller: poller, cursor: JSON.stringify({ owner: "acme" }) });
+    expect(polled).toMatchObject({ status: "polled", events: [{ eventId: "gh-event:300", eventType: "pull_request.opened" }] });
+    expect(polled).toHaveProperty("events", [expect.objectContaining({ eventId: "gh-event:300" })]);
+    expect(JSON.parse(Schema.decodeUnknownSync(Schema.Struct({ nextCursor: Schema.String }))(polled).nextCursor)).toMatchObject({ lastEventId: "300" });
+  });
+
+  test.each([
+    { name: "GitHub limits its rate", refusal: { status: 403, message: "API rate limit exceeded for installation ID 9001." } },
+    { name: "GitHub fails", refusal: { status: 502, message: "Server Error" } },
+  ])("events:poll fails, so its cursor stays and nothing is lost, when $name, and delivers the push once GitHub answers", async ({ refusal }) => {
+    github.add({ owner: "Acme", name: "Site" });
+    github.maybeRepositoryRefusal = Option.some(refusal);
+    github.orgEvents.set("acme", { etag: '"etag-busy"', events: [pushApiEvent("400", "Acme/Site", "1".repeat(40), "2".repeat(40))] });
+    github.compares.set(`${"1".repeat(40)}...${"2".repeat(40)}`, "ahead");
+    const cursor = JSON.stringify({ owner: "acme" });
+    expect(await run("events:poll", { connection, caller: poller, cursor })).toMatchObject({ status: "refused" });
+    github.maybeRepositoryRefusal = Option.none();
+    expect(await run("events:poll", { connection, caller: poller, cursor })).toMatchObject({
+      status: "polled",
+      events: [{ eventId: "gh-event:400", eventType: "push", payload: { forced: false, deleted: false } }],
+    });
+  });
+
   test("events:receive refuses missing secret, missing signature, malformed signature, or invalid HMAC without leaking the secret", async () => {
     const body = pullRequestWebhookBody("opened");
 
@@ -327,19 +509,19 @@ describe("events:receive and events:poll on the GitHub Convex component", () => 
       }),
     ).toEqual({ status: "ignored", reason: "GitHub ping event" });
 
-    const pushBody = JSON.stringify({ ref: "refs/heads/main" });
+    const issuesBody = JSON.stringify({ action: "opened" });
     expect(
       await run("events:receive", {
         organization: "org",
         secret: WEBHOOK_SECRET,
         headers: {
-          "x-hub-signature-256": signWebhook(pushBody),
-          "x-github-event": "push",
-          "x-github-delivery": "d-push",
+          "x-hub-signature-256": signWebhook(issuesBody),
+          "x-github-event": "issues",
+          "x-github-delivery": "d-issues",
         },
-        body: pushBody,
+        body: issuesBody,
       }),
-    ).toEqual({ status: "ignored", reason: 'Unhandled GitHub event "push"' });
+    ).toEqual({ status: "ignored", reason: 'Unhandled GitHub event "issues"' });
 
     const closedBody = JSON.stringify({ action: "closed" });
     expect(

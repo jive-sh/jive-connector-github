@@ -259,6 +259,8 @@ export class FakeGitHub {
   installations: Array<FakeInstallation> = [];
   /** Optional per-installation app ID & slug overrides (e.g., for testing custom GitHub Apps alongside jive-app). */
   installationAppMeta = new Map<number, { readonly appId: string; readonly appSlug: string }>();
+  /** What `GET /repos/{owner}/{name}/compare/{before}...{after}` answers as `status`, by `before...after`; any other is 404. */
+  compares = new Map<string, string>();
   /** Org events keyed by lowercase org login, plus optional ETag for conditional `If-None-Match` polling. */
   orgEvents = new Map<string, { readonly etag: string; readonly events: ReadonlyArray<unknown> }>();
   /** User received events keyed by lowercase user login, plus optional ETag for conditional `If-None-Match` polling. */
@@ -744,6 +746,9 @@ export class FakeGitHub {
     if (Option.isSome(this.maybeRepositoryRefusal))
       return json({ message: this.maybeRepositoryRefusal.value.message }, this.maybeRepositoryRefusal.value.status);
     if (method === "GET" && rest === "git/ref/heads/main") return json({ object: { sha: this.sourceHead } });
+    if (method === "GET" && path.is(0, "compare") && path.count === 2) {
+      return Option.match(Option.fromUndefinedOr(this.compares.get(path.at(1))), { onNone: notFound, onSome: (status) => json({ status }) });
+    }
     if (method === "GET" && rest === "git/ref/heads/gh-pages") {
       return Option.match(repository.maybeGhPagesHead, {
         onNone: notFound,

@@ -159,6 +159,33 @@ id. When they don't, it answers missing, as `repositories.archiveLink` does. It 
 moves before its pages are read, because GitHub then answers the old owner and name with a redirect, which isn't
 followed.
 
+## Events a connection delivers
+
+A connection turns what happens on GitHub into typed `git-host.repository` events, which an organization delivers to the
+workflows that start from them. Two functions do it:
+
+- **`events.receive`** takes a webhook delivery. It checks `X-Hub-Signature-256` with the connection's sealed webhook
+  secret, or `GITHUB_WEBHOOK_SECRET`, and refuses a delivery that doesn't match. The event's ID is the delivery's
+  `X-GitHub-Delivery`.
+- **`events.poll`** reads GitHub's Events API with the ETag of its last read, which costs no rate limit when nothing changed.
+  The event's ID is `gh-event:<id>`. GitHub says that API can lag 30 seconds to 6 hours.
+
+| Event | From a webhook | From a poll |
+| --- | --- | --- |
+| `pull_request.opened`, `pull_request.synchronize` | `pull_request` with action `opened` or `synchronize` | `PullRequestEvent` with those actions |
+| `push` (0.20.0) | `push` to a branch | `PushEvent` to a branch |
+
+A `push` event carries the branch, the repository's default branch, the commits before and after it, and whether it was
+forced or deleted the branch. A webhook delivery says all of that. The Events API keeps only the ref and the two commits,
+so a poll reads each repository's default branch once, and compares the two commits of each push that has both: the push
+is forced when the new commit doesn't contain the old one, or when GitHub can't compare them because the old commit is
+gone. A push of a tag moves no branch and delivers nothing; `ping` and every other event are ignored. A GitHub App
+connection receives `push` deliveries only when the App subscribes to push events.
+
+A poll leaves out a push to a repository GitHub no longer answers for, deleted, renamed or no longer this connection's
+to read (a 403 that names no rate limit), with a warning in the log, so it never holds back the events after it. A rate
+limit or a 5xx fails the poll instead: its cursor stays where it was, and the next poll delivers what this one could not.
+
 ## Connecting an account
 
 `src/connect` runs in the Jive extension, which needs one permission for it: `http://127.0.0.1:51739/*`, where GitHub

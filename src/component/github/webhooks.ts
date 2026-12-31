@@ -1,8 +1,8 @@
 import { makeFunctionReference } from "convex/server";
 import { Array as Arr, Effect, Option, Record, Schema } from "effect";
 import { openCredential, type SystemPollEventsResult, type SystemWebhookInput, type SystemWebhookResult } from "jive-abstract-connector";
-import type { PullRequestEventPayload } from "jive-resource-provider-git-host";
-import { decoded, succeeded, unexpected } from "./answers";
+import type { PullRequestEventPayload, PushEventPayload } from "jive-resource-provider-git-host";
+import { decoded, isMissing, reasonOf, succeeded, unexpected } from "./answers";
 import { gitHubFailure, type GitHubFailure } from "./failure";
 import { GitHubHttp, isGitHubAppToken, type GitHubAnswer, type GitHubToken } from "./http/interface";
 import { isNumericId, isOrganizationName } from "./names";
@@ -153,6 +153,81 @@ const toPullRequestResourceEvent = (input: {
   } as const;
 };
 
+/** The branch a pushed ref names, or none for a ref that is no branch's, such as a tag. */
+const branchOfRef = (ref: string): Option.Option<string> =>
+  ref.startsWith("refs/heads/") && ref.length > "refs/heads/".length ? Option.some(ref.slice("refs/heads/".length)) : Option.none();
+
+/** A commit id of zeros: what GitHub names before a branch is made, and after it is deleted. */
+const isNoCommit = (sha: string): boolean => /^0+$/.test(sha);
+
+const toPushResourceEvent = (input: {
+  readonly eventId: string;
+  readonly repository: string;
+  readonly branch: string;
+  readonly defaultBranch: string;
+  readonly before: string;
+  readonly after: string;
+  readonly forced: boolean;
+  readonly deleted: boolean;
+  readonly occurredAt: number;
+}) => {
+  const payload: PushEventPayload = {
+    repository: input.repository,
+    branch: input.branch,
+    defaultBranch: input.defaultBranch,
+    before: input.before,
+    after: input.after,
+    forced: input.forced,
+    deleted: input.deleted,
+  };
+  return {
+    provider: "git-host",
+    resourceType: "repository",
+    instance: input.repository,
+    eventType: "push",
+    eventId: input.eventId,
+    occurredAt: input.occurredAt,
+    payload,
+  } as const;
+};
+
+const WebhookPushBody = Schema.fromJsonString(
+  Schema.Struct({
+    ref: Schema.String,
+    before: Schema.String,
+    after: Schema.String,
+    forced: Schema.Boolean,
+    deleted: Schema.Boolean,
+    repository: Schema.Struct({ full_name: Schema.String, default_branch: Schema.String }),
+    head_commit: Schema.OptionFromOptionalKey(Schema.OptionFromNullOr(Schema.Struct({ timestamp: Schema.String }))),
+  }),
+);
+
+/** A `push` delivery as a `git-host.repository` `push` event: one for a branch, none for a tag. */
+const receivedPush = (body: string, deliveryId: string): SystemWebhookResult => {
+  const maybeParsed = Schema.decodeUnknownOption(WebhookPushBody)(body);
+  if (Option.isNone(maybeParsed)) return { status: "refused", reason: "Invalid GitHub push webhook payload." };
+  const push = maybeParsed.value;
+  const maybeBranch = branchOfRef(push.ref);
+  if (Option.isNone(maybeBranch)) return { status: "ignored", reason: `GitHub push of ${push.ref} moves no branch` };
+  return {
+    status: "received",
+    events: [
+      toPushResourceEvent({
+        eventId: deliveryId,
+        repository: push.repository.full_name,
+        branch: maybeBranch.value,
+        defaultBranch: push.repository.default_branch,
+        before: push.before,
+        after: push.after,
+        forced: push.forced,
+        deleted: push.deleted,
+        occurredAt: parseTimestampMs([Option.map(Option.flatten(push.head_commit), ({ timestamp }) => timestamp)]),
+      }),
+    ],
+  };
+};
+
 const InstallationEnvelope = Schema.fromJsonString(
   Schema.Struct({
     installation: Schema.OptionFromOptionalKey(
@@ -261,7 +336,7 @@ export const receiveWebhook = (input: SystemWebhookInput): Effect.Effect<SystemW
     if (maybeEvent.value === "ping") {
       return { status: "ignored" as const, reason: "GitHub ping event" };
     }
-    if (maybeEvent.value !== "pull_request") {
+    if (maybeEvent.value !== "pull_request" && maybeEvent.value !== "push") {
       return { status: "ignored" as const, reason: `Unhandled GitHub event "${maybeEvent.value}"` };
     }
 
@@ -269,6 +344,7 @@ export const receiveWebhook = (input: SystemWebhookInput): Effect.Effect<SystemW
     if (Option.isNone(maybeDeliveryId)) {
       return { status: "refused" as const, reason: "Missing X-GitHub-Delivery header." };
     }
+    if (maybeEvent.value === "push") return receivedPush(input.body, maybeDeliveryId.value);
 
     const maybeEnvelope = Schema.decodeUnknownOption(ActionEnvelope)(input.body);
     if (Option.isNone(maybeEnvelope)) {
@@ -359,6 +435,17 @@ const PollPullRequestPayload = Schema.Struct({
   }),
 });
 
+/**
+ * Whether GitHub answers that a repository is gone for this connection: deleted, renamed (a redirect), or no longer its to
+ * read (403). A 403 that names a rate limit is no such answer: it passes by itself.
+ */
+const isGone = (answer: GitHubAnswer): boolean => isMissing(answer) || (answer.status === 403 && !/rate limit/i.test(reasonOf(answer)));
+
+/** What the Events API keeps of a push: only the ref and the commits before and after it. */
+const PollPushPayload = Schema.Struct({ ref: Schema.String, head: Schema.String, before: Schema.String });
+const RepositoryDefaultBranch = Schema.fromJsonString(Schema.Struct({ default_branch: Schema.String }));
+const ComparedStatus = Schema.fromJsonString(Schema.Struct({ status: Schema.String }));
+
 const isSeenEvent = (eventId: string, lastEventId: string): boolean => {
   if (eventId === lastEventId) return true;
   if (isNumericId(eventId) && isNumericId(lastEventId)) {
@@ -369,7 +456,8 @@ const isSeenEvent = (eventId: string, lastEventId: string): boolean => {
 
 /**
  * Polls GitHub's Events API using conditional `If-None-Match` ETags (0 rate-limit points on `304 Not Modified`)
- * and normalizes unseen `PullRequestEvent` (`opened` / `synchronize`) entries into `git-host.repository` events.
+ * and normalizes unseen `PullRequestEvent` (`opened` / `synchronize`) and branch `PushEvent` entries into `git-host.repository`
+ * events.
  */
 export function* pollEvents({
   token,
@@ -441,9 +529,75 @@ export function* pollEvents({
     unseen.push(event);
   }
 
+  // The Events API keeps no default branch and no "forced" of a push, so a poll reads each repository's default branch
+  // once, and compares a push's two commits: a push is forced when its new commit doesn't contain the old one, or when
+  // GitHub can't compare them any more because the old commit is gone. A push to a repository that no longer answers
+  // (deleted, renamed, or no longer this account's to read) is left out, so it never holds back the events after it. A
+  // failure that may pass by itself (a rate limit, a 5xx) fails the poll, whose cursor then stays, so nothing is lost.
+  const defaultBranches = new Map<string, Option.Option<string>>();
+  const ownerAndName = (fullName: string): ReadonlyArray<string> => fullName.split("/");
+  const defaultBranchOf = function* (fullName: string) {
+    const maybeKnown = Option.fromUndefinedOr(defaultBranches.get(fullName));
+    if (Option.isSome(maybeKnown)) return maybeKnown.value;
+    const read = yield* http.read({ token, path: ["repos", ...ownerAndName(fullName)], query: {} });
+    if (isGone(read)) {
+      defaultBranches.set(fullName, Option.none());
+      return Option.none<string>();
+    }
+    if (!succeeded(read)) return yield* unexpected({ answer: read, doing: "reading a pushed repository's default branch" });
+    const { default_branch } = yield* decoded({ schema: RepositoryDefaultBranch, answer: read, doing: "reading a pushed repository's default branch" });
+    defaultBranches.set(fullName, Option.some(default_branch));
+    return Option.some(default_branch);
+  };
+  /** Whether the push was forced; none when GitHub no longer lets this account compare in the repository. */
+  const isForced = function* (fullName: string, before: string, after: string) {
+    const compared = yield* http.read({ token, path: ["repos", ...ownerAndName(fullName), "compare", `${before}...${after}`], query: {} });
+    // The repository answered just before, so a compare GitHub can't find means the old commit is gone: history was rewritten.
+    if (compared.status === 404) return Option.some(true);
+    if (isGone(compared)) return Option.none<boolean>();
+    if (!succeeded(compared)) return yield* unexpected({ answer: compared, doing: "comparing a push's commits" });
+    const { status } = yield* decoded({ schema: ComparedStatus, answer: compared, doing: "comparing a push's commits" });
+    return Option.some(status !== "ahead" && status !== "identical");
+  };
+
   // Emit in chronological order (oldest unseen first) so `opened` precedes `synchronize`.
   const normalized = [];
   for (const event of unseen.reverse()) {
+    if (event.type === "PushEvent" && Option.isSome(event.repo) && Option.isSome(event.payload)) {
+      const maybePush = Schema.decodeUnknownOption(PollPushPayload)(event.payload.value);
+      const maybeBranch = Option.flatMap(maybePush, ({ ref }) => branchOfRef(ref));
+      if (Option.isNone(maybePush) || Option.isNone(maybeBranch)) continue;
+      const push = maybePush.value;
+      const fullName = event.repo.value.name;
+      const deleted = isNoCommit(push.head);
+      const maybeDefaultBranch = yield* defaultBranchOf(fullName);
+      const maybeForced = Option.isNone(maybeDefaultBranch)
+        ? Option.none<boolean>()
+        : deleted || isNoCommit(push.before)
+          ? Option.some(false)
+          : yield* isForced(fullName, push.before, push.head);
+      if (Option.isNone(maybeDefaultBranch) || Option.isNone(maybeForced)) {
+        yield* Effect.logWarning(
+          `leaving out GitHub event ${event.id}, a push to ${fullName}: GitHub no longer answers for that repository to this connection`,
+        );
+        continue;
+      }
+      const forced = maybeForced.value;
+      normalized.push(
+        toPushResourceEvent({
+          eventId: `gh-event:${event.id}`,
+          repository: fullName,
+          branch: maybeBranch.value,
+          defaultBranch: maybeDefaultBranch.value,
+          before: push.before,
+          after: push.head,
+          forced,
+          deleted,
+          occurredAt: parseTimestampMs([Option.flatten(event.created_at)]),
+        }),
+      );
+      continue;
+    }
     if (event.type !== "PullRequestEvent" || Option.isNone(event.repo) || Option.isNone(event.payload)) continue;
     const maybePrPayload = Schema.decodeUnknownOption(PollPullRequestPayload)(event.payload.value);
     if (Option.isNone(maybePrPayload)) continue;
