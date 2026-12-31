@@ -566,6 +566,11 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
     expect(github.requests("POST")).toEqual(["/app/installations/9001/access_tokens"]);
 
     // Account is immediately Connected (no personal SSH key step needed for GitHub App).
+    const setup = { connection: connectedReply.connectionId, organization: "org", step: "sshKey", sshPublicKey: "unused" };
+    const callsBeforeSetup = github.seen.length;
+    expect(await run("connection:startSetupStep", setup)).toEqual({ status: "completed" });
+    expect(await run("connection:pollSetupStep", { ...setup, requestId: "unused" })).toEqual({ status: "completed" });
+    expect(github.seen).toHaveLength(callsBeforeSetup);
     const accounts = Schema.decodeUnknownSync(
       Schema.Array(
         Schema.Struct({

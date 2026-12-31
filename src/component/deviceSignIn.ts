@@ -115,6 +115,7 @@ const deviceSignIn = defineDeviceSignIn({
     },
     [GITHUB_APP_OPTION_ID]: {
       verification: DeviceVerification.Page({ url: GITHUB_APP_INSTALL_URL }),
+      auditProbe: { skip: "Requires deployment-time GITHUB_APP_PRIVATE_KEY secret unavailable during audit." },
       begin: async ({ inputs, requested }) => {
         const asked = githubAppCredentialFor({ requested });
         if (asked.status === "refused") return asked;

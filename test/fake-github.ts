@@ -1,5 +1,6 @@
 import { Array as Arr, Option, Record, Result, Schema, pipe } from "effect";
 import { Base64Url } from "effect/encoding";
+import { OAUTH_CLIENT_SECRET } from "../src/oauth-app";
 import { gitBlobSha } from "./fake-github-pages";
 import { bodyOf, empty, json, segmentsOf, type Segments } from "./json";
 
@@ -17,6 +18,9 @@ export const REDIRECT = "http://127.0.0.1:50000/callback";
 const CLIENT_ID = "178c6fc778ccc68e1d6a";
 const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 export const DEVICE_CODE = "d".repeat(40);
+export const SSH_DEVICE_CODE = "ssh-device-code";
+export const SSH_TOKEN = "temporary-ssh-key-token";
+const SSH_SCOPES = "write:public_key write:ssh_signing_key";
 export const USER_CODE = "ABCD-2345";
 export const SOURCE_HEAD = "a".repeat(40);
 export const SOURCE_COMMIT = "b".repeat(40);
@@ -202,6 +206,7 @@ const MergePullRequest = Schema.Struct({
 });
 const Dispatch = Schema.Struct({ return_run_details: Schema.Boolean });
 const Ended = Schema.Struct({ access_token: Schema.String });
+const NewSshKey = Schema.Struct({ title: Schema.String, key: Schema.String });
 const Query = Schema.Struct({ query: Schema.String });
 const FindBranch = Schema.Struct({ variables: Schema.Struct({ repository: Schema.String, branch: Schema.String }) });
 const MakeCommit = Schema.Struct({
@@ -285,6 +290,11 @@ export class FakeGitHub {
   maybeUserSigningKeysRefusal: Option.Option<{ readonly status: number; readonly message: string }> = Option.none();
   deviceResult: "authorization_pending" | "slow_down" | "access_denied" | "expired_token" | "approved" = "authorization_pending";
   deviceVerificationUrl = "https://github.com/login/device";
+  sshScope = "write:public_key,write:ssh_signing_key";
+  sshApprover = { id: 42, login: "Person" };
+  sshWriteStatus = 201;
+  sshRevokeStatus = 204;
+  private sshCodeIssued = false;
   private deviceCodeIssued = false;
   maybeRulesetRefusal: Option.Option<{ readonly status: number; readonly message: string }> = Option.none();
   rulesetIgnored = false;
@@ -406,6 +416,10 @@ export class FakeGitHub {
     if (request.method === "POST" && url.pathname === "/login/device/code") {
       const form = new URLSearchParams(body);
       if (!form.has("client_id", CLIENT_ID) || form.has("client_secret")) return json({ error: "incorrect_client_credentials" }, 400);
+      if (form.has("scope", SSH_SCOPES)) {
+        this.sshCodeIssued = true;
+        return json({ device_code: SSH_DEVICE_CODE, user_code: USER_CODE, verification_uri: this.deviceVerificationUrl, expires_in: 900, interval: 5 });
+      }
       this.deviceCodeIssued = true;
       return json({ device_code: DEVICE_CODE, user_code: USER_CODE, verification_uri: this.deviceVerificationUrl, expires_in: 900, interval: 5 });
     }
@@ -431,9 +445,18 @@ export class FakeGitHub {
       return empty(204);
     }
     if (request.method === "DELETE" && path.is(0, "applications")) {
-      if (!Option.exists(maybeAuthorization, (sent) => sent.startsWith("Basic ")) || !path.is(1, CLIENT_ID) || !path.is(2, "token"))
+      if (
+        !Option.contains(maybeAuthorization, `Basic ${btoa(`${CLIENT_ID}:${OAUTH_CLIENT_SECRET}`)}`) ||
+        !Option.contains(Option.fromNullOr(request.headers.get("accept")), "application/vnd.github+json") ||
+        !Option.contains(Option.fromNullOr(request.headers.get("content-type")), "application/json") ||
+        !Option.contains(Option.fromNullOr(request.headers.get("user-agent")), "jive-connector") ||
+        !path.is(1, CLIENT_ID) ||
+        !path.is(2, "token") ||
+        path.count !== 3
+      )
         return json({ message: "Not Found" }, 404);
       const token = bodyOf(Ended, body).access_token;
+      if (token === SSH_TOKEN && this.sshRevokeStatus !== 204) return json({ message: SSH_TOKEN }, this.sshRevokeStatus);
       if (!this.tokens.delete(token)) return json({ message: "Not Found" }, 404);
       this.ended.push(token);
       return empty(204);
@@ -441,6 +464,17 @@ export class FakeGitHub {
     if (Option.isSome(this.maybeEveryCall)) return this.maybeEveryCall.value();
     if (!Option.exists(maybeAuthorization, (sent) => this.tokens.has(sent.replace(/^Bearer /, ""))))
       return json({ message: "Bad credentials", status: "401" }, 401);
+    const temporary = Option.contains(maybeAuthorization, `Bearer ${SSH_TOKEN}`);
+    if (temporary && request.method === "GET" && url.pathname === "/user") return json(this.sshApprover);
+    if (request.method === "POST" && (url.pathname === "/user/keys" || url.pathname === "/user/ssh_signing_keys")) {
+      if (!temporary) return json({ message: "Missing SSH key permissions" }, 403);
+      if (this.sshWriteStatus !== 201) return json({ message: SSH_TOKEN }, this.sshWriteStatus);
+      const entry = { id: this.next++, ...bodyOf(NewSshKey, body) };
+      if (url.pathname === "/user/keys") this.userKeys.push(entry);
+      else this.userSigningKeys.push(entry);
+      return json(entry, 201);
+    }
+    if (temporary) return json({ message: "Temporary token used outside SSH setup" }, 403);
     if (request.method === "GET" && path.is(0, "installation") && path.is(1, "repositories") && path.count === 2) {
       const bearer = Option.getOrElse(maybeAuthorization, () => "").replace(/^Bearer /, "");
       const maybeInstallationId = Option.fromUndefinedOr(this.installationTokens.get(bearer));
@@ -614,6 +648,13 @@ export class FakeGitHub {
   private oauth(form: URLSearchParams): Response {
     if (!form.has("client_id", CLIENT_ID)) return json({ error: "incorrect_client_credentials" });
     if (form.has("grant_type", DEVICE_GRANT)) {
+      if (this.sshCodeIssued && form.has("device_code", SSH_DEVICE_CODE) && !form.has("client_secret")) {
+        if (this.deviceResult === "slow_down") return json({ error: "slow_down", interval: 10 });
+        if (this.deviceResult !== "approved") return json({ error: this.deviceResult });
+        this.sshCodeIssued = false;
+        this.tokens.add(SSH_TOKEN);
+        return json({ access_token: SSH_TOKEN, token_type: "bearer", scope: this.sshScope });
+      }
       if (form.has("client_secret") || !this.deviceCodeIssued || !form.has("device_code", DEVICE_CODE)) return json({ error: "incorrect_device_code" });
       if (this.deviceResult !== "approved") return json({ error: this.deviceResult });
       this.deviceCodeIssued = false;

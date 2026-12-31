@@ -3,14 +3,7 @@ import { GITHUB_APP_OPTION_ID, GITHUB_CUSTOM_APP_OPTION_ID, INDIVIDUAL_ACCOUNT_O
 import { EXPIRING_TOKEN_SCOPE } from "../../oauth-app";
 import { decoded, succeeded, unexpected } from "./answers";
 import { GITHUB_APP_BOT_LOGIN, normalizeGitHubAppPrivateKeyPem, signGitHubAppJwt, type GitHubAppConfig } from "./appAuth";
-import {
-  githubAppResourceTypesCoveredBy,
-  missingGitHubAppPermissions,
-  resourceTypesCoveredBy,
-  sameScopes,
-  scopeParameter,
-  type RequestedResource,
-} from "./credential";
+import { githubAppResourceTypesCoveredBy, missingGitHubAppPermissions, resourceTypesCoveredBy, sameScopes, type RequestedResource } from "./credential";
 import { GitHubFailure, gitHubFailure } from "./failure";
 import { GitHubHttp, isGitHubAppToken, type GitHubToken } from "./http/interface";
 import { isNumericId } from "./names";
@@ -67,6 +60,12 @@ export const deviceRefusals = {
   slowDown: "GitHub asked for a longer polling interval.",
   denied: "GitHub authorization was declined.",
   expired: "The GitHub verification code expired.",
+  invalidSshKey: "The organization's SSH public key is not a valid OpenSSH public key.",
+  invalidSshRequest: "This approval does not match a pending SSH key request. Start setup again.",
+  wrongSshAccount: "A different GitHub account approved the request. Start setup again with the connected account.",
+  sshPermission: "GitHub did not grant the requested SSH key permissions. Start setup again.",
+  sshInstall: "GitHub could not add both SSH key entries. Check your GitHub SSH keys and try setup again.",
+  sshVerification: "GitHub could not confirm both SSH key entries. Check your GitHub SSH keys and verify again.",
   installationPending: "Waiting for the GitHub App to be installed on GitHub.",
   installationSuspended: "The GitHub App installation is suspended on GitHub. Unsuspend it in GitHub settings and try again.",
   missingPermissions:
@@ -89,6 +88,7 @@ const DeviceCode = Schema.fromJsonString(
     device_code: Schema.String,
     user_code: Schema.String,
     verification_uri: Schema.String,
+    verification_uri_complete: Schema.OptionFromOptionalKey(Schema.String),
     interval: Schema.Number,
     expires_in: Schema.Number,
   }),
@@ -96,15 +96,16 @@ const DeviceCode = Schema.fromJsonString(
 
 export const verificationUrl = "https://github.com/login/device";
 
-export function* startDevice({ scopes }: { readonly scopes: ReadonlyArray<string> }) {
+export function* startDevice(scope: string) {
   const http = yield* GitHubHttp;
   const startedAt = Date.now();
-  const answer = yield* http.deviceCode(scopeParameter(scopes));
+  const answer = yield* http.deviceCode(scope);
   const doing = "starting GitHub authorization";
   if (!succeeded(answer)) return yield* unexpected({ answer, doing });
   const grant = yield* decoded({ schema: DeviceCode, answer, doing });
   if (
     grant.verification_uri !== verificationUrl ||
+    grant.user_code === grant.device_code ||
     !/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(grant.user_code) ||
     !/^[A-Za-z0-9_-]{1,128}$/.test(grant.device_code) ||
     !Number.isSafeInteger(grant.interval) ||
@@ -116,7 +117,9 @@ export function* startDevice({ scopes }: { readonly scopes: ReadonlyArray<string
   ) {
     return yield* gitHubFailure("GitHub returned an invalid device authorization request.");
   }
+  const maybeComplete = Option.filter(grant.verification_uri_complete, (url) => url === `${verificationUrl}?user_code=${grant.user_code}`);
   return {
+    ...(Option.isSome(maybeComplete) ? { verificationUrlComplete: maybeComplete.value } : {}),
     userCode: grant.user_code,
     deviceCode: grant.device_code,
     expiresAt: startedAt + grant.expires_in * 1000,
@@ -166,7 +169,7 @@ const oauthBlobOf = Schema.encodeSync(StoredOAuthToken);
 const appBlobOf = Schema.encodeSync(StoredGitHubAppToken);
 
 /** GitHub answers 200 for a refused exchange too, with `error` in the body. */
-const TokenAnswer = Schema.fromJsonString(
+export const TokenAnswer = Schema.fromJsonString(
   Schema.Struct({
     access_token: Schema.OptionFromOptionalKey(Schema.String),
     token_type: Schema.OptionFromOptionalKey(Schema.String),
@@ -319,7 +322,7 @@ function* askForToken({
   };
 }
 
-const refusalWithCode = (code: keyof typeof deviceRefusals): GitHubFailure =>
+export const refusalWithCode = (code: keyof typeof deviceRefusals): GitHubFailure =>
   new GitHubFailure({ message: deviceRefusals[code], maybeCode: Option.some(code), signInExpired: false });
 
 export interface MintedInstallationToken {

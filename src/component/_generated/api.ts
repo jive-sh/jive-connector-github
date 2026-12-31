@@ -37,6 +37,7 @@ import type * as github_sourceCommit from "../github/sourceCommit.js";
 import type * as github_system from "../github/system.js";
 import type * as github_webhooks from "../github/webhooks.js";
 import type * as organizations from "../organizations.js";
+import type * as pendingSshKeySetup from "../pendingSshKeySetup.js";
 import type * as pullRequests from "../pullRequests.js";
 import type * as repositories from "../repositories.js";
 import type * as sites from "../sites.js";
@@ -78,6 +79,7 @@ const fullApi: ApiFromModules<{
   "github/system": typeof github_system;
   "github/webhooks": typeof github_webhooks;
   organizations: typeof organizations;
+  pendingSshKeySetup: typeof pendingSshKeySetup;
   pullRequests: typeof pullRequests;
   repositories: typeof repositories;
   sites: typeof sites;

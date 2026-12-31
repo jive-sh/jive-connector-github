@@ -215,7 +215,15 @@ works once and ends after six months without use.
 
 `connection.forOrganization` answers each account's `status`: `SetupIncomplete` (with `missing: ["sshKey"]`), `Connected`, or `SignInExpired`.
 
-After connecting a GitHub account, an organization owner completes the `sshKey` (`OrganizationSshKey`) setup step so `jive org <org> ssh` and `jive-ssh-sign` can authenticate and produce verified commit signatures:
+For an individual GitHub account, the `sshKey` step registers the organization's SSH public key for authentication and commit signing. GitHub App installations skip personal SSH key setup.
+
+When `connection.forOrganization` reports `canAutomate: true`, call `connection.startSetupStep({ connection, organization, step: "sshKey", sshPublicKey })`. If both entries already exist, setup completes immediately. Otherwise, show the owner the verification URL and user code in the returned `step`. Ask them to approve with the connected GitHub account.
+
+While the result is `waiting`, wait at least `step.pollAfterMs` and call `connection.pollSetupStep` with the original arguments and the returned `requestId`. If the code expires or the owner declines, start a new request to try again.
+
+The connector requests only `write:public_key` and `write:ssh_signing_key` for this approval. It checks the approving account ID, adds each missing entry under `Jive - <org>`, and verifies both entries with the standing sign-in. It requests revocation of the temporary token even if setup fails and never saves that token. The standing sign-in keeps its existing scopes.
+
+For manual setup, follow these steps.
 
 - Add the organization's SSH public key to the connected GitHub account at `https://github.com/settings/ssh/new` **twice**, titled `Jive - <org>` — once with Key type **Authentication Key** and once with Key type **Signing Key**.
 - Calling `connection.completeSetupStep({ connection, organization, step: "sshKey", sshPublicKey })` verifies the live authenticated GitHub account (`GET /user`) and checks both `GET /users/{login}/keys` (Authentication Keys) and `GET /users/{login}/ssh_signing_keys` (Signing Keys). Using GitHub's public user-key endpoints preserves the existing `repo` and `read:org` OAuth scopes with no additional scopes required.

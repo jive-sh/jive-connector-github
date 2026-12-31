@@ -4,7 +4,14 @@ import type { gitHost } from "jive-resource-provider-git-host";
 import { GITHUB_APP_OPTION_ID, GITHUB_CUSTOM_APP_OPTION_ID, githubIdentity } from "../../identity";
 import { readGitHubAppConfigFromEnv, type GitHubAppConfig } from "./appAuth";
 import { checkRuns } from "./checkRuns";
-import { credentialFor, customGitHubAppCredentialFor, githubAppCredentialFor, LEGACY_RESOURCE_TYPES, type RequestedResource } from "./credential";
+import {
+  credentialFor,
+  customGitHubAppCredentialFor,
+  githubAppCredentialFor,
+  LEGACY_RESOURCE_TYPES,
+  scopeParameter,
+  type RequestedResource,
+} from "./credential";
 import { gitHubFailure, ofConnection, type GitHubFailure } from "./failure";
 import { gitHubHttpLayer, type GitHubAddresses } from "./http/impl";
 import type { GitHubHttp, GitHubToken } from "./http/interface";
@@ -45,7 +52,7 @@ export const gitHubSystem = (addresses: () => GitHubAddresses, maybeAppConfig: (
     system: githubIdentity.system,
     refusals: signIn.deviceRefusals,
     setupSteps: [organizationSshKeySetupStep((step) => ofConnection(run(step)))],
-    startDevice: (input: { readonly scopes: ReadonlyArray<string> }) => run(() => signIn.startDevice(input)),
+    startDevice: ({ scopes }: { readonly scopes: ReadonlyArray<string> }) => run(() => signIn.startDevice(scopeParameter(scopes))),
     exchange: ({
       blob,
       requested,

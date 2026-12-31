@@ -118,14 +118,17 @@ class GitHubHttpImpl implements IGitHubHttp {
   }
 
   *endToken(token: GitHubToken): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
-    return yield* this.send({
-      request: pipe(
-        HttpClientRequest.make("DELETE")(`${this.addresses.api}/applications/${OAUTH_CLIENT_ID}/token`),
-        HttpClientRequest.basicAuth(OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET),
-        HttpClientRequest.bodyText(JSON.stringify({ access_token: token.accessToken }), "application/json"),
-      ),
-      named: "DELETE /applications/{client_id}/token",
-    });
+    return yield* this.send(
+      {
+        request: pipe(
+          HttpClientRequest.make("DELETE")(`${this.addresses.api}/applications/${OAUTH_CLIENT_ID}/token`),
+          HttpClientRequest.basicAuth(OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET),
+          HttpClientRequest.bodyText(JSON.stringify({ access_token: token.accessToken }), "application/json"),
+        ),
+        named: "DELETE /applications/{client_id}/token",
+      },
+      "application/vnd.github+json",
+    );
   }
 
   *endInstallationToken(token: GitHubAppInstallationToken): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
@@ -135,19 +138,22 @@ class GitHubHttpImpl implements IGitHubHttp {
     });
   }
 
-  private *send({
-    request,
-    named,
-  }: {
-    readonly request: HttpClientRequest.HttpClientRequest;
-    readonly named: string;
-  }): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
+  private *send(
+    {
+      request,
+      named,
+    }: {
+      readonly request: HttpClientRequest.HttpClientRequest;
+      readonly named: string;
+    },
+    accept = "application/json",
+  ): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
     if (!mayReceiveToken(this.addresses.api) || !mayReceiveToken(this.addresses.web)) {
       return yield* gitHubFailure("GitHub's address isn't HTTPS, so nothing was sent");
     }
     const exchange = Effect.gen({ self: this }, function* () {
       const response = yield* this.client.execute(
-        pipe(request, HttpClientRequest.setHeaders({ accept: "application/json", "x-github-api-version": API_VERSION, "user-agent": "jive-connector" })),
+        pipe(request, HttpClientRequest.setHeaders({ accept, "x-github-api-version": API_VERSION, "user-agent": "jive-connector" })),
       );
       return {
         status: response.status,
