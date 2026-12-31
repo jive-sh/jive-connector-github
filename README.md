@@ -103,15 +103,25 @@ declared site to its GitHub repository via `sites.setup` without GitHub-specific
 | `sites.stageFiles` | Creates the blobs of up to 100 files, 2 MiB of contents in all, in the repository: text in one tree request, anything else one blob each. Answers each file's blob SHA, checked against what GitHub stored | `publish`, not a `ci-job:` |
 | `sites.publish` | Makes `gh-pages` hold exactly the manifest's files (`[{ path, sha }]`), in one commit on its head, only while the head is still `expectedHeadSha` when given (`null`: no branch yet) | `publish`, not a `ci-job:` |
 | `sites.publication` | Whether GitHub Pages has built and serves a revision | `publish` |
-| `connection.issue` | Nothing: answers `refused`. A job acts on GitHub only through the functions above, so no grant gets a credential, `site` `publish` included | — |
+| `connection.issue` | On a GitHub App connection (`jive-app` or `custom-app`), issues the job a fresh [installation access token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) as `GITHUB_TOKEN`, good for one hour. On an OAuth connection (`individual-account`), answers `refused` (`NO_NARROWER_CREDENTIAL`). | `administer` on an `organization`, `read` or `write-source` on a `repository` |
+
+**`connection.issue` never returns the connection's own token.** With `organization` `administer`, the job's token
+covers every repository the installation can access in its own organization. With `repository` `read` or `write-source`,
+it covers only the named repository under the installation's owner. The `read` grant gives the job read access to
+`contents`, `metadata` and `checks`. Both `write-source` and `administer` give it write access to `contents`,
+`pull_requests` and `issues` and read access to `metadata`.
+
+Before issuing a token for a pinned repository grant, the connector checks that GitHub still has the pinned
+immutable ID at `owner/name`, without following a redirect. It refuses pinned organization grants and any grant
+outside the three above, `site` `publish` included. Without the App's private key, `connection.issue` answers `unavailable`.
 
 **A protected default branch** refuses force pushes and deletion to everyone, administrators included. It is a
 repository ruleset with nobody on its bypass list, which adds to the rules a repository already has. GitHub's free
 organization plan doesn't protect a private repository, so creating one there is refused before anything is created.
 
 **A Pages publication** commits to the repository's `gh-pages` branch, which GitHub Pages serves (`build_type: "legacy"`,
-`source: { branch: "gh-pages", path: "/" }`), with the connection's own sign-in, through GitHub's Git Data API. A deploy
-job holds no GitHub credential and nothing goes through Convex storage. The job runs
+`source: { branch: "gh-pages", path: "/" }`), with the connection's own sign-in, through GitHub's Git Data API. The deploy
+job needs no GitHub credential to publish and nothing goes through Convex storage. The job runs
 `jive org <owner> on static-site-host.site <action>` (as `jive-abstract-app-github-pages` does):
 
 1. `publishedFiles` reads what `gh-pages` holds;
@@ -208,8 +218,8 @@ The sign-in is the GitHub CLI's OAuth app, so **GitHub's page says "GitHub CLI",
 
 Connect with it only an account whose owner knows it is Jive signing in.
 
-Where GitHub gives an expiring token, it lasts eight hours, and the component renews it with a refresh token that
-works once and ends after six months without use.
+Where GitHub gives an expiring OAuth access token, it lasts eight hours, and the component renews it with a refresh
+token that works once and ends after six months without use.
 
 ## Account status and SSH key setup
 
