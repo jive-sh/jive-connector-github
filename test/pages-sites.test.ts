@@ -196,9 +196,19 @@ describe("publishedFiles", () => {
     expect(writes()).toEqual([]);
   });
 
-  test("a repository without a Pages site is missing", async () => {
+  test("a repository without a Pages site is auto-provisioned idempotently", async () => {
     github.maybePages = Option.none();
-    expect(await publishedFiles()).toEqual({ status: "missing" });
+    const first = await publishedFiles();
+    const head = github.head("gh-pages");
+    expect(first).toEqual({ status: "found", headSha: head, files: manifestOf({ ".nojekyll": "" }) });
+    expect(github.maybePages).toEqual(Option.some(SERVED));
+    expect(writes().filter(({ path }) => path.endsWith("/pages"))).toEqual([
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ build_type: "legacy", source: { branch: "gh-pages", path: "/" } }) }),
+    ]);
+
+    github.requests.length = 0;
+    expect(await publishedFiles()).toEqual(first);
+    expect(writes()).toEqual([]);
   });
 
   test("a branch GitHub lists only part of is refused rather than answered as if it were all", async () => {
@@ -254,10 +264,12 @@ describe("stageFiles", () => {
     expect(await stage({ "a.html": "a" })).toEqual({ status: "refused", reason: expect.stringContaining("as other bytes than it was given") });
   });
 
-  test("a repository without a Pages site is missing, and nothing is written", async () => {
+  test("a repository without a Pages site is auto-provisioned idempotently before staging", async () => {
     github.maybePages = Option.none();
-    expect(await stage(site)).toEqual({ status: "missing" });
-    expect(writes()).toEqual([]);
+    expect(await stage(site)).toEqual({ status: "staged", files: manifestOf(site) });
+    expect(github.maybePages).toEqual(Option.some(SERVED));
+    expect(github.filesOf("gh-pages")).toEqual({ ".nojekyll": "" });
+    expect(writes().filter(({ path }) => path.endsWith("/pages"))).toEqual([expect.objectContaining({ method: "POST" })]);
   });
 
   test.each([
@@ -383,10 +395,17 @@ describe("publish", () => {
     });
   }
 
-  test("a repository without a Pages site is missing, and nothing is written", async () => {
+  test("a repository without a Pages site is auto-provisioned idempotently on publish", async () => {
+    for (const value of Object.values(site)) {
+      const bytes = bytesOf(value);
+      github.blobs.set(gitBlobSha(bytes), bytes);
+    }
     github.maybePages = Option.none();
-    expect(await publishManifest(manifestOf(site))).toEqual({ status: "missing" });
-    expect(writes()).toEqual([]);
+    const published = await publishManifest(manifestOf(site), Option.some(Option.none()));
+    expect(published).toEqual({ status: "published", revision: github.head("gh-pages") });
+    expect(github.maybePages).toEqual(Option.some(SERVED));
+    expect(github.filesOf("gh-pages")).toEqual(site);
+    expect(writes().filter(({ path }) => path.endsWith("/pages"))).toEqual([expect.objectContaining({ method: "POST" })]);
   });
 
   const maybeMain = Option.some({ branch: "main", path: "/" });
@@ -764,4 +783,254 @@ describe("get, list, update and remove", () => {
       expect(github.requests).toEqual([]);
     });
   }
+});
+
+describe("idempotent auto-provisioning on deploy", () => {
+  const pagesWrites = () => writes().filter(({ path }) => path.endsWith("/pages"));
+  const seedBlobs = (files: Files) => {
+    for (const value of Object.values(files)) {
+      const bytes = bytesOf(value);
+      github.blobs.set(gitBlobSha(bytes), bytes);
+    }
+  };
+
+  test("fresh first deploy auto-provisions gh-pages and Pages with a pinned grant without altering CNAME/domain", async () => {
+    github.maybePages = Option.none();
+    const main = github.push({ branch: "main", files: { "README.md": "source" } });
+
+    const first = await deploy(site, pinned);
+    expect(first).toEqual({ status: "published", revision: github.head("gh-pages") });
+    expect(github.maybePages).toEqual(Option.some(SERVED));
+    expect(github.filesOf("gh-pages")).toEqual(site);
+    expect(github.head("main")).toBe(main);
+    expect(pagesWrites()).toEqual([
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ build_type: "legacy", source: { branch: "gh-pages", path: "/" } }) }),
+    ]);
+    // Every request after the initial pin check re-verifies the pinned repository and owner IDs.
+    const paths = github.requests.map(({ path }) => path);
+    paths.forEach((path, index) => {
+      if (path.startsWith("repos/jive-sh/docs/")) expect(Arr.get(paths, index - 1)).toEqual(Option.some("repositories/42"));
+    });
+
+    // Repeat deploy is idempotent and makes zero Pages writes.
+    for (const build of github.builds) build.status = "built";
+    github.requests.length = 0;
+    expect(await deploy(site, pinned)).toEqual(first);
+    expect(writes()).toEqual([]);
+  });
+
+  test("preserves an existing gh-pages branch when enabling missing Pages and never alters custom domains on deploy", async () => {
+    github.maybePages = Option.none();
+    const existingHead = github.push({ branch: "gh-pages", files: { "index.html": "old", ".nojekyll": "" } });
+
+    expect(await publishedFiles()).toEqual({
+      status: "found",
+      headSha: existingHead,
+      files: manifestOf({ "index.html": "old", ".nojekyll": "" }),
+    });
+    expect(github.head("gh-pages")).toBe(existingHead);
+    expect(github.maybePages).toEqual(Option.some(SERVED));
+    expect(pagesWrites()).toEqual([expect.objectContaining({ method: "POST" })]);
+
+    // Once a custom domain is configured via setup, subsequent deploys leave Pages settings untouched.
+    const repository = { provider: "git-host" as const, resourceType: "repository" as const, id, system: "github" };
+    expect(await Effect.runPromise(sites().setup({ ...call, id, repository, domain: "docs.jive.sh" }))).toMatchObject({
+      status: "ready",
+      resource: { domain: "docs.jive.sh" },
+    });
+    github.requests.length = 0;
+    expect(await deploy({ ...site, CNAME: "docs.jive.sh\n" })).toMatchObject({ status: "published" });
+    expect(pagesWrites()).toEqual([]);
+    expect(github.maybePages).toEqual(Option.some({ ...SERVED, maybeDomain: Option.some("docs.jive.sh") }));
+  });
+
+  test("recovers idempotently from concurrent first-deploy conflicts (HTTP 409) on publishedFiles, stageFiles, and publish", async () => {
+    // publishedFiles recovers when a concurrent deploy creates gh-pages and enables Pages before POST /pages.
+    github.maybePages = Option.none();
+    let raced = false;
+    github.onRequest = ({ method, path }) => {
+      if (method === "POST" && path.endsWith("/pages") && !raced) {
+        raced = true;
+        github.maybePages = Option.some(SERVED);
+      }
+    };
+    const found = await publishedFiles();
+    expect(found).toEqual({ status: "found", headSha: github.head("gh-pages"), files: manifestOf({ ".nojekyll": "" }) });
+    expect(pagesWrites()).toEqual([expect.objectContaining({ method: "POST" })]);
+
+    // stageFiles recovers from HTTP 409 when another deploy enables Pages concurrently.
+    github.maybePages = Option.none();
+    github.requests.length = 0;
+    raced = false;
+    expect(await stage(site)).toEqual({ status: "staged", files: manifestOf(site) });
+    expect(pagesWrites()).toEqual([expect.objectContaining({ method: "POST" })]);
+
+    // publish (without expectedHeadSha) recovers from HTTP 409 and commits on top of the concurrent branch.
+    github.maybePages = Option.none();
+    github.refs.clear();
+    github.requests.length = 0;
+    let otherHead = "";
+    github.onRequest = ({ method, path }) => {
+      if (method === "POST" && path.endsWith("git/refs") && otherHead === "") {
+        otherHead = github.push({ branch: "gh-pages", files: { "index.html": "theirs", ".nojekyll": "" } });
+        github.maybePages = Option.some(SERVED);
+      }
+    };
+    const published = await publishManifest(manifestOf(site));
+    expect(published).toEqual({ status: "published", revision: github.head("gh-pages") });
+    expect(github.headCommit("gh-pages").parents).toEqual([otherHead]);
+    expect(github.filesOf("gh-pages")).toEqual(site);
+  });
+
+  test("refuses publish on concurrent first-deploy race when expectedHeadSha is null or the 409 site has a wrong source or domain", async () => {
+    seedBlobs(site);
+
+    // expectedHeadSha: null refuses without overwriting when another deploy creates gh-pages first.
+    github.maybePages = Option.none();
+    let otherHead = "";
+    github.onRequest = ({ method, path }) => {
+      if (method === "POST" && path.endsWith("git/refs") && otherHead === "") {
+        otherHead = github.push({ branch: "gh-pages", files: { "index.html": "theirs", ".nojekyll": "" } });
+        github.maybePages = Option.some(SERVED);
+      }
+    };
+    expect(await publishManifest(manifestOf(site), Option.some(Option.none()))).toEqual({
+      status: "refused",
+      reason: expect.stringContaining("gh-pages moved while this deploy ran"),
+    });
+    expect(github.head("gh-pages")).toBe(otherHead);
+    expect(github.filesOf("gh-pages")).toEqual({ "index.html": "theirs", ".nojekyll": "" });
+
+    // A concurrent 409 creator that enabled GitHub Actions is refused after re-reading the site.
+    github.maybePages = Option.none();
+    github.refs.clear();
+    const existingHead = github.push({ branch: "gh-pages", files: { "index.html": "old", ".nojekyll": "" } });
+    github.onRequest = ({ method, path }) => {
+      if (method === "POST" && path.endsWith("/pages")) {
+        github.maybePages = Option.some({
+          maybeBuildType: Option.some("workflow"),
+          maybeSource: Option.some({ branch: "main", path: "/" }),
+          maybeDomain: Option.none(),
+        });
+      }
+    };
+    expect(await publishManifest(manifestOf(site))).toEqual({
+      status: "refused",
+      reason: expect.stringContaining("its Pages source is GitHub Actions"),
+    });
+    expect(github.head("gh-pages")).toBe(existingHead);
+
+    // A concurrent 409 creator that already configured a custom domain is refused when the manifest has no CNAME.
+    github.maybePages = Option.none();
+    github.onRequest = ({ method, path }) => {
+      if (method === "POST" && path.endsWith("/pages")) {
+        github.maybePages = Option.some({ ...SERVED, maybeDomain: Option.some("docs.jive.sh") });
+      }
+    };
+    expect(await publishManifest(manifestOf(site))).toEqual({
+      status: "refused",
+      reason: expect.stringContaining("has no CNAME but is served at docs.jive.sh"),
+    });
+    expect(github.head("gh-pages")).toBe(existingHead);
+  });
+
+  test("refuses invalid manifests, invalid staged files, and stale expectedHeadSha before creating gh-pages or Pages", async () => {
+    seedBlobs({ ...site, CNAME: "docs.jive.sh\n" });
+    github.maybePages = Option.none();
+
+    // Invalid staged input refuses before any GitHub request.
+    expect(await stage({ "../evil": "x" })).toEqual({ status: "refused", reason: expect.stringContaining("isn't a path inside the site") });
+    expect(github.requests).toEqual([]);
+
+    // Invalid manifest refuses before any GitHub request.
+    expect(await publishManifest([...manifestOf(site), { path: "a.html", sha: "not-a-sha" }])).toEqual({
+      status: "refused",
+      reason: expect.stringContaining("not a blob's whole SHA-1"),
+    });
+    expect(github.requests).toEqual([]);
+
+    // Missing index.html, missing .nojekyll, or including CNAME on an unprovisioned site refuses with zero writes.
+    for (const files of [
+      manifestOf({ ".nojekyll": "" }),
+      manifestOf({ "index.html": "<h1>no nojekyll</h1>" }),
+      manifestOf({ ...site, CNAME: "docs.jive.sh\n" }),
+    ]) {
+      github.requests.length = 0;
+      expect(await publishManifest(files)).toMatchObject({ status: "refused" });
+      expect(writes()).toEqual([]);
+      expect(github.maybePages).toEqual(Option.none());
+      expect(github.refs.has("gh-pages")).toBe(false);
+    }
+
+    // Stale non-null expectedHeadSha when neither Pages nor gh-pages exists refuses with zero writes.
+    github.requests.length = 0;
+    expect(await publishManifest(manifestOf(site), Option.some(Option.some("e".repeat(40))))).toEqual({
+      status: "refused",
+      reason: expect.stringContaining("gh-pages moved while this deploy ran"),
+    });
+    expect(writes()).toEqual([]);
+    expect(github.maybePages).toEqual(Option.none());
+    expect(github.refs.has("gh-pages")).toBe(false);
+
+    // Stale expectedHeadSha (both null and wrong SHA) when gh-pages exists but Pages is missing refuses with zero writes.
+    const existingHead = github.push({ branch: "gh-pages", files: { "index.html": "old", ".nojekyll": "" } });
+    for (const maybeExpected of [Option.none<string>(), Option.some("e".repeat(40))]) {
+      github.requests.length = 0;
+      expect(await publishManifest(manifestOf(site), Option.some(maybeExpected))).toEqual({
+        status: "refused",
+        reason: expect.stringContaining("gh-pages moved while this deploy ran"),
+      });
+      expect(writes()).toEqual([]);
+      expect(github.maybePages).toEqual(Option.none());
+      expect(github.head("gh-pages")).toBe(existingHead);
+    }
+  });
+
+  test("refuses mismatched or invalid immutable-ID pins and mid-flight transfers before creating gh-pages or Pages", async () => {
+    seedBlobs(site);
+    github.maybePages = Option.none();
+
+    // Invalid pins and ci-job: refuse before contacting GitHub.
+    const emptyPin = { ...pinned, maybeImmutableIds: Option.some<Array<string>>([]) };
+    const nonNumericPin = { ...pinned, maybeImmutableIds: Option.some(["not-a-number"]) };
+    const ciJob = { ...pinned, caller: { ...pinned.caller, holder: "ci-job:42" } };
+    for (const bad of [emptyPin, nonNumericPin, ciJob]) {
+      expect(await publishedFiles(bad)).toMatchObject({ status: "refused" });
+      expect(await stage(site, bad)).toMatchObject({ status: "refused" });
+      expect(await publishManifest(manifestOf(site), Option.none(), bad)).toMatchObject({ status: "refused" });
+    }
+    expect(github.requests).toEqual([]);
+
+    // Mismatched repository ID refuses all deploy operations with zero writes.
+    github.identity = { ...github.identity, id: 43 };
+    for (const answer of [await publishedFiles(pinned), await stage(site, pinned), await publishManifest(manifestOf(site), Option.none(), pinned)]) {
+      expect(answer).toEqual({ status: "refused", reason: expect.stringContaining("no longer matches the pinned site grant") });
+    }
+    expect(writes()).toEqual([]);
+    expect(github.maybePages).toEqual(Option.none());
+    expect(github.refs.has("gh-pages")).toBe(false);
+
+    // Owner transfer right before POST /pages stops Pages creation.
+    github.identity = { ...github.identity, id: 42 };
+    github.push({ branch: "gh-pages", files: { ".nojekyll": "" } });
+    github.onRequest = ({ method, path }) => {
+      if (method === "GET" && path.endsWith("git/ref/heads/gh-pages")) github.identity.owner.id = 2002;
+    };
+    expect(await publishedFiles(pinned)).toEqual({ status: "refused", reason: expect.stringContaining("no longer matches") });
+    expect(pagesWrites()).toEqual([]);
+    expect(github.maybePages).toEqual(Option.none());
+  });
+
+  test("read and lifecycle operations remain non-creating when Pages is missing", async () => {
+    github.maybePages = Option.none();
+    expect(await Effect.runPromise(sites().get({ ...call, id }))).toEqual({ status: "missing" });
+    expect(await Effect.runPromise(sites().list({ ...call, parent: { owner: "jive-sh" } }))).toEqual([]);
+    expect(await Effect.runPromise(sites().update({ ...call, id, changes: { domain: "docs.jive.sh" } }))).toEqual({ status: "missing" });
+    expect(await Effect.runPromise(sites().publication({ ...call, id, revision: "0".repeat(40) }))).toEqual({ status: "missing" });
+    expect(writes()).toEqual([]);
+    expect(await Effect.runPromise(sites().remove({ ...call, id }))).toEqual({ status: "missing" });
+    expect(writes()).toEqual([expect.objectContaining({ method: "DELETE", path: "repos/jive-sh/docs/pages" })]);
+    expect(github.maybePages).toEqual(Option.none());
+    expect(github.refs.has("gh-pages")).toBe(false);
+  });
 });

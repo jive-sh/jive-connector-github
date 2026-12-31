@@ -1354,6 +1354,39 @@ describe("publishing a site", () => {
     expect(Option.isNone(repository.maybeGhPagesHead)).toBe(true);
   });
 
+  test("a fresh first deploy auto-provisions missing Pages with only publish permission and without altering custom domains", async () => {
+    const repository = github.add({ owner: "acme", name: "site" });
+    await grant(DEPLOY.holder, [{ immutableId: "1000" }]);
+
+    const emptyNojekyll = { path: ".nojekyll", sha: gitBlobSha(new Uint8Array(0)) };
+    expect(await call("publishedFiles", DEPLOY)).toEqual({ status: "found", headSha: COMMIT, files: [emptyNojekyll] });
+    expect(repository.maybePages).toEqual(Option.some({ build_type: "legacy", source: { branch: "gh-pages", path: "/" }, maybeDomain: Option.none() }));
+    expect(github.requests("POST").filter((path) => path === "/repos/acme/site/pages")).toHaveLength(1);
+    expect(github.requests("PUT")).toEqual([]);
+
+    expect(await call("stageFiles", DEPLOY, { files: staged })).toEqual({ status: "staged", files: manifest });
+    expect(await call("publish", DEPLOY, { files: manifest, message: "Initial deploy", expectedHeadSha: COMMIT })).toEqual({
+      status: "published",
+      revision: COMMIT,
+    });
+    expect(github.requests("POST").filter((path) => path === "/repos/acme/site/pages")).toHaveLength(1);
+    expect(github.requests("PUT")).toEqual([]);
+    expect(await call("publishedFiles", DEPLOY)).toEqual({ status: "found", headSha: COMMIT, files: manifest });
+  });
+
+  test("a mismatched pin on a missing Pages site refuses all deploy operations before creating gh-pages or Pages", async () => {
+    const repository = github.add({ owner: "acme", name: "site" });
+    await grant(DEPLOY.holder, [{ immutableId: "1000" }]);
+    repository.id = 1001;
+
+    for (const { name, args } of publishing) {
+      expect(await call(name, DEPLOY, args)).toMatchObject({ status: "refused", reason: expect.stringContaining("no longer matches the pinned site grant") });
+    }
+    expect(github.seen.filter(({ method }) => method !== "GET")).toEqual([]);
+    expect(Option.isNone(repository.maybePages)).toBe(true);
+    expect(Option.isNone(repository.maybeGhPagesHead)).toBe(true);
+  });
+
   test("publish takes no archive address, as versions before 0.11.0 did", async () => {
     served();
     await grant(DEPLOY.holder, [{ immutableId: "1000" }]);

@@ -99,9 +99,9 @@ declared site to its GitHub repository via `sites.setup` without GitHub-specific
 | `sites.setup` | Idempotently ensures the `gh-pages` branch exists, configures GitHub Pages from `gh-pages` at `/` for its linked GitHub `repository` (refusing mismatched or non-GitHub references), and sets or clears its optional `domain` (omitting `domain` leaves it unchanged) | `administer` |
 | `sites.list` | Lists Pages sites for a GitHub owner | `administer` |
 | `sites.get` | Reads the site | `publish` |
-| `sites.publishedFiles` | Answers `gh-pages`'s head (`null` before the first publish) and each of its files' paths and blob SHAs | `publish`, not a `ci-job:` |
-| `sites.stageFiles` | Creates the blobs of up to 100 files, 2 MiB of contents in all, in the repository: text in one tree request, anything else one blob each. Answers each file's blob SHA, checked against what GitHub stored | `publish`, not a `ci-job:` |
-| `sites.publish` | Makes `gh-pages` hold exactly the manifest's files (`[{ path, sha }]`), in one commit on its head, only while the head is still `expectedHeadSha` when given (`null`: no branch yet) | `publish`, not a `ci-job:` |
+| `sites.publishedFiles` | Idempotently enables GitHub Pages (`gh-pages` at `/`, without touching custom domains) when missing, then answers `gh-pages`'s head (`null` before the first publish) and each of its files' paths and blob SHAs | `publish`, not a `ci-job:` |
+| `sites.stageFiles` | Validates the staged files, idempotently enables GitHub Pages (`gh-pages` at `/`, without touching custom domains) when missing, and creates the blobs of up to 100 files, 2 MiB of contents in all, in the repository: text in one tree request, anything else one blob each. Answers each file's blob SHA, checked against what GitHub stored | `publish`, not a `ci-job:` |
+| `sites.publish` | Validates the manifest, `expectedHeadSha`, and root/domain rules, idempotently enables GitHub Pages (`gh-pages` at `/`, without touching custom domains) when missing, and makes `gh-pages` hold exactly the manifest's files (`[{ path, sha }]`), in one commit on its head, only while the head is still `expectedHeadSha` when given (`null`: no branch yet) | `publish`, not a `ci-job:` |
 | `sites.publication` | Whether GitHub Pages has built and serves a revision | `publish` |
 | `connection.issue` | On a GitHub App connection (`jive-app` or `custom-app`), issues the job a fresh [installation access token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) as `GITHUB_TOKEN`, good for one hour. On an OAuth connection (`individual-account`), answers `refused` (`NO_NARROWER_CREDENTIAL`). | `administer` on an `organization`, `read` or `write-source` on a `repository` |
 
@@ -121,8 +121,14 @@ organization plan doesn't protect a private repository, so creating one there is
 
 **A Pages publication** commits to the repository's `gh-pages` branch, which GitHub Pages serves (`build_type: "legacy"`,
 `source: { branch: "gh-pages", path: "/" }`), with the connection's own sign-in, through GitHub's Git Data API. The deploy
-job needs no GitHub credential to publish and nothing goes through Convex storage. The job runs
-`jive org <owner> on static-site-host.site <action>` (as `jive-abstract-app-github-pages` does):
+job needs no GitHub credential to publish and nothing goes through Convex storage. When the repository does not yet have
+GitHub Pages enabled, `publishedFiles`, `stageFiles`, and `publish` idempotently create `gh-pages` (if missing) and enable
+Pages from `gh-pages` at `/` without requiring `administer` permission and without ever modifying custom domains or `CNAME`
+(custom domain changes and reconfiguring an existing Pages source remain strictly `administer` operations on `create`,
+`update`, and `setup`). Concurrent first deploys that race on enabling Pages (`HTTP 409`) or creating `gh-pages` recover
+idempotently. Invalid manifests, stale `expectedHeadSha`, and invalid or mismatched immutable-ID pins are refused before
+mutating external state. Read and lifecycle operations (`get`, `list`, `update`, `remove`, `publication`) never create
+sites. The job runs `jive org <owner> on static-site-host.site <action>` (as `jive-abstract-app-github-pages` does):
 
 1. `publishedFiles` reads what `gh-pages` holds;
 2. `stageFiles` gives GitHub only the files whose blob it doesn't hold, in calls within the provider's `siteFileLimits`;

@@ -9,7 +9,7 @@ import { mayReceiveToken, type GitHubAddresses } from "../http/impl";
 import type { GitHubToken } from "../http/interface";
 import { isNumericId, parseRepositoryId, repositoryId } from "../names";
 import { GitHub, repositoryName, type PagesSite, type Repository } from "./client";
-import { PUBLISHING_BRANCH, PUBLISHING_PATH, publishedFiles, publishSite, sourceProblem, stageFiles } from "./publishing";
+import { PUBLISHING_BRANCH, PUBLISHING_PATH, ensureBranch, publishedFiles, publishSite, sourceProblem, stageFiles } from "./publishing";
 
 type StaticSiteResource = SystemResource<typeof staticSiteHostProvider.resourceTypes.site, GitHubToken>;
 
@@ -51,16 +51,6 @@ function* resourceOf(input: {
   const { github, repository, site } = input;
   const maybeHead = yield* github.branchHead({ repository, branch: PUBLISHING_BRANCH });
   return encodeSite({ id: repositoryName(repository), url: site.url, domain: site.maybeDomain, revision: maybeHead });
-}
-
-/** Makes the publishing branch when the repository has none: GitHub makes no Pages site of a branch that doesn't exist. */
-function* ensureBranch(input: { readonly github: GitHub; readonly repository: Repository }): Effect.fn.Return<void, GitHubFailure> {
-  const { github, repository } = input;
-  if (Option.isSome(yield* github.branchHead({ repository, branch: PUBLISHING_BRANCH }))) return;
-  const tree = yield* github.createTree({ repository, files: [{ path: ".nojekyll", content: "" }] });
-  const commit = yield* github.createCommit({ repository, message: "An empty site, until the first deploy", tree, maybeParent: Option.none() });
-  // False when another call made it meanwhile, which is the same outcome.
-  yield* github.moveBranch({ repository, branch: PUBLISHING_BRANCH, commit, maybeFrom: Option.none() });
 }
 
 type EnsuredSite = { readonly status: "ready"; readonly resource: SiteResource } | { readonly status: "refused"; readonly reason: string };
@@ -259,7 +249,6 @@ export function githubPagesSites(addresses: () => GitHubAddresses): GitHubPagesS
         refusesJobsThatDeployNothing: true,
         operation: function* ({ github, repository }) {
           const outcome = yield* publishedFiles({ github, repository });
-          if (outcome.status === "missing") return outcome;
           const encoded = encodePublishedFiles({ status: outcome.status, headSha: outcome.maybeHead, files: outcome.files });
           return { ...encoded, files: [...encoded.files] };
         },
@@ -275,7 +264,7 @@ export function githubPagesSites(addresses: () => GitHubAddresses): GitHubPagesS
           const outcome = yield* stageFiles({ github, repository, files });
           // The component answers a failure as a refusal with this reason, which is what a caller reads.
           if (outcome.status === "refused") return yield* gitHubFailure(outcome.reason);
-          return outcome.status === "missing" ? outcome : { status: outcome.status, files: [...outcome.files] };
+          return { status: outcome.status, files: [...outcome.files] };
         },
       }),
     publish: (input) =>

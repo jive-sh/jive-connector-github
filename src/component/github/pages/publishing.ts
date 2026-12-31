@@ -14,16 +14,57 @@ const DOMAIN_FILE = "CNAME";
 const LONGEST_DOMAIN_FILE_BYTES = 1024;
 
 type Refused = { readonly status: "refused"; readonly reason: string };
-type Missing = { readonly status: "missing" };
 
-export type PublishOutcome = { readonly status: "published"; readonly revision: string } | Missing | Refused;
-export type PublishedFilesOutcome = { readonly status: "found"; readonly maybeHead: Option.Option<string>; readonly files: ReadonlyArray<SiteFile> } | Missing;
-export type StageOutcome = { readonly status: "staged"; readonly files: ReadonlyArray<SiteFile> } | Missing | Refused;
+export type PublishOutcome = { readonly status: "published"; readonly revision: string } | Refused;
+export type PublishedFilesOutcome = { readonly status: "found"; readonly maybeHead: Option.Option<string>; readonly files: ReadonlyArray<SiteFile> };
+export type StageOutcome = { readonly status: "staged"; readonly files: ReadonlyArray<SiteFile> } | Refused;
 
 const refused = (reason: string): Refused => ({ status: "refused", reason });
 
 /** GitHub builds these states are still on their way to the site. A push starts the build. */
 const FAILED_BUILD = "errored";
+
+/** The shape of a freshly auto-provisioned GitHub Pages site: served from `gh-pages` at `/`, with no custom domain. */
+const UNPROVISIONED_SITE: PagesSite = {
+  maybeBuildType: Option.some("legacy"),
+  maybeSource: Option.some({ branch: PUBLISHING_BRANCH, path: PUBLISHING_PATH }),
+  maybeDomain: Option.none(),
+  url: "",
+};
+
+const wrongSource = (repository: Repository, problem: string): string =>
+  `${repositoryName(repository)}'s GitHub Pages would not serve what this publishes: ${problem}, not the branch ${PUBLISHING_BRANCH} at ${PUBLISHING_PATH}. Set it to "Deploy from a branch", ${PUBLISHING_BRANCH}, ${PUBLISHING_PATH} at https://github.com/${repositoryName(repository)}/settings/pages`;
+
+/**
+ * Makes the publishing branch when the repository has none: GitHub makes no Pages site of a branch that doesn't exist.
+ * Answers the commit it created when this call made the branch, or none when the branch already existed or appeared meanwhile.
+ */
+export function* ensureBranch(input: { readonly github: GitHub; readonly repository: Repository }): Effect.fn.Return<Option.Option<string>, GitHubFailure> {
+  const { github, repository } = input;
+  if (Option.isSome(yield* github.branchHead({ repository, branch: PUBLISHING_BRANCH }))) return Option.none();
+  const tree = yield* github.createTree({ repository, files: [{ path: ".nojekyll", content: "" }] });
+  const commit = yield* github.createCommit({ repository, message: "An empty site, until the first deploy", tree, maybeParent: Option.none() });
+  // False when another call made it meanwhile, which is the same outcome for callers that don't require an empty branch.
+  const created = yield* github.moveBranch({ repository, branch: PUBLISHING_BRANCH, commit, maybeFrom: Option.none() });
+  return created ? Option.some(commit) : Option.none();
+}
+
+/**
+ * Ensures the repository has a GitHub Pages site when missing (creating `gh-pages` if needed and enabling Pages from
+ * `gh-pages` at `/`), without ever modifying an existing site's source or custom domain.
+ */
+function* ensurePagesSite(input: { readonly github: GitHub; readonly repository: Repository }): Effect.fn.Return<PagesSite, GitHubFailure> {
+  const { github, repository } = input;
+  const maybeExisting = yield* github.site(repository);
+  if (Option.isSome(maybeExisting)) return maybeExisting.value;
+  yield* ensureBranch({ github, repository });
+  yield* github.createSite({ repository, branch: PUBLISHING_BRANCH, path: PUBLISHING_PATH });
+  const maybeCreated = yield* github.site(repository);
+  if (Option.isNone(maybeCreated)) {
+    return yield* gitHubFailure(`GitHub shows no Pages site on ${repositoryName(repository)} after making one`);
+  }
+  return maybeCreated.value;
+}
 
 /** Why a repository's Pages settings wouldn't serve the publishing branch, or none when they would. */
 export function sourceProblem(site: PagesSite): Option.Option<string> {
@@ -58,10 +99,13 @@ function* filesAt(input: {
   return files;
 }
 
-/** What the site serves now: the publishing branch's head and each of its files, nothing before the first publish. */
+/**
+ * What the site serves now: the publishing branch's head and each of its files, nothing before the first publish.
+ * Idempotently provisions GitHub Pages when missing without touching custom domains or existing Pages settings.
+ */
 export function* publishedFiles(input: { readonly github: GitHub; readonly repository: Repository }): Effect.fn.Return<PublishedFilesOutcome, GitHubFailure> {
   const { github, repository } = input;
-  if (Option.isNone(yield* github.site(repository))) return { status: "missing" };
+  yield* ensurePagesSite({ github, repository });
   const maybeHead = yield* github.branchHead({ repository, branch: PUBLISHING_BRANCH });
   if (Option.isNone(maybeHead)) return { status: "found", maybeHead, files: [] };
   return { status: "found", maybeHead, files: yield* filesAt({ github, repository, head: maybeHead.value }) };
@@ -70,7 +114,8 @@ export function* publishedFiles(input: { readonly github: GitHub; readonly repos
 /**
  * Gives GitHub the contents of one call's files and answers each file's blob, checked against what GitHub stored. Text
  * goes in one tree request whose tree nothing keeps, its files under names of their own so no path of the site can
- * clash; a file that isn't text goes as a blob of its own. The same contents twice go once.
+ * clash; a file that isn't text goes as a blob of its own. The same contents twice go once. Idempotently provisions
+ * GitHub Pages when missing after validating the staged files, without touching custom domains or existing Pages settings.
  */
 export function* stageFiles(input: {
   readonly github: GitHub;
@@ -80,7 +125,7 @@ export function* stageFiles(input: {
   const { github, repository } = input;
   const read = stagedContents(input.files);
   if (read.status === "refused") return read;
-  if (Option.isNone(yield* github.site(repository))) return { status: "missing" };
+  yield* ensurePagesSite({ github, repository });
   const staged: Array<SiteFile> = [];
   const given = new Set<string>();
   const texts: Array<{ readonly path: string; readonly content: string; readonly sha: string }> = [];
@@ -157,7 +202,8 @@ const MOVED = `${PUBLISHING_BRANCH} moved while this deploy ran, most likely ano
 /**
  * Publishes the site the manifest names: makes the branch hold exactly its files, in one commit on top of what the
  * branch held when this started (only while that is `maybeExpectedHead`, when given), and moves the branch only from
- * there. Everything that could refuse the site is read before anything is written.
+ * there. Idempotently provisions GitHub Pages when missing (without touching custom domains) only after verifying the
+ * manifest, `maybeExpectedHead`, and root/domain rules.
  */
 export function* publishSite(input: {
   readonly github: GitHub;
@@ -170,19 +216,40 @@ export function* publishSite(input: {
   const { github, repository, files } = input;
   const maybeManifestProblem = manifestProblem(files);
   if (Option.isSome(maybeManifestProblem)) return refused(`the manifest isn't a site to publish: ${maybeManifestProblem.value}`);
-  const maybeSite = yield* github.site(repository);
-  if (Option.isNone(maybeSite)) return { status: "missing" };
-  const site = maybeSite.value;
-  const maybeSourceProblem = sourceProblem(site);
-  if (Option.isSome(maybeSourceProblem)) {
-    return refused(
-      `${repositoryName(repository)}'s GitHub Pages would not serve what this publishes: ${maybeSourceProblem.value}, not the branch ${PUBLISHING_BRANCH} at ${PUBLISHING_PATH}. Set it to "Deploy from a branch", ${PUBLISHING_BRANCH}, ${PUBLISHING_PATH} at https://github.com/${repositoryName(repository)}/settings/pages`,
-    );
+  const maybeExistingSite = yield* github.site(repository);
+  let maybeHead: Option.Option<string>;
+  if (Option.isSome(maybeExistingSite)) {
+    const site = maybeExistingSite.value;
+    const maybeSourceProblem = sourceProblem(site);
+    if (Option.isSome(maybeSourceProblem)) return refused(wrongSource(repository, maybeSourceProblem.value));
+    maybeHead = yield* github.branchHead({ repository, branch: PUBLISHING_BRANCH });
+    if (Option.exists(input.maybeExpectedHead, (maybeExpected) => !Equal.equals(maybeExpected, maybeHead))) return refused(MOVED);
+    const maybeProblem = yield* siteProblem({ github, repository, files, site });
+    if (Option.isSome(maybeProblem)) return refused(maybeProblem.value);
+  } else {
+    const maybeInitialHead = yield* github.branchHead({ repository, branch: PUBLISHING_BRANCH });
+    if (Option.exists(input.maybeExpectedHead, (maybeExpected) => !Equal.equals(maybeExpected, maybeInitialHead))) return refused(MOVED);
+    const maybeInitialProblem = yield* siteProblem({ github, repository, files, site: UNPROVISIONED_SITE });
+    if (Option.isSome(maybeInitialProblem)) return refused(maybeInitialProblem.value);
+    const maybeProvisionedHead = Option.isSome(maybeInitialHead) ? Option.none<string>() : yield* ensureBranch({ github, repository });
+    if (Option.isNone(maybeInitialHead) && Option.isNone(maybeProvisionedHead) && Option.isSome(input.maybeExpectedHead)) return refused(MOVED);
+    yield* github.createSite({ repository, branch: PUBLISHING_BRANCH, path: PUBLISHING_PATH });
+    const maybeCreatedSite = yield* github.site(repository);
+    if (Option.isNone(maybeCreatedSite)) {
+      return yield* gitHubFailure(`GitHub shows no Pages site on ${repositoryName(repository)} after making one`);
+    }
+    const site = maybeCreatedSite.value;
+    const maybeSourceProblem = sourceProblem(site);
+    if (Option.isSome(maybeSourceProblem)) return refused(wrongSource(repository, maybeSourceProblem.value));
+    const maybeProblem = yield* siteProblem({ github, repository, files, site });
+    if (Option.isSome(maybeProblem)) return refused(maybeProblem.value);
+    if (Option.isSome(maybeProvisionedHead)) {
+      maybeHead = maybeProvisionedHead;
+    } else {
+      maybeHead = yield* github.branchHead({ repository, branch: PUBLISHING_BRANCH });
+      if (Option.exists(input.maybeExpectedHead, (maybeExpected) => !Equal.equals(maybeExpected, maybeHead))) return refused(MOVED);
+    }
   }
-  const maybeHead = yield* github.branchHead({ repository, branch: PUBLISHING_BRANCH });
-  if (Option.exists(input.maybeExpectedHead, (maybeExpected) => !Equal.equals(maybeExpected, maybeHead))) return refused(MOVED);
-  const maybeProblem = yield* siteProblem({ github, repository, files, site });
-  if (Option.isSome(maybeProblem)) return refused(maybeProblem.value);
 
   const maybeBefore = Option.isNone(maybeHead)
     ? Option.none()
