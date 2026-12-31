@@ -6,6 +6,7 @@ export const {
   types,
   schema,
   options,
+  setupSteps,
   forget,
   allow,
   issue,

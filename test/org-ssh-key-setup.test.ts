@@ -3,8 +3,16 @@ import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import { Array as Arr, Option, Schema } from "effect";
 import { EVERY_RESOURCE_TYPE } from "../src/component/github/credential";
-import { GITHUB_SSH_NEW_URL, normalizeOpenSshPublicKey, SSH_KEY_STEP, sshKeySetupInstructions, sshKeyTitle } from "../src/component/github/orgSshKey";
+import {
+  GITHUB_HOST,
+  GITHUB_SSH_NEW_URL,
+  normalizeOpenSshPublicKey,
+  SSH_KEY_STEP,
+  sshKeySetupInstructions,
+  sshKeyTitle,
+} from "../src/component/github/orgSshKey";
 import schema from "../src/component/schema";
+import { INDIVIDUAL_ACCOUNT_OPTION_ID } from "../src/identity";
 import { OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET } from "../src/oauth-app";
 import { CODE, FakeGitHub, REDIRECT, SSH_DEVICE_CODE, SSH_TOKEN, USER_CODE, VERIFIER } from "./fake-github";
 
@@ -423,5 +431,17 @@ describe("GitHub organization SSH key setup step", () => {
   test("preserves existing OAuth scopes (repo and read:org only) without requesting key-read scopes", async () => {
     const request = await ask("connection:request", { requested: EVERY_RESOURCE_TYPE, method: "individual-account" });
     expect(request).toMatchObject({ status: "ready", request: { scopes: ["repo", "read:org"], parameters: {} } });
+  });
+
+  test("declares sshKey in connection:setupSteps scoped to individual-account", async () => {
+    expect(await ask("connection:setupSteps", {})).toEqual([
+      {
+        _tag: "OrganizationSshKey",
+        step: SSH_KEY_STEP,
+        host: GITHUB_HOST,
+        canAutomate: true,
+        methods: [INDIVIDUAL_ACCOUNT_OPTION_ID],
+      },
+    ]);
   });
 });

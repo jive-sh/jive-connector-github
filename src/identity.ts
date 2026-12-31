@@ -27,12 +27,14 @@ export const githubIdentity = {
         id: INDIVIDUAL_ACCOUNT_OPTION_ID,
         label: "Individual account",
         description: "Sign in with your GitHub account via device authorization (OAuth)",
-        declaration: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
+        canonicalType: "personal",
+        declaration: { signInHost: "github.com", inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
       },
       {
         id: GITHUB_CUSTOM_APP_OPTION_ID,
         label: "Custom GitHub App",
         description: "Connect your organization's own GitHub App (private key and webhook secret stay sealed in your organization's Convex server).",
+        canonicalType: "custom-app",
         declaration: {
           instructions: [
             "Guided setup for your organization's own GitHub App (no manual Convex environment variables required):",
@@ -95,7 +97,10 @@ export const githubIdentity = {
         id: GITHUB_APP_OPTION_ID,
         label: "Jive GitHub App",
         description: "Install the shared Jive GitHub App (clanker-jive) for short-lived scoped tokens.",
+        canonicalType: "app",
         declaration: {
+          signInHost: "github.com",
+          deviceCodeHasUserCode: false,
           inputs: [{ name: "organization", input: { _tag: "FreeText" } }],
           steps: [{ kind: "device-code" }, { kind: "done" }],
         },

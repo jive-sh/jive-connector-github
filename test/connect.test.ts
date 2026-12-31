@@ -56,11 +56,13 @@ describe("the GitHub sign-in page", () => {
           {
             id: "individual-account",
             label: "Individual account",
-            declaration: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
+            canonicalType: "personal",
+            declaration: { signInHost: "github.com", inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
           },
           {
             id: "custom-app",
             label: "Custom GitHub App",
+            canonicalType: "custom-app",
             declaration: {
               instructions: expect.stringContaining("{{webhookUrl}}"),
               inputs: [
@@ -75,7 +77,10 @@ describe("the GitHub sign-in page", () => {
           {
             id: "jive-app",
             label: "Jive GitHub App",
+            canonicalType: "app",
             declaration: {
+              signInHost: "github.com",
+              deviceCodeHasUserCode: false,
               inputs: [{ name: "organization", input: { _tag: "FreeText" } }],
               steps: [{ kind: "device-code" }, { kind: "done" }],
             },

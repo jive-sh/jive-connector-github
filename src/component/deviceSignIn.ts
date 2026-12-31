@@ -1,6 +1,6 @@
 import { v } from "convex/values";
 import { Array as Arr, Effect, Option, Record, Result, Schema } from "effect";
-import { defineDeviceSignIn, DeviceVerification, recordSetupStep, type DeviceSignInAttempt, type SystemCtx } from "jive-abstract-connector";
+import { defineDeviceSignIn, DeviceVerification, type DeviceSignInAttempt, type SystemCtx } from "jive-abstract-connector";
 import { GITHUB_APP_OPTION_ID, INDIVIDUAL_ACCOUNT_OPTION_ID } from "../identity";
 import { api } from "./_generated/api";
 import { query } from "./_generated/server";
@@ -8,7 +8,6 @@ import { github } from "./connector";
 import { GITHUB_APP_INSTALL_URL, importGitHubAppPrivateKey, readGitHubAppConfigFromEnv } from "./github/appAuth";
 import { credentialFor, githubAppCredentialFor } from "./github/credential";
 import { isOrganizationName } from "./github/names";
-import { SSH_KEY_STEP } from "./github/orgSshKey";
 import { deviceRefusals, verificationUrl } from "./github/signIn";
 
 const APP_INSTALL_TTL_MS = 15 * 60 * 1000;
@@ -159,13 +158,7 @@ const deviceSignIn = defineDeviceSignIn({
         const targetOwner = maybeTargetOwner.value;
         const blob = encodeAppInstallState({ kind: "github-app", owner: targetOwner });
         const answer = await connectWithReach(ctx, { owner, organization, uses, method, requested, blob });
-        if (answer.status === "connected") {
-          const servedOrgs = Arr.dedupe([organization, ...uses.map((use) => use.organization)]);
-          for (const org of servedOrgs) {
-            await Effect.runPromise(Effect.ignore(recordSetupStep(ctx, { connection: answer.connection, organization: org, step: SSH_KEY_STEP })));
-          }
-          return connectedAttemptOf(answer);
-        }
+        if (answer.status === "connected") return connectedAttemptOf(answer);
         if (answer.reason === `connecting failed: ${deviceRefusals.installationPending}`) {
           return { status: "retry", extraMs: 0 };
         }

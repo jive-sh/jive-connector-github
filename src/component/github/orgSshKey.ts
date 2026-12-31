@@ -8,6 +8,7 @@ import {
   type SetupStepFlowOutcome,
   type SystemError,
 } from "jive-abstract-connector";
+import { INDIVIDUAL_ACCOUNT_OPTION_ID } from "../../identity";
 import { internal } from "../_generated/api";
 import { decoded, succeeded, unexpected } from "./answers";
 import { sameScopes } from "./credential";
@@ -273,6 +274,7 @@ export const organizationSshKeySetupStep = (
   organizationSshKeyStep({
     step: SSH_KEY_STEP,
     host: GITHUB_HOST,
+    methods: [INDIVIDUAL_ACCOUNT_OPTION_ID],
     keyTitle: ({ organization }) => sshKeyTitle(organization),
     instructions: ({ organization }) => sshKeySetupInstructions(organization),
     pagePathSegmentsOf: () => Option.some(GITHUB_SSH_NEW_PATH),

@@ -281,19 +281,31 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
 
   afterEach(() => github.stop());
 
-  test("connection:options lists all 3 options and connection:request / deviceSignIn:start enforce method selection", async () => {
+  test("connection:options and connection:setupSteps expose flat setup metadata, and request / start enforce method selection", async () => {
+    const sshKeyStep = {
+      _tag: "OrganizationSshKey",
+      step: "sshKey",
+      host: "github.com",
+      canAutomate: true,
+      methods: [INDIVIDUAL_ACCOUNT_OPTION_ID],
+    };
+    expect(await ask("connection:setupSteps", {})).toEqual([sshKeyStep]);
     expect(await ask("connection:options", {})).toEqual([
       {
         id: INDIVIDUAL_ACCOUNT_OPTION_ID,
         label: "Individual account",
         description: "Sign in with your GitHub account via device authorization (OAuth)",
+        canonicalType: "personal",
+        signInHost: "github.com",
         inputs: [],
         steps: [{ kind: "device-code" }, { kind: "done" }],
+        setupSteps: [sshKeyStep],
       },
       {
         id: GITHUB_CUSTOM_APP_OPTION_ID,
         label: "Custom GitHub App",
         description: "Connect your organization's own GitHub App (private key and webhook secret stay sealed in your organization's Convex server).",
+        canonicalType: "custom-app",
         instructions: expect.stringContaining("{{webhookUrl}}"),
         inputs: [
           {
@@ -332,6 +344,9 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
         id: GITHUB_APP_OPTION_ID,
         label: "Jive GitHub App",
         description: "Install the shared Jive GitHub App (clanker-jive) for short-lived scoped tokens.",
+        canonicalType: "app",
+        signInHost: "github.com",
+        deviceCodeHasUserCode: false,
         inputs: [{ name: "organization", input: { _tag: "FreeText" } }],
         steps: [{ kind: "device-code" }, { kind: "done" }],
       },
@@ -437,12 +452,14 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
     expect(github.requests("GET")).toEqual([`/app/installations/${customInstallationId}`]);
     expect(github.requests("POST")).toEqual([`/app/installations/${customInstallationId}/access_tokens`]);
 
-    // Reported method is `custom-app`.
+    // Reported method is `custom-app`, immediately Connected with no personal SSH key setup step.
     expect(await ask("connection:forOrganization", { organization: "org" })).toEqual([
       expect.objectContaining({
         connection: customConnected.connection,
         method: GITHUB_CUSTOM_APP_OPTION_ID,
         account: { id: `custom-app:${customAppId}:${customInstallationId}`, name: "acme-internal[bot] (acme)" },
+        status: { _tag: "Connected" },
+        setup: [],
       }),
     ]);
 
@@ -565,11 +582,13 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
     expect(connectedReply.account).toBe(`${GITHUB_APP_BOT_LOGIN} (acme)`);
     expect(github.requests("POST")).toEqual(["/app/installations/9001/access_tokens"]);
 
-    // Account is immediately Connected (no personal SSH key step needed for GitHub App).
+    // Account is immediately Connected (personal SSH key step does not apply to GitHub App connections).
     const setup = { connection: connectedReply.connectionId, organization: "org", step: "sshKey", sshPublicKey: "unused" };
+    const inapplicable = { status: "refused", reason: 'the setup step "sshKey" does not apply to this connection' };
     const callsBeforeSetup = github.seen.length;
-    expect(await run("connection:startSetupStep", setup)).toEqual({ status: "completed" });
-    expect(await run("connection:pollSetupStep", { ...setup, requestId: "unused" })).toEqual({ status: "completed" });
+    expect(await run("connection:completeSetupStep", setup)).toEqual(inapplicable);
+    expect(await run("connection:startSetupStep", setup)).toEqual(inapplicable);
+    expect(await run("connection:pollSetupStep", { ...setup, requestId: "unused" })).toEqual(inapplicable);
     expect(github.seen).toHaveLength(callsBeforeSetup);
     const accounts = Schema.decodeUnknownSync(
       Schema.Array(
@@ -578,6 +597,7 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
           account: Schema.Struct({ id: Schema.String, name: Schema.String }),
           method: Schema.String,
           status: Schema.Struct({ _tag: Schema.String }),
+          setup: Schema.Array(Schema.Unknown),
         }),
       ),
     )(await ask("connection:forOrganization", { organization: "org" }));
@@ -587,6 +607,7 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
         account: { id: "app:9001", name: `${GITHUB_APP_BOT_LOGIN} (acme)` },
         method: "jive-app",
         status: { _tag: "Connected" },
+        setup: [],
       },
     ]);
 

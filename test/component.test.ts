@@ -1123,14 +1123,26 @@ describe("the credential", () => {
     });
   });
 
-  test("connection.schema describes the git-host and static-site-host providers, including site.setup", async () => {
+  test("connection.schema describes the git-host and static-site-host providers, including permissionCapabilities and site.setup", async () => {
     expect(await ask("connection:schema", {})).toEqual([
       expect.objectContaining({
         provider: "git-host",
         resourceTypes: [
-          expect.objectContaining({ name: "organization", module: "organizations" }),
-          expect.objectContaining({ name: "repository", module: "repositories" }),
-          expect.objectContaining({ name: "pullRequest", module: "pullRequests" }),
+          expect.objectContaining({
+            name: "organization",
+            module: "organizations",
+            permissionCapabilities: gitHost.resourceTypes.organization.permissionCapabilities,
+          }),
+          expect.objectContaining({
+            name: "repository",
+            module: "repositories",
+            permissionCapabilities: gitHost.resourceTypes.repository.permissionCapabilities,
+          }),
+          expect.objectContaining({
+            name: "pullRequest",
+            module: "pullRequests",
+            permissionCapabilities: gitHost.resourceTypes.pullRequest.permissionCapabilities,
+          }),
         ],
       }),
       expect.objectContaining({
@@ -1153,6 +1165,18 @@ describe("the credential", () => {
           }),
         ],
       }),
+    ]);
+  });
+
+  test("connection.setupSteps exposes the method-scoped OrganizationSshKey setup step descriptor", async () => {
+    expect(await ask("connection:setupSteps", {})).toEqual([
+      {
+        _tag: "OrganizationSshKey",
+        step: "sshKey",
+        host: "github.com",
+        canAutomate: true,
+        methods: ["individual-account"],
+      },
     ]);
   });
 });
