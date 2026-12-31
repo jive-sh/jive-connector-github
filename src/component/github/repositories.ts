@@ -8,7 +8,7 @@ import { GitHubHttp, isGitHubAppToken, type GitHubToken } from "./http/interface
 import { isArchiveRef, isNumericId, isOrganizationName, isRepositoryName, parseRepositoryId, repositoryId, type RepositoryName } from "./names";
 import * as organizations from "./organizations";
 import { getPages, pages } from "./pages";
-import { protect, repositoryProtection, requireSignedCommits } from "./protection";
+import { addSigningRuleset, protect, repositoryProtection, requiresSignedCommits, signingRefusal } from "./protection";
 import { secretsOf } from "./signIn";
 
 const WEB = "https://github.com";
@@ -107,8 +107,8 @@ function* finished(token: GitHubToken, repository: GitHubRepository, signing: bo
   const target = branchOf(token, repository);
   const outcome = yield* protect(target);
   if (outcome.status === "refused") return outcome;
-  if (signing) {
-    const signatures = yield* requireSignedCommits(target);
+  if (signing && !(yield* requiresSignedCommits(target))) {
+    const signatures = yield* addSigningRuleset(target);
     if (signatures.status === "refused") return signatures;
   }
   return { status: "ready", resource: yield* resourceOf(token, repository) };
@@ -292,12 +292,18 @@ export function* update({
         `GitHub's free plan doesn't protect a private repository's branches, so making ${repository.full_name} private would end its protection. Nothing was changed.`,
       );
   }
+  const target = branchOf(token, repository);
+  const enableSigning = Option.contains(Option.fromUndefinedOr(changes.requireSignedCommits), true) && !(yield* requiresSignedCommits(target));
+  if (enableSigning) {
+    const maybeRefusal = yield* signingRefusal(target);
+    if (Option.isSome(maybeRefusal)) return refused(maybeRefusal.value);
+  }
   if (Option.contains(Option.fromUndefinedOr(changes.protected), true)) {
-    const outcome = yield* protect(branchOf(token, repository));
+    const outcome = yield* protect(target);
     if (outcome.status === "refused") return outcome;
   }
-  if (Option.contains(Option.fromUndefinedOr(changes.requireSignedCommits), true)) {
-    const outcome = yield* requireSignedCommits(branchOf(token, repository));
+  if (enableSigning) {
+    const outcome = yield* addSigningRuleset(target);
     if (outcome.status === "refused") return outcome;
   }
   const current = { name: repository.name, visibility: visibilityOf(repository) };

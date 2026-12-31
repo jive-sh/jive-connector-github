@@ -14,7 +14,17 @@ const RULESET_NAME = "protect default branch";
 /** GitHub's rule types for the two protections. */
 const RULES = ["deletion", "non_fast_forward"] as const;
 const SIGNATURE_RULE = "required_signatures";
+const RECENT_COMMIT_COUNT = 5;
 
+const RecentCommits = Schema.fromJsonString(
+  Schema.Array(
+    Schema.Struct({
+      commit: Schema.Struct({
+        verification: Schema.OptionFromOptionalKey(Schema.Struct({ verified: Schema.Boolean, reason: Schema.OptionFromOptionalKey(Schema.String) })),
+      }),
+    }),
+  ),
+);
 const BranchRules = Schema.fromJsonString(Schema.Array(Schema.Struct({ type: Schema.String, ruleset_id: Schema.OptionFromOptionalKey(Schema.Number) })));
 /** `bypass_actors` is only in the answer to someone who may change the ruleset. */
 const Ruleset = Schema.fromJsonString(
@@ -146,8 +156,37 @@ export function* protect(target: ProtectedBranch): Effect.fn.Return<Protected, G
     : { status: "refused", reason: `GitHub accepted the rules, but ${owner}/${name}'s default branch isn't protected by them` };
 }
 
-export function* requireSignedCommits(target: ProtectedBranch): Effect.fn.Return<Protected, GitHubFailure, GitHubHttp> {
-  if (yield* requiresSignedCommits(target)) return { status: "protected" };
+export function* signingRefusal(target: ProtectedBranch): Effect.fn.Return<Option.Option<string>, GitHubFailure, GitHubHttp> {
+  const {
+    token,
+    repository: { owner, name },
+    branch,
+  } = target;
+  const http = yield* GitHubHttp;
+  const answer = yield* http.read({ token, path: ["repos", owner, name, "commits"], query: { sha: branch, per_page: String(RECENT_COMMIT_COUNT) } });
+  if (answer.status === 409) return Option.none();
+  if (answer.status === 403 || answer.status === 404 || answer.status === 422) {
+    return Option.some(`GitHub refused to list recent commits on ${owner}/${name} (${branch}): ${reasonOf(answer)}`);
+  }
+  const doing = "reading recent commits";
+  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
+  const commits = yield* decoded({ schema: RecentCommits, answer, doing });
+  const maybeHead = Arr.head(commits);
+  if (Option.isNone(maybeHead)) return Option.none();
+
+  // A verified merge from GitHub can hide a signing key it didn't recognize on the preceding commits.
+  const hasUnknownKey = commits.some(({ commit }) =>
+    Option.exists(commit.verification, (verification) => !verification.verified && Option.contains(verification.reason, "unknown_key")),
+  );
+  const maybeVerification = maybeHead.value.commit.verification;
+  if (!hasUnknownKey && Option.exists(maybeVerification, (verification) => verification.verified)) return Option.none();
+  const maybeReason = Option.flatMap(maybeVerification, (verification) => verification.reason);
+  const reason = hasUnknownKey ? "unknown_key" : Option.getOrElse(maybeReason, () => "unverified");
+  const advice = "Register the signing key on GitHub before enabling signed-commit enforcement.";
+  return Option.some(`Recent commits on ${owner}/${name} (${branch}) aren't verified by GitHub (${reason}). ${advice}`);
+}
+
+export function* addSigningRuleset(target: ProtectedBranch): Effect.fn.Return<Protected, GitHubFailure, GitHubHttp> {
   const {
     token,
     repository: { owner, name },

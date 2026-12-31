@@ -618,6 +618,20 @@ describe("a job", () => {
     expect(updated).toMatchObject({ status: "ready", resource: { protected: true, requireSignedCommits: true } });
   });
 
+  test("refuses an administrator's combined update before writing any ruleset when GitHub doesn't recognize the signing key", async () => {
+    const repository = github.add({ owner: "acme", name: "site" });
+    repository.recentCommits = [{ sha: SOURCE_HEAD, commit: { verification: { verified: false, reason: "unknown_key" } } }];
+    await allow([
+      { instance: "acme/site", permission: "administer" },
+      { instance: "acme/renamed", permission: "administer" },
+    ]);
+    const changes = { protected: true, requireSignedCommits: true, name: "renamed" };
+    const updated = await run("repositories:update", { connection, caller: JOB, id: "acme/site", changes });
+    expect(updated).toMatchObject({ status: "refused", reason: expect.stringContaining("unknown_key") });
+    expect(github.requests("POST")).toEqual([]);
+    expect(github.requests("PATCH")).toEqual([]);
+  });
+
   test("returns the repository and owner IDs through the read grant", async () => {
     github.add({ owner: "acme", name: "site" });
     await allow([{ instance: "acme/site", permission: "read" }]);

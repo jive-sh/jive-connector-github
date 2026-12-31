@@ -225,6 +225,7 @@ describe("repositories.create", () => {
       conditions: { ref_name: { include: ["~ALL"], exclude: [] } },
       rules: [{ type: "required_signatures" }],
     });
+    expect(github.requests("GET")).not.toContain("/repos/acme/site/commits");
   });
 
   test("opting out of signing still protects the default branch", async () => {
@@ -414,6 +415,61 @@ describe("signed commits on every branch", () => {
     expect(github.requests("GET")).toEqual(["/repos/acme/site", "/repos/acme/site/rules/branches/main", "/repos/acme/site/rulesets/2"]);
   });
 
+  const verified = { commit: { verification: { verified: true, reason: "valid" } } };
+  const unsigned = { commit: { verification: { verified: false, reason: "unsigned" } } };
+  const unknownKey = { commit: { verification: { verified: false, reason: "unknown_key" } } };
+
+  test.each([
+    { name: "an unknown signing key at HEAD", commits: [unknownKey], reason: "unknown_key" },
+    { name: "an unsigned HEAD", commits: [unsigned], reason: "unsigned" },
+    { name: "no verification at HEAD", commits: [{ commit: {} }], reason: "unverified" },
+    { name: "no reason for an unverified HEAD", commits: [{ commit: { verification: { verified: false } } }], reason: "unverified" },
+    { name: "an unknown key behind a verified merge", commits: [verified, verified, verified, verified, unknownKey], reason: "unknown_key" },
+  ])("update refuses signing with $name before creating a ruleset", async ({ commits, reason }) => {
+    const repository = github.add({ owner: "acme", name: "site" });
+    repository.default_branch = "trunk";
+    repository.recentCommits = commits;
+    const advice = "Register the signing key on GitHub before enabling signed-commit enforcement.";
+    expect(await update()).toEqual({
+      status: "refused",
+      reason: `Recent commits on acme/site (trunk) aren't verified by GitHub (${reason}). ${advice}`,
+    });
+    const reads = github.seen.filter(({ method, path }) => method === "GET" && path === "/repos/acme/site/commits");
+    expect(reads.map(({ query }) => query)).toEqual(["?sha=trunk&per_page=5"]);
+    expect(github.requests("POST")).toEqual([]);
+    expect(repository.rulesets).toHaveLength(0);
+  });
+
+  test.each([
+    { name: "verified commits", commits: [verified, verified] },
+    { name: "an unsigned commit before a verified HEAD", commits: [verified, unsigned] },
+    { name: "an unknown key outside the last five commits", commits: [verified, verified, verified, verified, verified, unknownKey] },
+    { name: "an empty commit list", commits: [] },
+  ])("update enables signing with $name", async ({ commits }) => {
+    github.add({ owner: "acme", name: "site" }).recentCommits = commits;
+    expect(await update()).toMatchObject({ status: "ready", resource: { requireSignedCommits: true } });
+    expect(github.requests("POST")).toEqual(["/repos/acme/site/rulesets"]);
+  });
+
+  test("update enables signing when GitHub reports an empty repository", async () => {
+    github.add({ owner: "acme", name: "site" }).maybeCommitsRefusal = Option.some({ status: 409, message: "Git Repository is empty." });
+    expect(await update()).toMatchObject({ status: "ready", resource: { requireSignedCommits: true } });
+    expect(github.requests("POST")).toEqual(["/repos/acme/site/rulesets"]);
+  });
+
+  test.each([403, 404, 422])("update refuses signing when listing commits returns HTTP %i", async (status) => {
+    github.add({ owner: "acme", name: "site" }).maybeCommitsRefusal = Option.some({ status, message: "Cannot read commits" });
+    expect(await update()).toEqual({ status: "refused", reason: "GitHub refused to list recent commits on acme/site (main): Cannot read commits" });
+    expect(github.requests("POST")).toEqual([]);
+  });
+
+  test("update fails without writing when GitHub returns malformed verification data", async () => {
+    github.add({ owner: "acme", name: "site" }).recentCommits = [{ commit: { verification: { verified: "true" } } }];
+    const result = await failure(system.resources.repository.update({ ...named, changes: { requireSignedCommits: true } }));
+    expect(result).toContain("GitHub's answer isn't in the shape its API documents");
+    expect(github.requests("POST")).toEqual([]);
+  });
+
   test("update adds one all-branch ruleset even when a default-branch signing rule already exists", async () => {
     github.add({ owner: "acme", name: "site" }).rulesets = [defaultBranchSigning];
     const ready = { status: "ready", resource: { protected: false, requireSignedCommits: true } };
@@ -426,6 +482,7 @@ describe("signed commits on every branch", () => {
     const rules = Array.from({ length: 100 }, () => ({ type: "pull_request" }));
     github.add({ owner: "acme", name: "site" }).rulesets = [{ ...PROTECTING, rules }, SIGNING];
     expect(await update()).toMatchObject({ status: "ready", resource: { requireSignedCommits: true } });
+    expect(github.requests("GET")).not.toContain("/repos/acme/site/commits");
     expect(github.requests("POST")).toEqual([]);
   });
 

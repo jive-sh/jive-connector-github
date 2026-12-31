@@ -57,6 +57,8 @@ export interface FakeRepository {
   archived: boolean;
   ownerId: number;
   rulesets: ReadonlyArray<FakeRuleset>;
+  recentCommits: ReadonlyArray<unknown>;
+  maybeCommitsRefusal: Option.Option<{ readonly status: number; readonly message: string }>;
   maybeClassic: Option.Option<{ readonly enforce_admins: Enabled; readonly allow_force_pushes: Enabled; readonly allow_deletions: Enabled }>;
   maybeGhPagesHead: Option.Option<string>;
   maybePages: Option.Option<FakePages>;
@@ -354,6 +356,8 @@ export class FakeGitHub {
       archived: false,
       ownerId: 84,
       rulesets: [],
+      recentCommits: [{ sha: this.sourceHead, commit: { verification: { verified: true, reason: "valid" } } }],
+      maybeCommitsRefusal: Option.none(),
       maybeClassic: Option.none(),
       maybeGhPagesHead: Option.none(),
       maybePages: Option.none(),
@@ -851,6 +855,14 @@ export class FakeGitHub {
     if (path.is(0, "pulls")) return this.pulls(method, repository, path, body, query);
     if (path.is(0, "issues") && path.is(2, "comments") && path.count === 3 && method === "POST") {
       return this.issueComment(repository, path.at(1), body);
+    }
+    if (method === "GET" && rest === "commits") {
+      if (Option.isSome(repository.maybeCommitsRefusal)) {
+        const { status, message } = repository.maybeCommitsRefusal.value;
+        return json({ message }, status);
+      }
+      if (query.has("sha") && !query.has("sha", repository.default_branch)) return json({ message: "No commit found for SHA" }, 422);
+      return json(pageOf(repository.recentCommits, query));
     }
     if (path.is(0, "commits") && path.is(2, "check-runs")) return this.checkRunPage(repository, path.at(1), query);
     if (path.is(0, "commits")) return path.is(1, this.sourceHead) ? json({ sha: this.sourceHead }) : json({ message: "Not Found" }, 404);
