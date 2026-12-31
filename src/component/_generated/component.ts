@@ -948,6 +948,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             defaultBranch: string;
             name: string;
             organization: string;
+            requireSignedCommits?: boolean;
             visibility: "public" | "private";
           };
         },
@@ -960,6 +961,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               organization: string;
               ownerImmutableId: string;
               protected: boolean;
+              requireSignedCommits?: boolean;
               url: string;
               visibility: "public" | "private";
             };
@@ -1028,6 +1030,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               organization: string;
               ownerImmutableId: string;
               protected: boolean;
+              requireSignedCommits?: boolean;
               url: string;
               visibility: "public" | "private";
             };
@@ -1054,6 +1057,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               organization: string;
               ownerImmutableId: string;
               protected: boolean;
+              requireSignedCommits?: boolean;
               url: string;
               visibility: "public" | "private";
             }>;
@@ -1097,6 +1101,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           changes: {
             name?: string;
             protected?: true;
+            requireSignedCommits?: true;
             visibility?: "public" | "private";
           };
           connection: string;
@@ -1111,6 +1116,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               organization: string;
               ownerImmutableId: string;
               protected: boolean;
+              requireSignedCommits?: boolean;
               url: string;
               visibility: "public" | "private";
             };

@@ -18,7 +18,20 @@ const exchange = (blob: string, requested = EVERY_RESOURCE_TYPE) => system.excha
 const storedIn = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Struct({ accessToken: Schema.String, refreshToken: Schema.String, scopes: Schema.Array(Schema.String) })),
 );
-const PROTECTING = { id: 1, enforcement: "active", maybeBypassActors: Option.some([]), rules: [{ type: "deletion" }, { type: "non_fast_forward" }] };
+const PROTECTING = {
+  id: 1,
+  target: "branch",
+  enforcement: "active",
+  maybeBypassActors: Option.some([]),
+  conditions: { ref_name: { include: ["~DEFAULT_BRANCH"], exclude: [] } },
+  rules: [{ type: "deletion" }, { type: "non_fast_forward" }],
+};
+const SIGNING = {
+  ...PROTECTING,
+  id: 2,
+  conditions: { ref_name: { include: ["~ALL"], exclude: [] } },
+  rules: [{ type: "required_signatures" }],
+};
 
 beforeEach(() => {
   github = new FakeGitHub();
@@ -192,6 +205,7 @@ describe("repositories.create", () => {
         visibility: "public",
         defaultBranch: "main",
         protected: true,
+        requireSignedCommits: true,
         url: "https://github.com/acme/site",
       },
     });
@@ -203,6 +217,27 @@ describe("repositories.create", () => {
       conditions: { ref_name: { include: ["~DEFAULT_BRANCH"], exclude: [] } },
       rules: [{ type: "deletion" }, { type: "non_fast_forward" }],
     });
+    expect(github.bodies("POST")).toContainEqual({
+      name: "require signed commits",
+      target: "branch",
+      enforcement: "active",
+      bypass_actors: [],
+      conditions: { ref_name: { include: ["~ALL"], exclude: [] } },
+      rules: [{ type: "required_signatures" }],
+    });
+  });
+
+  test("opting out of signing still protects the default branch", async () => {
+    const answer = await ask(system.resources.repository.create({ token, maybeImmutableIds, spec: { ...spec, requireSignedCommits: false } }));
+    expect(answer).toMatchObject({ status: "ready", resource: { protected: true, requireSignedCommits: false } });
+    expect(github.requests("POST")).toEqual(["/orgs/acme/repos", "/repos/acme/site/rulesets"]);
+  });
+
+  test("opting out leaves existing signing rules in force", async () => {
+    github.add({ owner: "acme", name: "site" }).rulesets = [PROTECTING, SIGNING];
+    const answer = await ask(system.resources.repository.create({ token, maybeImmutableIds, spec: { ...spec, requireSignedCommits: false } }));
+    expect(answer).toMatchObject({ status: "ready", resource: { protected: true, requireSignedCommits: true } });
+    expect(github.requests("POST")).toEqual([]);
   });
 
   test("names the default branch as the spec does", async () => {
@@ -228,7 +263,7 @@ describe("repositories.create", () => {
   });
 
   test("answers one that exists, adding nothing to one already protected", async () => {
-    github.add({ owner: "acme", name: "site" }).rulesets = [PROTECTING];
+    github.add({ owner: "acme", name: "site" }).rulesets = [PROTECTING, SIGNING];
     expect((await ask(system.resources.repository.create({ token, maybeImmutableIds, spec }))).status).toBe("ready");
     expect(github.requests("POST")).toEqual([]);
   });
@@ -236,7 +271,18 @@ describe("repositories.create", () => {
   test("finishes the protection a call that stopped halfway left undone", async () => {
     github.add({ owner: "acme", name: "site" });
     const answer = await ask(system.resources.repository.create({ token, maybeImmutableIds, spec }));
-    expect(answer.status === "ready" ? answer.resource.protected : answer).toBe(true);
+    expect(answer).toMatchObject({ status: "ready", resource: { protected: true, requireSignedCommits: true } });
+  });
+
+  test("reports a signing refusal after default branch protection succeeded and retries only signing", async () => {
+    github.add({ owner: "acme", name: "site" }).rulesets = [PROTECTING];
+    github.maybeRulesetRefusal = Option.some({ status: 403, message: "Requires admin access" });
+    const create = () => ask(system.resources.repository.create({ token, maybeImmutableIds, spec }));
+    expect(await create()).toMatchObject({ status: "refused", reason: expect.stringContaining("Requires admin access") });
+    github.maybeRulesetRefusal = Option.none();
+    expect(await create()).toMatchObject({ status: "ready", resource: { protected: true, requireSignedCommits: true } });
+    const signing = expect.objectContaining({ name: "require signed commits" });
+    expect(github.bodies("POST")).toEqual([signing, signing]);
   });
 
   test.each([
@@ -324,9 +370,83 @@ describe("whether a repository is protected", () => {
   });
 
   test("a private repository on the free plan isn't, whatever it has", async () => {
-    Object.assign(github.add({ owner: "freebies", name: "site" }), { visibility: "private", rulesets: [PROTECTING] });
+    Object.assign(github.add({ owner: "freebies", name: "site" }), { visibility: "private", rulesets: [PROTECTING, SIGNING] });
     const answer = await ask(system.resources.repository.get({ token, maybeImmutableIds, id: "freebies/site" }));
-    expect(answer.status === "found" ? answer.resource.protected : answer).toBe(false);
+    expect(answer).toMatchObject({ status: "found", resource: { protected: false, requireSignedCommits: false } });
+  });
+});
+
+describe("signed commits on every branch", () => {
+  const named = { token, maybeImmutableIds, id: "acme/site" };
+  const update = () => ask(system.resources.repository.update({ ...named, changes: { requireSignedCommits: true } }));
+  const defaultBranchSigning = { ...SIGNING, conditions: PROTECTING.conditions };
+  const allBranchProtection = { ...PROTECTING, conditions: SIGNING.conditions };
+
+  test.each([
+    { name: "an active rule on all branches", rulesets: [SIGNING], expected: true },
+    { name: "no rules", rulesets: [], expected: false },
+    { name: "only the default branch", rulesets: [defaultBranchSigning], expected: false },
+    { name: "a tag ruleset", rulesets: [{ ...SIGNING, target: "tag" }], expected: false },
+    { name: "an exclusion", rulesets: [{ ...SIGNING, conditions: { ref_name: { include: ["~ALL"], exclude: ["refs/heads/dev"] } } }], expected: false },
+    { name: "an evaluation", rulesets: [{ ...SIGNING, enforcement: "evaluate" }], expected: false },
+    { name: "a hidden bypass list", rulesets: [{ ...SIGNING, maybeBypassActors: Option.none() }], expected: false },
+    { name: "an admin bypass", rulesets: [{ ...SIGNING, maybeBypassActors: Option.some([{ actor_type: "OrganizationAdmin" }]) }], expected: false },
+    { name: "a different rule on all branches", rulesets: [allBranchProtection, defaultBranchSigning], expected: false },
+  ])("get and list report $expected for $name", async ({ rulesets, expected }) => {
+    github.listsInactiveRules = true;
+    github.add({ owner: "acme", name: "site" }).rulesets = rulesets;
+    const found = await ask(system.resources.repository.get(named));
+    expect(found).toMatchObject({ status: "found", resource: { requireSignedCommits: expected } });
+    const listed = await ask(system.resources.repository.list({ token, maybeImmutableIds, parent: { organization: "acme" } }));
+    expect(listed).toEqual([expect.objectContaining({ requireSignedCommits: expected })]);
+  });
+
+  test("a missing branch rules endpoint reports no signing requirement", async () => {
+    github.add({ owner: "acme", name: "site" });
+    github.maybeRepositoryRefusal = Option.some({ status: 404, message: "Not Found" });
+    expect(await ask(system.resources.repository.get(named))).toMatchObject({ status: "found", resource: { requireSignedCommits: false } });
+  });
+
+  test("reads one shared ruleset once for both protections", async () => {
+    github.add({ owner: "acme", name: "site" }).rulesets = [{ ...SIGNING, rules: [...PROTECTING.rules, ...SIGNING.rules] }];
+    const found = await ask(system.resources.repository.get(named));
+    expect(found).toMatchObject({ status: "found", resource: { protected: true, requireSignedCommits: true } });
+    expect(github.requests("GET")).toEqual(["/repos/acme/site", "/repos/acme/site/rules/branches/main", "/repos/acme/site/rulesets/2"]);
+  });
+
+  test("update adds one all-branch ruleset even when a default-branch signing rule already exists", async () => {
+    github.add({ owner: "acme", name: "site" }).rulesets = [defaultBranchSigning];
+    const ready = { status: "ready", resource: { protected: false, requireSignedCommits: true } };
+    expect(await update()).toMatchObject(ready);
+    expect(await update()).toMatchObject(ready);
+    expect(github.requests("POST")).toEqual(["/repos/acme/site/rulesets"]);
+  });
+
+  test("update finds a signing rule on a later page instead of duplicating it", async () => {
+    const rules = Array.from({ length: 100 }, () => ({ type: "pull_request" }));
+    github.add({ owner: "acme", name: "site" }).rulesets = [{ ...PROTECTING, rules }, SIGNING];
+    expect(await update()).toMatchObject({ status: "ready", resource: { requireSignedCommits: true } });
+    expect(github.requests("POST")).toEqual([]);
+  });
+
+  test.each([403, 404, 422])("update reports GitHub's HTTP %i refusal before renaming", async (status) => {
+    github.add({ owner: "acme", name: "site" });
+    github.maybeRulesetRefusal = Option.some({ status, message: "Cannot add ruleset" });
+    const answer = await ask(system.resources.repository.update({ ...named, changes: { requireSignedCommits: true, name: "new" } }));
+    expect(answer).toEqual({ status: "refused", reason: "GitHub refused to require signed commits on acme/site: Cannot add ruleset" });
+    expect(github.requests("PATCH")).toEqual([]);
+  });
+
+  test("update reports a plan refusal", async () => {
+    github.add({ owner: "acme", name: "site" }).visibility = "private";
+    github.plans.set("acme", Option.some("free"));
+    expect(await update()).toMatchObject({ status: "refused", reason: expect.stringContaining("Upgrade to GitHub Pro") });
+  });
+
+  test("update refuses when GitHub accepts the ruleset without enforcing it", async () => {
+    github.add({ owner: "acme", name: "site" });
+    github.rulesetIgnored = true;
+    expect(await update()).toMatchObject({ status: "refused", reason: expect.stringContaining("signed commits aren't required") });
   });
 });
 
@@ -442,7 +562,7 @@ describe("repositories.get, list, update and remove", () => {
   test("protects when asked", async () => {
     github.add({ owner: "acme", name: "site" });
     const answer = await ask(system.resources.repository.update({ token, maybeImmutableIds, id: "acme/site", changes: { protected: true } }));
-    expect(answer.status === "ready" ? answer.resource.protected : answer).toBe(true);
+    expect(answer).toMatchObject({ status: "ready", resource: { protected: true, requireSignedCommits: false } });
   });
 
   test("refuses to make private what the free plan would stop protecting, changing nothing", async () => {

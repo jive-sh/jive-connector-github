@@ -16,7 +16,7 @@ interface PageRequest<Item, S extends Schema.ConstraintDecoder<unknown> & { read
   readonly doing: string;
 }
 
-function* restOfPages<Item, S extends Schema.ConstraintDecoder<unknown> & { readonly Type: ReadonlyArray<Item> }>(
+export function* restOfPages<Item, S extends Schema.ConstraintDecoder<unknown> & { readonly Type: ReadonlyArray<Item> }>(
   { token, path, query, schema, doing }: PageRequest<Item, S>,
   first: GitHubAnswer,
 ): Effect.fn.Return<ReadonlyArray<S["Type"][number]>, GitHubFailure, GitHubHttp> {

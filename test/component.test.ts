@@ -603,7 +603,19 @@ describe("a job", () => {
     await allow([{ instance: "acme/new", permission: "provision" }]);
     expect(
       await run("repositories:create", { connection, caller: JOB, spec: { organization: "acme", name: "new", visibility: "public", defaultBranch: "main" } }),
-    ).toMatchObject({ status: "ready", resource: { id: "acme/new", protected: true } });
+    ).toMatchObject({ status: "ready", resource: { id: "acme/new", protected: true, requireSignedCommits: true } });
+  });
+
+  test("allows a job to opt out on creation and require signatures later with an administer grant", async () => {
+    await allow([
+      { instance: "acme/new", permission: "provision" },
+      { instance: "acme/new", permission: "administer" },
+    ]);
+    const spec = { organization: "acme", name: "new", visibility: "public", defaultBranch: "main", requireSignedCommits: false };
+    const created = await run("repositories:create", { connection, caller: JOB, spec });
+    expect(created).toMatchObject({ status: "ready", resource: { protected: true, requireSignedCommits: false } });
+    const updated = await run("repositories:update", { connection, caller: JOB, id: "acme/new", changes: { requireSignedCommits: true } });
+    expect(updated).toMatchObject({ status: "ready", resource: { protected: true, requireSignedCommits: true } });
   });
 
   test("returns the repository and owner IDs through the read grant", async () => {

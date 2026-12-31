@@ -8,7 +8,7 @@ import { GitHubHttp, isGitHubAppToken, type GitHubToken } from "./http/interface
 import { isArchiveRef, isNumericId, isOrganizationName, isRepositoryName, parseRepositoryId, repositoryId, type RepositoryName } from "./names";
 import * as organizations from "./organizations";
 import { getPages, pages } from "./pages";
-import { isProtected, protect } from "./protection";
+import { protect, repositoryProtection, requireSignedCommits } from "./protection";
 import { secretsOf } from "./signIn";
 
 const WEB = "https://github.com";
@@ -71,6 +71,7 @@ const branchOf = (token: GitHubToken, repository: GitHubRepository) => ({
 });
 
 function* resourceOf(token: GitHubToken, repository: GitHubRepository): Effect.fn.Return<Repository, GitHubFailure, GitHubHttp> {
+  const protection = yield* repositoryProtection(branchOf(token, repository));
   return {
     id: repositoryId({ owner: repository.owner.login, name: repository.name }),
     immutableId: immutableIdOf(repository),
@@ -79,7 +80,7 @@ function* resourceOf(token: GitHubToken, repository: GitHubRepository): Effect.f
     name: repository.name,
     visibility: visibilityOf(repository),
     defaultBranch: repository.default_branch,
-    protected: yield* isProtected(branchOf(token, repository)),
+    ...protection,
     url: repository.html_url,
   };
 }
@@ -101,10 +102,15 @@ function* readByName({ token, id }: NamedRepository): Effect.fn.Return<Option.Op
   return yield* read(token, maybeName.value);
 }
 
-/** The repository with its default branch protected, or why GitHub won't. */
-function* finished(token: GitHubToken, repository: GitHubRepository): Effect.fn.Return<Ready | Refused, GitHubFailure, GitHubHttp> {
-  const outcome = yield* protect(branchOf(token, repository));
+/** A retry also finishes any protection left undone after the repository was created. */
+function* finished(token: GitHubToken, repository: GitHubRepository, signing: boolean): Effect.fn.Return<Ready | Refused, GitHubFailure, GitHubHttp> {
+  const target = branchOf(token, repository);
+  const outcome = yield* protect(target);
   if (outcome.status === "refused") return outcome;
+  if (signing) {
+    const signatures = yield* requireSignedCommits(target);
+    if (signatures.status === "refused") return signatures;
+  }
   return { status: "ready", resource: yield* resourceOf(token, repository) };
 }
 
@@ -139,13 +145,14 @@ export function* create({
   if (!isOrganizationName(spec.organization) || !isRepositoryName(spec.name))
     return refused(`"${spec.organization}/${spec.name}" isn't a name GitHub gives a repository`);
   if (!isArchiveRef(spec.defaultBranch)) return refused(`"${spec.defaultBranch}" isn't a name for a default branch`);
+  const signing = Option.getOrElse(Option.fromUndefinedOr(spec.requireSignedCommits), () => true);
   const maybeExisting = yield* read(token, { owner: spec.organization, name: spec.name });
   if (Option.isSome(maybeExisting)) {
     const existing = maybeExisting.value;
     if (visibilityOf(existing) !== spec.visibility) return refused(`${existing.full_name} exists and is ${existing.visibility}, not ${spec.visibility}`);
     if (existing.default_branch !== spec.defaultBranch)
       return refused(`${existing.full_name} exists and its default branch is ${existing.default_branch}, not ${spec.defaultBranch}`);
-    return yield* finished(token, existing);
+    return yield* finished(token, existing, signing);
   }
 
   const maybeOrganization = yield* organizations.found({ token, id: spec.organization });
@@ -176,7 +183,7 @@ export function* create({
   const created = yield* decoded({ schema: One, answer, doing: "creating the repository" });
   const maybeRefused = yield* nameDefaultBranch(token, created, spec.defaultBranch);
   if (Option.isSome(maybeRefused)) return maybeRefused.value;
-  return yield* finished(token, { ...created, default_branch: spec.defaultBranch });
+  return yield* finished(token, { ...created, default_branch: spec.defaultBranch }, signing);
 }
 
 export function* get(
@@ -287,6 +294,10 @@ export function* update({
   }
   if (Option.contains(Option.fromUndefinedOr(changes.protected), true)) {
     const outcome = yield* protect(branchOf(token, repository));
+    if (outcome.status === "refused") return outcome;
+  }
+  if (Option.contains(Option.fromUndefinedOr(changes.requireSignedCommits), true)) {
+    const outcome = yield* requireSignedCommits(branchOf(token, repository));
     if (outcome.status === "refused") return outcome;
   }
   const current = { name: repository.name, visibility: visibilityOf(repository) };

@@ -26,12 +26,10 @@ export const SOURCE_HEAD = "a".repeat(40);
 export const SOURCE_COMMIT = "b".repeat(40);
 const UPGRADE = { message: "Upgrade to GitHub Pro or make this repository public to enable this feature.", status: "403" };
 
-export interface FakeRuleset {
+export interface FakeRuleset extends Omit<typeof NewRuleset.Type, "bypass_actors"> {
   readonly id: number;
-  readonly enforcement: string;
   /** None when GitHub hides them from who asks. */
   readonly maybeBypassActors: Option.Option<ReadonlyArray<unknown>>;
-  readonly rules: ReadonlyArray<{ readonly type: string }>;
 }
 
 interface Enabled {
@@ -169,8 +167,10 @@ const NewInstallationToken = Schema.Struct({
 const NewRepository = Schema.Struct({ name: Schema.String, visibility: Schema.String });
 const ChangedRepository = Schema.Struct({ name: Schema.OptionFromOptionalKey(Schema.String), visibility: Schema.OptionFromOptionalKey(Schema.String) });
 const NewRuleset = Schema.Struct({
+  target: Schema.String,
   enforcement: Schema.String,
   bypass_actors: Schema.Array(Schema.Unknown),
+  conditions: Schema.Struct({ ref_name: Schema.Struct({ include: Schema.Array(Schema.String), exclude: Schema.Array(Schema.String) }) }),
   rules: Schema.Array(Schema.Struct({ type: Schema.String })),
 });
 const NewPullRequest = Schema.Struct({ title: Schema.String, body: Schema.String, head: Schema.String, base: Schema.String, draft: Schema.Boolean });
@@ -858,12 +858,12 @@ export class FakeGitHub {
     const isFree =
       repository.visibility !== "public" && Option.getOrElse(Option.flatten(Option.fromUndefinedOr(this.plans.get(repository.owner))), () => "free") === "free";
     if (isFree && (path.is(0, "rules") || path.is(0, "rulesets") || path.is(2, "protection"))) return json(UPGRADE, 403);
-    if (path.is(0, "rules"))
-      return json(
-        repository.rulesets
-          .filter((one) => this.listsInactiveRules || one.enforcement === "active")
-          .flatMap((one) => one.rules.map(({ type }) => ({ type, ruleset_source_type: "Repository", ruleset_id: one.id }))),
-      );
+    if (path.is(0, "rules") && path.is(1, "branches")) {
+      const rules = repository.rulesets
+        .filter((one) => this.listsInactiveRules || one.enforcement === "active")
+        .flatMap((one) => one.rules.map(({ type }) => ({ type, ruleset_source_type: "Repository", ruleset_id: one.id })));
+      return json(pageOf(rules, query));
+    }
     if (path.is(0, "rulesets") && method === "GET") {
       const maybeRuleset = Arr.findFirst(repository.rulesets, (one) => path.is(1, String(one.id)));
       return Option.match(maybeRuleset, {
@@ -873,10 +873,10 @@ export class FakeGitHub {
     }
     if (path.is(0, "rulesets")) {
       if (Option.isSome(this.maybeRulesetRefusal)) return json({ message: this.maybeRulesetRefusal.value.message }, this.maybeRulesetRefusal.value.status);
-      const { enforcement, bypass_actors, rules } = bodyOf(NewRuleset, body);
-      const added = { id: 100 + repository.rulesets.length, enforcement, maybeBypassActors: Option.some(bypass_actors), rules };
+      const { bypass_actors, ...ruleset } = bodyOf(NewRuleset, body);
+      const added = { id: 100 + repository.rulesets.length, ...ruleset, maybeBypassActors: Option.some(bypass_actors) };
       if (!this.rulesetIgnored) repository.rulesets = [...repository.rulesets, added];
-      return json({ id: added.id, enforcement, bypass_actors, rules }, 201);
+      return json({ id: added.id, ...ruleset, bypass_actors }, 201);
     }
     if (path.is(0, "branches") && path.is(2, "protection")) {
       return Option.match(repository.maybeClassic, {
