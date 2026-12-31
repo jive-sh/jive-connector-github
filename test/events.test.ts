@@ -1,12 +1,12 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { createHmac } from "node:crypto";
+import { createHmac, generateKeyPairSync } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import { Option, Result, Schema } from "effect";
 import { validateWebhookIngressDescriptor } from "jive-abstract-connector";
-import { githubIdentity } from "../src/client/index";
+import { GITHUB_CUSTOM_APP_OPTION_ID, githubIdentity } from "../src/client/index";
 import { EVERY_RESOURCE_TYPE } from "../src/component/github/credential";
 import schema from "../src/component/schema";
 import { CODE, FakeGitHub, REDIRECT, VERIFIER } from "./fake-github";
@@ -547,5 +547,97 @@ describe("events:receive and events:poll on the GitHub Convex component", () => 
     expect(await ask("connection:forOrganization", { organization: "org" })).toEqual([
       expect.objectContaining({ connection, status: { _tag: "SignInExpired" } }),
     ]);
+  });
+
+  test("events:receive verifies X-Hub-Signature-256 against per-connection sealed webhookSecret matched by installation.id with NO GITHUB_WEBHOOK_SECRET env var", async () => {
+    delete process.env["GITHUB_WEBHOOK_SECRET"];
+    delete process.env["GITHUB_APP_PRIVATE_KEY"];
+    const pair = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const privateKeyPem = pair.privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+    const publicKeySpki = pair.publicKey.export({ type: "spki", format: "der" });
+    const importedPublicKey = await crypto.subtle.importKey("spki", publicKeySpki, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+    github.maybeAppPublicKey = Option.some(importedPublicKey);
+    github.installations = [
+      {
+        id: 9001,
+        owner: "acme",
+        ownerType: "Organization",
+        permissions: {
+          actions: "write",
+          administration: "write",
+          checks: "read",
+          contents: "write",
+          issues: "write",
+          members: "read",
+          metadata: "read",
+          pages: "write",
+          pull_requests: "write",
+        },
+        maybeSuspendedAt: Option.none(),
+      },
+    ];
+    github.installationAppMeta.set(9001, { appId: "777001", appSlug: "acme-bot" });
+
+    const perConnectionSecret = "whsec_sealed_per_connection_9001";
+    const customConnected = connected(
+      await run("connection:connect", {
+        organization: "org",
+        reach: ["acme"],
+        method: GITHUB_CUSTOM_APP_OPTION_ID,
+        requested: EVERY_RESOURCE_TYPE,
+        blob: JSON.stringify({
+          appId: "777001",
+          installationId: "9001",
+          privateKey: privateKeyPem,
+          webhookSecret: perConnectionSecret,
+        }),
+      }),
+    );
+
+    const body = pullRequestWebhookBody("opened");
+
+    // Matches by installation.id (9001) without passing connectionId or secret and with NO GITHUB_WEBHOOK_SECRET env var!
+    const byInstallation = await run("events:receive", {
+      organization: "org",
+      headers: {
+        "x-hub-signature-256": signWebhook(body, perConnectionSecret),
+        "x-github-event": "pull_request",
+        "x-github-delivery": "delivery-sealed-inst-1",
+      },
+      body,
+    });
+    expect(byInstallation).toMatchObject({
+      status: "received",
+      events: [expect.objectContaining({ eventId: "delivery-sealed-inst-1", eventType: "pull_request.opened", instance: "acme/site" })],
+    });
+
+    // Also matches explicitly by connectionId!
+    const byConnId = await run("events:receive", {
+      organization: "org",
+      connectionId: customConnected.connection,
+      headers: {
+        "x-hub-signature-256": signWebhook(body, perConnectionSecret),
+        "x-github-event": "pull_request",
+        "x-github-delivery": "delivery-sealed-conn-2",
+      },
+      body,
+    });
+    expect(byConnId).toMatchObject({
+      status: "received",
+      events: [expect.objectContaining({ eventId: "delivery-sealed-conn-2", eventType: "pull_request.opened" })],
+    });
+
+    // Wrong signature is refused without leaking the sealed webhook secret!
+    const badReply = await run("events:receive", {
+      organization: "org",
+      headers: {
+        "x-hub-signature-256": signWebhook(body, "wrong-secret"),
+        "x-github-event": "pull_request",
+        "x-github-delivery": "delivery-sealed-bad-3",
+      },
+      body,
+    });
+    expect(badReply).toEqual({ status: "refused", reason: "Invalid GitHub webhook signature." });
+    expect(JSON.stringify(badReply)).not.toContain(perConnectionSecret);
   });
 });

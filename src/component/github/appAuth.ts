@@ -127,6 +127,46 @@ const importPkcs8Key = (pkcs8: Uint8Array<ArrayBuffer>): Effect.Effect<CryptoKey
     catch: () => gitHubFailure("GITHUB_APP_PRIVATE_KEY is not a usable RSA private key."),
   });
 
+const wrapPem = (label: string, derBytes: Uint8Array): string => {
+  const b64 = Base64.encode(derBytes);
+  const lines: Array<string> = [];
+  for (let offset = 0; offset < b64.length; offset += 64) {
+    lines.push(b64.slice(offset, offset + 64));
+  }
+  return `-----BEGIN ${label}-----\n${lines.join("\n")}\n-----END ${label}-----`;
+};
+
+/**
+ * Normalizes and validates a GitHub App RSA private key (PKCS#8 PEM, PKCS#1 PEM, `\n`-escaped single-line PEM, or
+ * base64-encoded PEM/DER) via Web Crypto RS256 `importKey`, returning canonical PEM text suitable for sealed storage.
+ */
+export const normalizeGitHubAppPrivateKeyPem = (raw: string): Effect.Effect<string, GitHubFailure> =>
+  Effect.gen(function* () {
+    const maybeParsed = parsePemOrBase64Key(raw);
+    if (Option.isNone(maybeParsed)) {
+      return yield* gitHubFailure("GitHub App private key is not a valid PEM or base64-encoded RSA private key.");
+    }
+    const parsed = maybeParsed.value;
+    if (parsed.format === "pkcs8") {
+      yield* importPkcs8Key(parsed.bytes);
+      return wrapPem("PRIVATE KEY", parsed.bytes);
+    }
+    if (parsed.format === "pkcs1") {
+      yield* importPkcs8Key(wrapPkcs1InPkcs8(parsed.bytes));
+      return wrapPem("RSA PRIVATE KEY", parsed.bytes);
+    }
+    return yield* pipe(
+      importPkcs8Key(parsed.bytes),
+      Effect.map(() => wrapPem("PRIVATE KEY", parsed.bytes)),
+      Effect.catch(() =>
+        pipe(
+          importPkcs8Key(wrapPkcs1InPkcs8(parsed.bytes)),
+          Effect.map(() => wrapPem("RSA PRIVATE KEY", parsed.bytes)),
+        ),
+      ),
+    );
+  });
+
 /** Imports a GitHub App RSA private key (PKCS#8 PEM, PKCS#1 PEM, or single-line base64 PEM/DER) via Web Crypto. */
 export const importGitHubAppPrivateKey = (raw: string): Effect.Effect<CryptoKey, GitHubFailure> =>
   Effect.gen(function* () {

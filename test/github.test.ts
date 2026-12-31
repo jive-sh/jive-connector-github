@@ -13,7 +13,7 @@ const token = { accessToken: "good-token", maybeRefreshToken: Option.none() };
 const maybeImmutableIds = Option.none();
 const BROUGHT = JSON.stringify({ code: CODE, codeVerifier: VERIFIER, redirectUri: REDIRECT });
 const ORGANIZATIONS_ONLY = [{ provider: "git-host", resourceType: "organization" }];
-const exchange = (blob: string, requested = EVERY_RESOURCE_TYPE) => system.exchange({ blob, requested });
+const exchange = (blob: string, requested = EVERY_RESOURCE_TYPE) => system.exchange({ blob, requested, maybeMethod: Option.none() });
 /** A sealed credential's text, read as organizations hold it. */
 const storedIn = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Struct({ accessToken: Schema.String, refreshToken: Schema.String, scopes: Schema.Array(Schema.String) })),

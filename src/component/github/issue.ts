@@ -104,7 +104,8 @@ export function* issueCredential({
   if (!isGitHubAppToken(token)) {
     return refused(NO_NARROWER_CREDENTIAL);
   }
-  if (Option.isNone(maybeAppConfig)) {
+  const maybeSigningKey = Option.orElse(token.maybePrivateKeyPem, () => Option.map(maybeAppConfig, ({ privateKey }) => privateKey));
+  if (Option.isNone(maybeSigningKey)) {
     return { status: "unavailable", reason: APP_NOT_CONFIGURED_FOR_ISSUE };
   }
 
@@ -140,9 +141,8 @@ export function* issueCredential({
     return refused(`GitHub does not issue job credentials for "${grant.permission}" on "${grant.resourceType}".`);
   }
 
-  const appConfig = maybeAppConfig.value;
-  const appId = token.appId.trim().length > 0 ? token.appId.trim() : appConfig.appId;
-  const appJwt = yield* signGitHubAppJwt({ appId, privateKey: appConfig.privateKey, nowMs: Date.now() });
+  const appId = token.appId.trim().length > 0 ? token.appId.trim() : Option.match(maybeAppConfig, { onNone: () => "", onSome: (config) => config.appId });
+  const appJwt = yield* signGitHubAppJwt({ appId, privateKey: maybeSigningKey.value, nowMs: Date.now() });
   const minted = yield* createInstallationAccessToken({
     installationId: token.installationId,
     appJwt,

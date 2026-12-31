@@ -62,9 +62,12 @@ describe("the GitHub sign-in page", () => {
             id: "custom-app",
             label: "Custom GitHub App",
             declaration: {
+              instructions: expect.stringContaining("{{webhookUrl}}"),
               inputs: [
-                { name: "appId", input: { _tag: "FreeText" } },
-                { name: "installationId", input: { _tag: "FreeText" } },
+                { name: "appId", input: { _tag: "FreeText" }, label: "GitHub App ID" },
+                { name: "installationId", input: { _tag: "FreeText" }, label: "Installation ID" },
+                { name: "privateKey", input: { _tag: "FreeText" }, label: "Private key (.pem)", secret: true, file: true, multiline: true },
+                { name: "webhookSecret", input: { _tag: "FreeText" }, label: "Webhook secret", optional: true, secret: true },
               ],
               steps: [{ kind: "done" }],
             },

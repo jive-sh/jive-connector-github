@@ -79,7 +79,7 @@ const unused = () => {
 };
 
 describe("the sealed credential", () => {
-  const exchange = () => system.exchange({ blob: '{"code":"c","codeVerifier":"v","redirectUri":"r"}', requested: EVERYTHING });
+  const exchange = () => system.exchange({ blob: '{"code":"c","codeVerifier":"v","redirectUri":"r"}', requested: EVERYTHING, maybeMethod: Option.none() });
 
   test.each([
     {

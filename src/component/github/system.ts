@@ -46,11 +46,19 @@ export const gitHubSystem = (addresses: () => GitHubAddresses, maybeAppConfig: (
     refusals: signIn.deviceRefusals,
     setupSteps: [organizationSshKeySetupStep((step) => ofConnection(run(step)))],
     startDevice: (input: { readonly scopes: ReadonlyArray<string> }) => run(() => signIn.startDevice(input)),
-    exchange: ({ blob, requested }: { readonly blob: string; readonly requested: ReadonlyArray<RequestedResource> }) =>
+    exchange: ({
+      blob,
+      requested,
+      maybeMethod,
+    }: {
+      readonly blob: string;
+      readonly requested: ReadonlyArray<RequestedResource>;
+      readonly maybeMethod: Option.Option<string>;
+    }) =>
       run(function* () {
         const asked = credentialFor({ requested });
         if (asked.status === "refused") return yield* gitHubFailure(asked.reason);
-        return yield* signIn.exchange({ blob, scopes: asked.scopes, requested, maybeAppConfig: maybeAppConfig() });
+        return yield* signIn.exchange({ blob, scopes: asked.scopes, requested, maybeAppConfig: maybeAppConfig(), maybeMethod });
       }),
     refresh: (input: { readonly blob: string }) => ofConnection(run(() => signIn.refresh({ blob: input.blob, maybeAppConfig: maybeAppConfig() }))),
     end: (input: { readonly token: GitHubToken }) => run(() => signIn.endToken(input.token)),

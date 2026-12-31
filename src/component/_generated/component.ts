@@ -252,10 +252,17 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           description: string;
           id: string;
           inputs: Array<{
+            description?: string;
+            file?: boolean;
             input:
               { _tag: "FreeText" } | { _tag: "Choice"; options: Array<string> };
+            label?: string;
+            multiline?: boolean;
             name: string;
+            optional?: boolean;
+            secret?: boolean;
           }>;
+          instructions?: string;
           label: string;
           steps: Array<{ kind: "device-code" | "oauth-pkce" | "done" }>;
         }>,

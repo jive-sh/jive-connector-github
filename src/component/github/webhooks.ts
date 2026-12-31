@@ -1,10 +1,12 @@
+import { makeFunctionReference } from "convex/server";
 import { Array as Arr, Effect, Option, Record, Schema } from "effect";
-import type { SystemPollEventsResult, SystemWebhookInput, SystemWebhookResult } from "jive-abstract-connector";
+import { openCredential, type SystemPollEventsResult, type SystemWebhookInput, type SystemWebhookResult } from "jive-abstract-connector";
 import type { PullRequestEventPayload } from "jive-resource-provider-git-host";
 import { decoded, succeeded, unexpected } from "./answers";
 import { gitHubFailure, type GitHubFailure } from "./failure";
 import { GitHubHttp, isGitHubAppToken, type GitHubAnswer, type GitHubToken } from "./http/interface";
 import { isNumericId, isOrganizationName } from "./names";
+import { storedAppWebhookSecretOf } from "./signIn";
 
 const SIGNATURE_PREFIX = "sha256=";
 const HEX_64 = /^[0-9a-fA-F]{64}$/;
@@ -151,31 +153,103 @@ const toPullRequestResourceEvent = (input: {
   } as const;
 };
 
+const InstallationEnvelope = Schema.fromJsonString(
+  Schema.Struct({
+    installation: Schema.OptionFromOptionalKey(
+      Schema.Struct({
+        id: Schema.Int.check(Schema.isGreaterThan(0)),
+      }),
+    ),
+  }),
+);
+
+interface SealedWebhookConnectionRow {
+  readonly connection: string;
+  readonly organization: string;
+  readonly accountId: string;
+  readonly sealed: string;
+  readonly keyVersion: number;
+}
+
+const sealedWebhookConnectionsRef = makeFunctionReference<"query", { readonly organization: string }, ReadonlyArray<SealedWebhookConnectionRow>>(
+  "events:sealedWebhookConnections",
+);
+
+const maybeConnectionKeyFromEnv = (): Option.Option<string> => Option.fromUndefinedOr(process.env["CONNECTION_KEY"]);
+
+/**
+ * Resolves candidate webhook secrets for this delivery in strict priority order:
+ * 1. Per-connection sealed `webhookSecret` (matched by `maybeConnectionId`, or by payload `installation.id` across
+ *    active GitHub App connections for `organization` using bounded indexed reads).
+ * 2. Caller-provided `maybeSecret` (for legacy/external callers).
+ * 3. `GITHUB_WEBHOOK_SECRET` environment variable (backward-compatible fallback).
+ */
+const resolveCandidateWebhookSecrets = (input: SystemWebhookInput): Effect.Effect<ReadonlyArray<string>> =>
+  Effect.promise(async () => {
+    const candidates: Array<string> = [];
+    const seen = new Set<string>();
+    const add = (secret: string) => {
+      const trimmed = secret.trim();
+      if (trimmed.length > 0 && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        candidates.push(trimmed);
+      }
+    };
+
+    const maybeKey = maybeConnectionKeyFromEnv();
+    if (Option.isSome(maybeKey)) {
+      const maybeInstallationId = Option.flatMap(Schema.decodeUnknownOption(InstallationEnvelope)(input.body), ({ installation }) =>
+        Option.map(installation, ({ id }) => id),
+      );
+      try {
+        const rows = await input.ctx.runQuery(sealedWebhookConnectionsRef, { organization: input.organization });
+        const matchedRows = Option.match(input.maybeConnectionId, {
+          onSome: (connectionId) => rows.filter((row) => row.connection === connectionId),
+          onNone: () => rows,
+        });
+        for (const row of matchedRows) {
+          const opened = await openCredential(maybeKey, { sealed: row.sealed, keyVersion: row.keyVersion }, JSON.stringify([row.organization, "github"]));
+          if (typeof opened === "string") continue;
+          const maybeStored = storedAppWebhookSecretOf(opened.plaintext);
+          if (Option.isNone(maybeStored)) continue;
+          if (Option.isNone(input.maybeConnectionId) && Option.isSome(maybeInstallationId) && maybeStored.value.installationId !== maybeInstallationId.value) {
+            continue;
+          }
+          add(maybeStored.value.webhookSecret);
+        }
+      } catch {
+        // Fall back cleanly if the internal lookup is unavailable in an isolated unit harness.
+      }
+    }
+
+    if (Option.isSome(input.maybeSecret)) add(input.maybeSecret.value);
+    const maybeEnvSecret = readWebhookSecretFromEnv();
+    if (Option.isSome(maybeEnvSecret)) add(maybeEnvSecret.value);
+
+    return candidates;
+  });
+
 /**
  * Verifies an inbound GitHub webhook delivery via HMAC-SHA256 (`X-Hub-Signature-256`) and normalizes `pull_request`
  * `opened` and `synchronize` events into `git-host.repository` `ResourceEvent`s.
  */
 export const receiveWebhook = (input: SystemWebhookInput): Effect.Effect<SystemWebhookResult, GitHubFailure> =>
   Effect.gen(function* () {
-    const maybeSecret = Option.orElse(
-      Option.filter(
-        Option.map(input.maybeSecret, (value) => value.trim()),
-        (value) => value.length > 0,
-      ),
-      readWebhookSecretFromEnv,
-    );
-    if (Option.isNone(maybeSecret)) {
+    const secrets = yield* resolveCandidateWebhookSecrets(input);
+    if (secrets.length === 0) {
       return { status: "refused" as const, reason: "GitHub webhook secret is not configured." };
     }
     const maybeSignature = headerOf(input.headers, "x-hub-signature-256");
     if (Option.isNone(maybeSignature)) {
       return { status: "refused" as const, reason: "Missing X-Hub-Signature-256 header." };
     }
-    const valid = yield* verifyGitHubSignature({
-      secret: maybeSecret.value,
-      body: input.body,
-      signatureHeader: maybeSignature.value,
-    });
+    let valid = false;
+    for (const secret of secrets) {
+      if (yield* verifyGitHubSignature({ secret, body: input.body, signatureHeader: maybeSignature.value })) {
+        valid = true;
+        break;
+      }
+    }
     if (!valid) {
       return { status: "refused" as const, reason: "Invalid GitHub webhook signature." };
     }

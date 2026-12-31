@@ -244,6 +244,8 @@ describe("GitHub App fine-grained permissions and legacy blob compatibility", ()
       appId: GITHUB_APP_DEFAULT_ID,
       owner: "acme",
       ownerType: "Organization",
+      maybePrivateKeyPem: Option.none(),
+      maybeWebhookSecret: Option.none(),
     });
     expect(scopesOf(app)).toEqual([]);
   });
@@ -292,9 +294,37 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
         id: GITHUB_CUSTOM_APP_OPTION_ID,
         label: "Custom GitHub App",
         description: "Connect your organization's own GitHub App (private key and webhook secret stay sealed in your organization's Convex server).",
+        instructions: expect.stringContaining("{{webhookUrl}}"),
         inputs: [
-          { name: "appId", input: { _tag: "FreeText" } },
-          { name: "installationId", input: { _tag: "FreeText" } },
+          {
+            name: "appId",
+            input: { _tag: "FreeText" },
+            label: "GitHub App ID",
+            description: expect.any(String),
+          },
+          {
+            name: "installationId",
+            input: { _tag: "FreeText" },
+            label: "Installation ID",
+            description: expect.any(String),
+          },
+          {
+            name: "privateKey",
+            input: { _tag: "FreeText" },
+            label: "Private key (.pem)",
+            description: expect.any(String),
+            secret: true,
+            file: true,
+            multiline: true,
+          },
+          {
+            name: "webhookSecret",
+            input: { _tag: "FreeText" },
+            label: "Webhook secret",
+            description: expect.any(String),
+            optional: true,
+            secret: true,
+          },
         ],
         steps: [{ kind: "done" }],
       },
@@ -935,6 +965,91 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
     ).toEqual({ status: "refused", reason: NO_NARROWER_CREDENTIAL });
     expect(github.seen).toEqual([]);
   });
+
+  test("custom-app seals per-connection privateKey (.pem, escaped, base64) and webhookSecret, signs JWTs, refreshes, and issues job tokens with NO GITHUB_APP_PRIVATE_KEY env var", async () => {
+    delete process.env["GITHUB_APP_PRIVATE_KEY"];
+    delete process.env["GITHUB_APP_ID"];
+
+    github.installations = [
+      {
+        id: 8801,
+        owner: "acme",
+        ownerType: "Organization",
+        permissions: FULL_APP_PERMISSIONS,
+        maybeSuspendedAt: Option.none(),
+      },
+    ];
+    github.installationAppMeta.set(8801, { appId: "998877", appSlug: "acme-ci-bot" });
+    const repo = github.add({ owner: "acme", name: "site" });
+
+    for (const keyVariant of [pkcs8Pem, pkcs1Pem, pkcs1Pem.replaceAll("\n", "\\n"), base64Pem]) {
+      const answer = await run("connection:connect", {
+        organization: "org",
+        reach: ["acme"],
+        method: GITHUB_CUSTOM_APP_OPTION_ID,
+        requested: EVERY_RESOURCE_TYPE,
+        blob: JSON.stringify({
+          appId: "998877",
+          installationId: "8801",
+          privateKey: keyVariant,
+          webhookSecret: "whsec_custom_sealed_123",
+        }),
+      });
+      expect(answer).toMatchObject({
+        status: "connected",
+        account: { id: "custom-app:998877:8801", name: "acme-ci-bot[bot] (acme)" },
+      });
+    }
+
+    const latest = Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("connected"), connection: Schema.String }))(
+      await run("connection:connect", {
+        organization: "org",
+        reach: ["acme"],
+        method: GITHUB_CUSTOM_APP_OPTION_ID,
+        requested: EVERY_RESOURCE_TYPE,
+        blob: JSON.stringify({
+          appId: "998877",
+          installationId: "8801",
+          privateKey: pkcs1Pem,
+          webhookSecret: "whsec_custom_sealed_123",
+        }),
+      }),
+    );
+
+    const badKey = "NOT_A_VALID_PRIVATE_KEY_SECRET_XYZ";
+    const refusedBadKey = await run("connection:connect", {
+      organization: "org",
+      reach: ["acme"],
+      method: GITHUB_CUSTOM_APP_OPTION_ID,
+      requested: EVERY_RESOURCE_TYPE,
+      blob: JSON.stringify({
+        appId: "998877",
+        installationId: "8801",
+        privateKey: badKey,
+      }),
+    });
+    expect(refusedBadKey).toMatchObject({ status: "refused" });
+    expect(JSON.stringify(refusedBadKey)).not.toContain(badKey);
+
+    await mutate("connection:allow", {
+      connection: latest.connection,
+      organization: "org",
+      holder: "worker",
+      grants: [{ resourceType: "repository", instance: "acme/site", permission: "read" }],
+    });
+    const issued = await run("connection:issue", {
+      connection: latest.connection,
+      caller: { organization: "org", holder: "worker" },
+      grant: { resourceType: "repository", instance: "acme/site", permission: "read" },
+      job: {
+        repository: { id: String(repo.id), owner: "acme", name: "site" },
+        step: "build",
+        environment: "latest",
+        idToken: JSON.parse("null"),
+      },
+    });
+    expect(issued).toMatchObject({ status: "issued", variables: { GITHUB_TOKEN: expect.stringMatching(/^ghs_/) } });
+  });
 });
 
 describe("gitHubSystem.issue for jive-app scoped installation tokens", () => {
@@ -950,6 +1065,8 @@ describe("gitHubSystem.issue for jive-app scoped installation tokens", () => {
     appId: GITHUB_APP_DEFAULT_ID,
     owner: "acme",
     ownerType: "Organization",
+    maybePrivateKeyPem: Option.none(),
+    maybeWebhookSecret: Option.none(),
   };
   const oauthToken = { accessToken: "gho_personal-token", maybeRefreshToken: Option.none() };
 

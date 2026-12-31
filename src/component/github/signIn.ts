@@ -2,7 +2,7 @@ import { Data, Effect, Option, Schema, pipe } from "effect";
 import { GITHUB_APP_OPTION_ID, GITHUB_CUSTOM_APP_OPTION_ID, INDIVIDUAL_ACCOUNT_OPTION_ID } from "../../identity";
 import { EXPIRING_TOKEN_SCOPE } from "../../oauth-app";
 import { decoded, succeeded, unexpected } from "./answers";
-import { GITHUB_APP_BOT_LOGIN, signGitHubAppJwt, type GitHubAppConfig } from "./appAuth";
+import { GITHUB_APP_BOT_LOGIN, normalizeGitHubAppPrivateKeyPem, signGitHubAppJwt, type GitHubAppConfig } from "./appAuth";
 import {
   githubAppResourceTypesCoveredBy,
   missingGitHubAppPermissions,
@@ -36,6 +36,13 @@ export interface Credential {
   readonly refreshable: boolean;
 }
 
+const CustomAppBlobFields = {
+  appId: Schema.String,
+  installationId: Schema.Union([Schema.Int.check(Schema.isGreaterThan(0)), Schema.String]),
+  privateKey: Schema.OptionFromOptionalKey(Schema.String),
+  webhookSecret: Schema.OptionFromOptionalKey(Schema.String),
+};
+
 const ConnectBlob = Schema.fromJsonString(
   Schema.Union([
     Schema.Struct({ code: Schema.String, codeVerifier: Schema.String, redirectUri: Schema.String }),
@@ -43,9 +50,9 @@ const ConnectBlob = Schema.fromJsonString(
     Schema.Struct({ kind: Schema.Literal("github-app"), owner: Schema.String }),
     Schema.Struct({
       kind: Schema.Literal("custom-app"),
-      appId: Schema.String,
-      installationId: Schema.Union([Schema.Int.check(Schema.isGreaterThan(0)), Schema.String]),
+      ...CustomAppBlobFields,
     }),
+    Schema.Struct(CustomAppBlobFields),
   ]),
 );
 
@@ -66,6 +73,7 @@ export const deviceRefusals = {
     "The GitHub App installation is missing required permissions for the selected resources. Update the app's permissions on GitHub and try again.",
   appNotConfigured: "GitHub App is not configured on this server (GITHUB_APP_PRIVATE_KEY is missing or invalid).",
   invalidCustomApp: "Custom GitHub App requires a numeric appId and a positive numeric installationId.",
+  invalidPrivateKey: "Custom GitHub App private key is not a valid PEM or base64-encoded RSA private key.",
 };
 
 const deviceErrors = new Map<string, keyof typeof deviceRefusals>([
@@ -146,6 +154,8 @@ const StoredGitHubAppToken = Schema.fromJsonString(
     owner: Schema.String,
     ownerType: Schema.Literals(["Organization", "User"]),
     permissions: Schema.Record(Schema.String, Schema.String),
+    privateKeyPem: Schema.OptionFromOptionalKey(Schema.String),
+    webhookSecret: Schema.OptionFromOptionalKey(Schema.String),
   }),
 );
 
@@ -201,12 +211,34 @@ export const scopesOf = (blob: string): ReadonlyArray<string> => {
   );
 };
 
+/** Extracts the sealed installation ID and webhook secret from an opened GitHub App credential blob, if present. */
+export const storedAppWebhookSecretOf = (blob: string): Option.Option<{ readonly installationId: number; readonly webhookSecret: string }> =>
+  Option.flatMap(storedAppTokenOf(blob), (stored) =>
+    Option.map(
+      Option.filter(
+        Option.map(stored.webhookSecret, (value) => value.trim()),
+        (value) => value.length > 0,
+      ),
+      (webhookSecret) => ({ installationId: stored.installationId, webhookSecret }),
+    ),
+  );
+
 /** The token GitHub's own calls carry, out of a sealed blob. A blob this connector didn't write holds none. */
 export const tokenOf = (blob: string): GitHubToken => {
   const maybeApp = storedAppTokenOf(blob);
   if (Option.isSome(maybeApp)) {
-    const { accessToken, installationId, appId, owner, ownerType } = maybeApp.value;
-    return { kind: "github-app", accessToken, maybeRefreshToken: Option.none(), installationId, appId, owner, ownerType };
+    const { accessToken, installationId, appId, owner, ownerType, privateKeyPem, webhookSecret } = maybeApp.value;
+    return {
+      kind: "github-app",
+      accessToken,
+      maybeRefreshToken: Option.none(),
+      installationId,
+      appId,
+      owner,
+      ownerType,
+      maybePrivateKeyPem: privateKeyPem,
+      maybeWebhookSecret: webhookSecret,
+    };
   }
   return pipe(
     storedOAuthTokenOf(blob),
@@ -218,8 +250,11 @@ export const tokenOf = (blob: string): GitHubToken => {
 };
 
 /** Every secret in the token. Never an empty text, which every answer would hold. */
-export const secretsOf = ({ accessToken, maybeRefreshToken }: GitHubToken): ReadonlyArray<string> =>
-  [accessToken, ...Option.toArray(maybeRefreshToken)].filter((secret) => secret !== "");
+export const secretsOf = (token: GitHubToken): ReadonlyArray<string> => {
+  const base = [token.accessToken, ...Option.toArray(token.maybeRefreshToken)];
+  const appSecrets = isGitHubAppToken(token) ? [...Option.toArray(token.maybePrivateKeyPem), ...Option.toArray(token.maybeWebhookSecret)] : [];
+  return [...base, ...appSecrets].filter((secret) => secret !== "");
+};
 
 /** Ends this one token at GitHub. One already ended is fine. */
 export function* endToken(token: GitHubToken): Effect.fn.Return<void, GitHubFailure, GitHubHttp> {
@@ -346,6 +381,8 @@ function* mintInstallationToken({
   owner,
   ownerType,
   fallbackPermissions,
+  maybePrivateKeyPem,
+  maybeWebhookSecret,
   appJwt,
   doing,
 }: {
@@ -354,6 +391,8 @@ function* mintInstallationToken({
   readonly owner: string;
   readonly ownerType: "Organization" | "User";
   readonly fallbackPermissions: Readonly<Record<string, string>>;
+  readonly maybePrivateKeyPem: Option.Option<string>;
+  readonly maybeWebhookSecret: Option.Option<string>;
   readonly appJwt: string;
   readonly doing: string;
 }): Effect.fn.Return<{ readonly credential: Credential; readonly permissions: Readonly<Record<string, string>> }, GitHubFailure, GitHubHttp> {
@@ -376,6 +415,8 @@ function* mintInstallationToken({
         owner,
         ownerType,
         permissions,
+        privateKeyPem: maybePrivateKeyPem,
+        webhookSecret: maybeWebhookSecret,
       }),
       maybeExpiresAt: Option.some(minted.expiresAtMs),
       refreshable: true,
@@ -427,6 +468,8 @@ function* exchangeGitHubApp({
     owner: installation.account.login,
     ownerType: installation.account.type,
     fallbackPermissions: installation.permissions,
+    maybePrivateKeyPem: Option.none(),
+    maybeWebhookSecret: Option.none(),
     appJwt,
     doing,
   });
@@ -440,11 +483,15 @@ function* exchangeGitHubApp({
 function* exchangeCustomGitHubApp({
   appId,
   installationId,
+  maybePrivateKey,
+  maybeWebhookSecret,
   requested,
   maybeAppConfig,
 }: {
   readonly appId: string;
   readonly installationId: number | string;
+  readonly maybePrivateKey: Option.Option<string>;
+  readonly maybeWebhookSecret: Option.Option<string>;
   readonly requested: ReadonlyArray<RequestedResource>;
   readonly maybeAppConfig: Option.Option<GitHubAppConfig>;
 }): Effect.fn.Return<
@@ -466,11 +513,30 @@ function* exchangeCustomGitHubApp({
   if (!Number.isSafeInteger(parsedInstallationId) || parsedInstallationId <= 0) {
     return yield* refusalWithCode("invalidCustomApp");
   }
-  if (Option.isNone(maybeAppConfig)) return yield* refusalWithCode("appNotConfigured");
-  const appConfig = maybeAppConfig.value;
+  const maybeProvidedKey = Option.filter(
+    Option.map(maybePrivateKey, (value) => value.trim()),
+    (value) => value.length > 0,
+  );
+  let maybeSealedPrivateKeyPem = Option.none<string>();
+  let signingKey: string;
+  if (Option.isSome(maybeProvidedKey)) {
+    const normalizedPem = yield* pipe(
+      normalizeGitHubAppPrivateKeyPem(maybeProvidedKey.value),
+      Effect.mapError(() => refusalWithCode("invalidPrivateKey")),
+    );
+    maybeSealedPrivateKeyPem = Option.some(normalizedPem);
+    signingKey = normalizedPem;
+  } else {
+    if (Option.isNone(maybeAppConfig)) return yield* refusalWithCode("appNotConfigured");
+    signingKey = maybeAppConfig.value.privateKey;
+  }
+  const maybeNormalizedWebhookSecret = Option.filter(
+    Option.map(maybeWebhookSecret, (value) => value.trim()),
+    (value) => value.length > 0,
+  );
   const appJwt = yield* pipe(
-    signGitHubAppJwt({ appId: normalizedAppId, privateKey: appConfig.privateKey, nowMs: Date.now() }),
-    Effect.mapError(() => refusalWithCode("appNotConfigured")),
+    signGitHubAppJwt({ appId: normalizedAppId, privateKey: signingKey, nowMs: Date.now() }),
+    Effect.mapError(() => refusalWithCode(Option.isSome(maybeSealedPrivateKeyPem) ? "invalidPrivateKey" : "appNotConfigured")),
   );
   const http = yield* GitHubHttp;
   const answer = yield* http.appRead({ appJwt, path: ["app", "installations", normalizedInstallationId] });
@@ -486,6 +552,8 @@ function* exchangeCustomGitHubApp({
     owner: installation.account.login,
     ownerType: installation.account.type,
     fallbackPermissions: installation.permissions,
+    maybePrivateKeyPem: maybeSealedPrivateKeyPem,
+    maybeWebhookSecret: maybeNormalizedWebhookSecret,
     appJwt,
     doing,
   });
@@ -505,11 +573,13 @@ export function* exchange({
   scopes,
   requested,
   maybeAppConfig,
+  maybeMethod,
 }: {
   readonly blob: string;
   readonly scopes: ReadonlyArray<string>;
   readonly requested: ReadonlyArray<RequestedResource>;
   readonly maybeAppConfig: Option.Option<GitHubAppConfig>;
+  readonly maybeMethod: Option.Option<string>;
 }): Effect.fn.Return<
   {
     readonly credential: Credential;
@@ -523,10 +593,20 @@ export function* exchange({
   const maybeBrought = Schema.decodeUnknownOption(ConnectBlob)(blob);
   if (Option.isNone(maybeBrought)) return yield* gitHubFailure(`${doing}: what the connect code brought isn't a GitHub sign-in`);
   const brought = maybeBrought.value;
-  if ("kind" in brought) {
-    if (brought.kind === "custom-app") {
-      return yield* exchangeCustomGitHubApp({ appId: brought.appId, installationId: brought.installationId, requested, maybeAppConfig });
+  if ("appId" in brought && "installationId" in brought) {
+    if ("kind" in brought || Option.isNone(maybeMethod) || Option.contains(maybeMethod, GITHUB_CUSTOM_APP_OPTION_ID)) {
+      return yield* exchangeCustomGitHubApp({
+        appId: brought.appId,
+        installationId: brought.installationId,
+        maybePrivateKey: brought.privateKey,
+        maybeWebhookSecret: brought.webhookSecret,
+        requested,
+        maybeAppConfig,
+      });
     }
+    return yield* gitHubFailure(`${doing}: custom-app credentials require the custom-app connection option`);
+  }
+  if ("kind" in brought) {
     return yield* exchangeGitHubApp({ owner: brought.owner, requested, maybeAppConfig });
   }
   const request =
@@ -562,12 +642,12 @@ export function* refresh({
   const maybeApp = storedAppTokenOf(blob);
   if (Option.isSome(maybeApp)) {
     const stored = maybeApp.value;
-    if (Option.isNone(maybeAppConfig)) return yield* refusalWithCode("appNotConfigured");
-    const appConfig = maybeAppConfig.value;
-    const appId = stored.appId.trim().length > 0 ? stored.appId.trim() : appConfig.appId;
+    const maybeSigningKey = Option.orElse(stored.privateKeyPem, () => Option.map(maybeAppConfig, ({ privateKey }) => privateKey));
+    if (Option.isNone(maybeSigningKey)) return yield* refusalWithCode("appNotConfigured");
+    const appId = stored.appId.trim().length > 0 ? stored.appId.trim() : Option.match(maybeAppConfig, { onNone: () => "", onSome: (config) => config.appId });
     const appJwt = yield* pipe(
-      signGitHubAppJwt({ appId, privateKey: appConfig.privateKey, nowMs: Date.now() }),
-      Effect.mapError(() => refusalWithCode("appNotConfigured")),
+      signGitHubAppJwt({ appId, privateKey: maybeSigningKey.value, nowMs: Date.now() }),
+      Effect.mapError(() => refusalWithCode(Option.isSome(stored.privateKeyPem) ? "invalidPrivateKey" : "appNotConfigured")),
     );
     const { credential } = yield* mintInstallationToken({
       installationId: stored.installationId,
@@ -575,6 +655,8 @@ export function* refresh({
       owner: stored.owner,
       ownerType: stored.ownerType,
       fallbackPermissions: stored.permissions,
+      maybePrivateKeyPem: stored.privateKeyPem,
+      maybeWebhookSecret: stored.webhookSecret,
       appJwt,
       doing,
     });

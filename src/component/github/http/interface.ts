@@ -15,6 +15,8 @@ export interface GitHubAppInstallationToken {
   readonly appId: string;
   readonly owner: string;
   readonly ownerType: "Organization" | "User";
+  readonly maybePrivateKeyPem: Option.Option<string>;
+  readonly maybeWebhookSecret: Option.Option<string>;
 }
 
 export type GitHubToken = GitHubOAuthToken | GitHubAppInstallationToken;
