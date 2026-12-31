@@ -480,6 +480,34 @@ describe("a site", () => {
     expect(sent("PUT")).toEqual(['{"build_type":"legacy","source":{"branch":"gh-pages","path":"/"}}']);
   });
 
+  test("turns on https_enforced only when GitHub reports it false and the certificate exists, preserving cname", async () => {
+    const repository = { provider: "git-host" as const, resourceType: "repository" as const, id: "acme/site", system: "github" };
+    // Pending or null certificate on a custom domain sends no PUT.
+    for (const cert of ["", ',"https_certificate":null', ',"https_certificate":{"state":"authorization_pending"}']) {
+      asked = [];
+      answer = ({ method, path }) =>
+        method === "PUT" ? NO_CONTENT : path.endsWith("/pages") ? site(`${SERVED},"cname":"docs.example","https_enforced":false${cert}`) : ok(head);
+      expect(await outcome(system.resources.site.setup({ ...holding("job"), repository }))).toMatchObject({ status: "ready" });
+      expect(sent("PUT")).toEqual([]);
+    }
+    // Approved certificate on a custom domain preserves cname while turning on https_enforced.
+    asked = [];
+    answer = ({ method, path }) =>
+      method === "PUT"
+        ? NO_CONTENT
+        : path.endsWith("/pages")
+          ? site(`${SERVED},"cname":"docs.example","https_enforced":false,"https_certificate":{"state":"approved"}`)
+          : ok(head);
+    expect(await outcome(system.resources.site.setup({ ...holding("job"), repository }))).toMatchObject({ status: "ready" });
+    expect(sent("PUT")).toEqual(['{"cname":"docs.example","https_enforced":true}']);
+    // Default github.io domain with null https_certificate turns on https_enforced without sending cname.
+    asked = [];
+    answer = ({ method, path }) =>
+      method === "PUT" ? NO_CONTENT : path.endsWith("/pages") ? site(`${SERVED},"cname":null,"https_enforced":false,"https_certificate":null`) : ok(head);
+    expect(await outcome(system.resources.site.setup({ ...holding("job"), repository }))).toMatchObject({ status: "ready" });
+    expect(sent("PUT")).toEqual(['{"https_enforced":true}']);
+  });
+
   test("whose failed build gives no reason says how it ended", async () => {
     answer = ({ path }) => (path.endsWith("/pages/builds") ? ok('[{"status":"errored","commit":"r","error":{"message":null}}]') : site(SERVED));
     expect(await outcome(system.resources.site.publication({ ...holding("job"), revision: "r" }))).toEqual({

@@ -40,6 +40,8 @@ export interface FakePages {
   readonly build_type: "legacy" | "workflow";
   readonly source: { readonly branch: string; readonly path: string };
   readonly maybeDomain: Option.Option<string>;
+  readonly maybeHttpsEnforced: Option.Option<boolean>;
+  readonly maybeHttpsCertificateState: Option.Option<string>;
 }
 
 export interface FakePagesBuild {
@@ -182,6 +184,7 @@ const ChangedPages = Schema.Struct({
   build_type: Schema.OptionFromOptionalKey(Schema.Literals(["legacy", "workflow"])),
   source: Schema.OptionFromOptionalKey(PagesSource),
   cname: Schema.OptionFromOptionalKey(Schema.OptionFromNullOr(Schema.String)),
+  https_enforced: Schema.OptionFromOptionalKey(Schema.Boolean),
 });
 const NewRef = Schema.Struct({ ref: Schema.String, sha: Schema.String });
 const NewBlob = Schema.Struct({ content: Schema.String, encoding: Schema.Literal("base64") });
@@ -916,6 +919,8 @@ export class FakeGitHub {
         onNone: () => `https://${repository.owner}.github.io/${repository.name}/`,
         onSome: (domain) => `https://${domain}/`,
       }),
+      ...Option.match(pages.maybeHttpsEnforced, { onNone: () => ({}), onSome: (https_enforced) => ({ https_enforced }) }),
+      ...Option.match(pages.maybeHttpsCertificateState, { onNone: () => ({}), onSome: (state) => ({ https_certificate: { state } }) }),
     };
   }
 
@@ -943,7 +948,13 @@ export class FakeGitHub {
       if (source.branch === "gh-pages" && Option.isNone(repository.maybeGhPagesHead)) {
         return json({ message: "The gh-pages branch must exist before GitHub Pages can be built." }, 422);
       }
-      const made: FakePages = { build_type, source, maybeDomain: Option.none() };
+      const made: FakePages = {
+        build_type,
+        source,
+        maybeDomain: Option.none(),
+        maybeHttpsEnforced: Option.some(true),
+        maybeHttpsCertificateState: Option.none(),
+      };
       repository.maybePages = Option.some(made);
       return json(this.pagesAnswer(repository, made), 201);
     }
@@ -952,10 +963,23 @@ export class FakeGitHub {
     if (method === "GET") return json(this.pagesAnswer(repository, current));
     if (method === "PUT") {
       const changes = bodyOf(ChangedPages, body);
+      if (Option.exists(changes.source, (source) => source.branch === "gh-pages") && Option.isNone(repository.maybeGhPagesHead)) {
+        return json({ message: "The gh-pages branch must exist before GitHub Pages can be built." }, 422);
+      }
+      const maybeNextDomain = Option.getOrElse(changes.cname, () => current.maybeDomain);
+      if (
+        Option.contains(changes.https_enforced, true) &&
+        ((Option.isSome(maybeNextDomain) && !Option.contains(current.maybeHttpsCertificateState, "approved")) ||
+          Option.exists(current.maybeHttpsCertificateState, (state) => state !== "approved"))
+      ) {
+        return json({ message: "HTTPS cannot be enforced until the certificate is approved." }, 422);
+      }
       repository.maybePages = Option.some({
         build_type: Option.getOrElse(changes.build_type, () => current.build_type),
         source: Option.getOrElse(changes.source, () => current.source),
-        maybeDomain: Option.getOrElse(changes.cname, () => current.maybeDomain),
+        maybeDomain: maybeNextDomain,
+        maybeHttpsEnforced: Option.orElse(changes.https_enforced, () => current.maybeHttpsEnforced),
+        maybeHttpsCertificateState: current.maybeHttpsCertificateState,
       });
       return empty(204);
     }

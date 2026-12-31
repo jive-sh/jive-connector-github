@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Array as Arr, Effect, Option, Record, Result, Schema } from "effect";
-import type { SystemError } from "jive-abstract-connector";
+import type { SystemCtx, SystemError } from "jive-abstract-connector";
 import { siteFileLimits } from "jive-resource-provider-static-site-host";
 import { pathProblem } from "../src/component/github/pages/files";
 import { CI_JOB_REFUSED, githubPagesSites } from "../src/component/github/pages/sites";
@@ -25,17 +25,27 @@ const token = { accessToken: "gho_connection", maybeRefreshToken: Option.none() 
 const unused = () => {
   throw new Error("the site's code used Convex");
 };
+const ALLOW_ADMINISTER_JSON = '{"status":"allowed","immutableIds":null}';
+const REFUSE_ADMINISTER_JSON = '{"status":"refused","reason":"no administer grant"}';
+function administerQuery(replyJson: string, onAsk: () => void = () => {}): SystemCtx["runQuery"] {
+  return async () => {
+    onAsk();
+    return JSON.parse(replyJson);
+  };
+}
 const call = {
   token,
   maybeImmutableIds: Option.none(),
   connection: "connection",
   parts: { owner: "jive-sh", name: "docs" },
   caller: { holder: "repository:test", organization: "test" },
-  ctx: { runQuery: unused, runMutation: unused, runAction: unused },
+  ctx: { runQuery: administerQuery(REFUSE_ADMINISTER_JSON), runMutation: unused, runAction: unused },
   id,
 };
+const withAdminister = { ...call, ctx: { ...call.ctx, runQuery: administerQuery(ALLOW_ADMINISTER_JSON) } };
 /** The deploy job of jive-sh/docs, granted `publish` pinned to GitHub's repository 42. */
 const pinned = { ...call, maybeImmutableIds: Option.some(["42"]), caller: { ...call.caller, holder: "repository:42" } };
+const pinnedWithAdminister = { ...pinned, ctx: { ...call.ctx, runQuery: administerQuery(JSON.stringify({ status: "allowed", immutableIds: ["42"] })) } };
 type Call = typeof call | typeof pinned;
 
 const bytesOf = (value: string | Uint8Array): Uint8Array => (typeof value === "string" ? new TextEncoder().encode(value) : value);
@@ -662,6 +672,7 @@ describe("create", () => {
   });
   test("corrects a source that is wrong", async () => {
     github.maybePages = Option.some({
+      ...SERVED,
       maybeBuildType: Option.some("workflow"),
       maybeSource: Option.some({ branch: "main", path: "/" }),
       maybeDomain: Option.some("docs.jive.sh"),
@@ -691,6 +702,7 @@ describe("setup", () => {
 
   test("preserves an existing gh-pages branch and repairs a wrong Pages source", async () => {
     github.maybePages = Option.some({
+      ...SERVED,
       maybeBuildType: Option.some("workflow"),
       maybeSource: Option.some({ branch: "main", path: "/" }),
       maybeDomain: Option.some("docs.jive.sh"),
@@ -908,6 +920,7 @@ describe("idempotent auto-provisioning on deploy", () => {
     github.onRequest = ({ method, path }) => {
       if (method === "POST" && path.endsWith("/pages")) {
         github.maybePages = Option.some({
+          ...SERVED,
           maybeBuildType: Option.some("workflow"),
           maybeSource: Option.some({ branch: "main", path: "/" }),
           maybeDomain: Option.none(),
@@ -1032,5 +1045,286 @@ describe("idempotent auto-provisioning on deploy", () => {
     expect(writes()).toEqual([expect.objectContaining({ method: "DELETE", path: "repos/jive-sh/docs/pages" })]);
     expect(github.maybePages).toEqual(Option.none());
     expect(github.refs.has("gh-pages")).toBe(false);
+  });
+});
+
+describe("source correction and Enforce HTTPS", () => {
+  const pagesPuts = () => writes().filter(({ method, path }) => method === "PUT" && path.endsWith("/pages"));
+  const seedBlobs = (files: Files) => {
+    for (const value of Object.values(files)) {
+      const bytes = bytesOf(value);
+      github.blobs.set(gitBlobSha(bytes), bytes);
+    }
+  };
+
+  const wrongSources = [
+    {
+      name: "GitHub Actions",
+      pages: { ...SERVED, maybeBuildType: Option.some("workflow" as const), maybeSource: Option.some({ branch: "main", path: "/" }) },
+      problem: "its Pages source is GitHub Actions",
+    },
+    {
+      name: "main at /",
+      pages: { ...SERVED, maybeSource: Option.some({ branch: "main", path: "/" }) },
+      problem: "its Pages source is the branch main at /",
+    },
+    {
+      name: "gh-pages at /docs",
+      pages: { ...SERVED, maybeSource: Option.some({ branch: "gh-pages", path: "/docs" }) },
+      problem: "its Pages source is the branch gh-pages at /docs",
+    },
+  ];
+
+  for (const { name, pages, problem } of wrongSources) {
+    test(`without administer, ${name} refuses publishedFiles, stageFiles, and publish naming the missing administer grant with zero writes`, async () => {
+      github.maybePages = Option.some(pages);
+      for (const answer of [await publishedFiles(), await stage(site), await publishManifest(manifestOf(site))]) {
+        expect(answer).toEqual({
+          status: "refused",
+          reason: expect.stringContaining(problem),
+        });
+        expect(answer).toEqual({
+          status: "refused",
+          reason: expect.stringContaining('an "administer" grant on static-site-host.site "jive-sh/docs"'),
+        });
+      }
+      expect(writes()).toEqual([]);
+    });
+
+    test(`with administer, ${name} is corrected to gh-pages at / while preserving any custom domain`, async () => {
+      github.maybePages = Option.some({ ...pages, maybeDomain: Option.some("docs.jive.sh") });
+      expect(await deploy({ ...site, CNAME: "docs.jive.sh\n" }, withAdminister)).toEqual({
+        status: "published",
+        revision: github.head("gh-pages"),
+      });
+      expect(github.maybePages).toEqual(Option.some({ ...SERVED, maybeDomain: Option.some("docs.jive.sh") }));
+      expect(pagesPuts()).toEqual([
+        expect.objectContaining({
+          body: JSON.stringify({ cname: "docs.jive.sh", build_type: "legacy", source: { branch: "gh-pages", path: "/" } }),
+        }),
+      ]);
+      expect(github.filesOf("gh-pages")).toEqual({ ...site, CNAME: "docs.jive.sh\n" });
+    });
+  }
+
+  test("with administer, direct publish with expectedHeadSha: null creates gh-pages, corrects a wrong source, and publishes", async () => {
+    seedBlobs(site);
+    github.maybePages = Option.some({ ...SERVED, maybeBuildType: Option.some("workflow"), maybeSource: Option.some({ branch: "main", path: "/" }) });
+    expect(await publishManifest(manifestOf(site), Option.some(Option.none()), withAdminister)).toEqual({
+      status: "published",
+      revision: github.head("gh-pages"),
+    });
+    expect(github.maybePages).toEqual(Option.some(SERVED));
+    expect(github.filesOf("gh-pages")).toEqual(site);
+  });
+
+  test("turns on Enforce HTTPS with administer once the certificate exists (custom domain and github.io), idempotently", async () => {
+    // Custom domain with approved certificate: turns on https_enforced while preserving cname.
+    github.maybePages = Option.some({
+      ...SERVED,
+      maybeDomain: Option.some("docs.jive.sh"),
+      maybeHttpsEnforced: Option.some(false),
+      maybeHttpsCertificateState: Option.some("approved"),
+    });
+    expect(await deploy({ ...site, CNAME: "docs.jive.sh\n" }, withAdminister)).toEqual({
+      status: "published",
+      revision: github.head("gh-pages"),
+    });
+    expect(github.maybePages).toEqual(
+      Option.some({
+        ...SERVED,
+        maybeDomain: Option.some("docs.jive.sh"),
+        maybeHttpsEnforced: Option.some(true),
+        maybeHttpsCertificateState: Option.some("approved"),
+      }),
+    );
+    expect(pagesPuts()).toEqual([expect.objectContaining({ body: JSON.stringify({ cname: "docs.jive.sh", https_enforced: true }) })]);
+
+    // Repeat deploy when https_enforced is already true makes zero PUTs and never queries administer.
+    for (const build of github.builds) build.status = "built";
+    github.requests.length = 0;
+    let queries = 0;
+    const counted = { ...withAdminister, ctx: { ...call.ctx, runQuery: administerQuery(ALLOW_ADMINISTER_JSON, () => (queries += 1)) } };
+    expect(await deploy({ ...site, CNAME: "docs.jive.sh\n" }, counted)).toEqual({
+      status: "published",
+      revision: github.head("gh-pages"),
+    });
+    expect(writes()).toEqual([]);
+    expect(queries).toBe(0);
+
+    // Default *.github.io site (no custom domain) with https_enforced: false turns it on without sending cname.
+    github.maybePages = Option.some({ ...SERVED, maybeHttpsEnforced: Option.some(false), maybeHttpsCertificateState: Option.none() });
+    github.requests.length = 0;
+    expect(await deploy(site, withAdminister)).toEqual({ status: "published", revision: github.head("gh-pages") });
+    expect(github.maybePages).toEqual(Option.some(SERVED));
+    expect(pagesPuts()).toEqual([expect.objectContaining({ body: JSON.stringify({ https_enforced: true }) })]);
+  });
+
+  test("skips Enforce HTTPS cleanly while a custom domain certificate does not exist yet, both with and without administer", async () => {
+    for (const maybeHttpsCertificateState of [Option.none<string>(), Option.some("authorization_pending"), Option.some("errored")]) {
+      github.maybePages = Option.some({
+        ...SERVED,
+        maybeDomain: Option.some("docs.jive.sh"),
+        maybeHttpsEnforced: Option.some(false),
+        maybeHttpsCertificateState,
+      });
+      github.requests.length = 0;
+      expect(await deploy({ ...site, CNAME: "docs.jive.sh\n" }, call)).toEqual({
+        status: "published",
+        revision: github.head("gh-pages"),
+      });
+      expect(pagesPuts()).toEqual([]);
+      expect(github.maybePages).toEqual(
+        Option.some({
+          ...SERVED,
+          maybeDomain: Option.some("docs.jive.sh"),
+          maybeHttpsEnforced: Option.some(false),
+          maybeHttpsCertificateState,
+        }),
+      );
+    }
+  });
+
+  test("without administer, refuses when certificate exists and Enforce HTTPS is off with zero PUT writes", async () => {
+    for (const pages of [
+      { ...SERVED, maybeDomain: Option.some("docs.jive.sh"), maybeHttpsEnforced: Option.some(false), maybeHttpsCertificateState: Option.some("approved") },
+      { ...SERVED, maybeHttpsEnforced: Option.some(false), maybeHttpsCertificateState: Option.none() },
+    ]) {
+      github.maybePages = Option.some(pages);
+      github.requests.length = 0;
+      const files = Option.isSome(pages.maybeDomain) ? { ...site, CNAME: "docs.jive.sh\n" } : site;
+      for (const answer of [await publishedFiles(), await stage(files), await publishManifest(manifestOf(files))]) {
+        expect(answer).toEqual({
+          status: "refused",
+          reason: expect.stringContaining('Turning on Enforce HTTPS requires an "administer" grant on static-site-host.site "jive-sh/docs"'),
+        });
+      }
+      expect(writes()).toEqual([]);
+    }
+  });
+
+  test("fixes both wrong source and Enforce HTTPS in a single PUT when administer is held, and names both when missing", async () => {
+    const pages = {
+      ...SERVED,
+      maybeBuildType: Option.some("workflow" as const),
+      maybeSource: Option.some({ branch: "main", path: "/" }),
+      maybeDomain: Option.some("docs.jive.sh"),
+      maybeHttpsEnforced: Option.some(false),
+      maybeHttpsCertificateState: Option.some("approved"),
+    };
+    github.maybePages = Option.some(pages);
+    const refused = await publishManifest(manifestOf({ ...site, CNAME: "docs.jive.sh\n" }));
+    expect(refused).toEqual({
+      status: "refused",
+      reason: expect.stringContaining(
+        'Correcting the Pages source and turning on Enforce HTTPS requires an "administer" grant on static-site-host.site "jive-sh/docs"',
+      ),
+    });
+    expect(writes()).toEqual([]);
+
+    expect(await deploy({ ...site, CNAME: "docs.jive.sh\n" }, withAdminister)).toEqual({
+      status: "published",
+      revision: github.head("gh-pages"),
+    });
+    expect(pagesPuts()).toEqual([
+      expect.objectContaining({
+        body: JSON.stringify({
+          cname: "docs.jive.sh",
+          build_type: "legacy",
+          source: { branch: "gh-pages", path: "/" },
+          https_enforced: true,
+        }),
+      }),
+    ]);
+  });
+
+  test("create, setup, and update turn on Enforce HTTPS once the certificate exists and skip while pending", async () => {
+    const repository = { provider: "git-host" as const, resourceType: "repository" as const, id, system: "github" };
+    github.push({ branch: "gh-pages", files: site });
+
+    // Custom domain with pending cert: setup leaves https_enforced alone with zero PUTs.
+    github.maybePages = Option.some({
+      ...SERVED,
+      maybeDomain: Option.some("docs.jive.sh"),
+      maybeHttpsEnforced: Option.some(false),
+      maybeHttpsCertificateState: Option.some("authorization_pending"),
+    });
+    expect(await Effect.runPromise(sites().setup({ ...call, id, repository }))).toMatchObject({ status: "ready" });
+    expect(pagesPuts()).toEqual([]);
+
+    // Once cert is approved: setup turns on https_enforced while preserving cname.
+    github.maybePages = Option.some({
+      ...SERVED,
+      maybeDomain: Option.some("docs.jive.sh"),
+      maybeHttpsEnforced: Option.some(false),
+      maybeHttpsCertificateState: Option.some("approved"),
+    });
+    expect(await Effect.runPromise(sites().setup({ ...call, id, repository }))).toMatchObject({ status: "ready" });
+    expect(pagesPuts()).toEqual([expect.objectContaining({ body: JSON.stringify({ cname: "docs.jive.sh", https_enforced: true }) })]);
+
+    // update also turns on https_enforced once cert is approved, and skips when already true.
+    github.maybePages = Option.some({ ...SERVED, maybeHttpsEnforced: Option.some(false), maybeHttpsCertificateState: Option.none() });
+    github.requests.length = 0;
+    expect(await Effect.runPromise(sites().update({ ...call, id, changes: {} }))).toMatchObject({ status: "ready" });
+    expect(pagesPuts()).toEqual([expect.objectContaining({ body: JSON.stringify({ https_enforced: true }) })]);
+    github.requests.length = 0;
+    expect(await Effect.runPromise(sites().update({ ...call, id, changes: {} }))).toMatchObject({ status: "ready" });
+    expect(pagesPuts()).toEqual([]);
+
+    // create also turns on https_enforced when fixing a wrong source with a ready cert.
+    github.maybePages = Option.some({
+      ...SERVED,
+      maybeBuildType: Option.some("workflow"),
+      maybeSource: Option.some({ branch: "main", path: "/" }),
+      maybeHttpsEnforced: Option.some(false),
+    });
+    github.requests.length = 0;
+    expect(await Effect.runPromise(sites().create({ ...call, spec: { repository: { owner: "jive-sh", name: "docs" } } }))).toMatchObject({ status: "ready" });
+    expect(pagesPuts()).toEqual([
+      expect.objectContaining({
+        body: JSON.stringify({ build_type: "legacy", source: { branch: "gh-pages", path: "/" }, https_enforced: true }),
+      }),
+    ]);
+  });
+
+  test("enforces immutable-ID pins before any PUT /pages write for both pinned and unpinned publish calls", async () => {
+    // Pinned publish + matching pinned administer re-verifies owner before PUT /pages.
+    github.maybePages = Option.some({
+      ...SERVED,
+      maybeBuildType: Option.some("workflow"),
+      maybeSource: Option.some({ branch: "main", path: "/" }),
+      maybeHttpsEnforced: Option.some(false),
+    });
+    expect(await deploy(site, pinnedWithAdminister)).toEqual({ status: "published", revision: github.head("gh-pages") });
+    expect(pagesPuts()).toHaveLength(1);
+    const paths = github.requests.map(({ path }) => path);
+    paths.forEach((path, index) => {
+      if (path.startsWith("repos/jive-sh/docs/")) expect(Arr.get(paths, index - 1)).toEqual(Option.some("repositories/42"));
+    });
+
+    // Owner transfer right before PUT /pages stops the write.
+    github.maybePages = Option.some({ ...SERVED, maybeHttpsEnforced: Option.some(false) });
+    github.requests.length = 0;
+    github.onRequest = ({ method, path }) => {
+      if (method === "GET" && path === "repos/jive-sh/docs/pages") github.identity.owner.id = 2002;
+    };
+    expect(await publishedFiles(pinnedWithAdminister)).toEqual({ status: "refused", reason: expect.stringContaining("no longer matches") });
+    expect(pagesPuts()).toEqual([]);
+
+    // Pinned publish + mismatched administer pin refuses before any write.
+    github.identity.owner.id = 1001;
+    github.onRequest = () => {};
+    const mismatchedAdmin = { ...pinned, ctx: { ...call.ctx, runQuery: administerQuery(JSON.stringify({ status: "allowed", immutableIds: ["99"] })) } };
+    expect(await publishedFiles(mismatchedAdmin)).toEqual({ status: "refused", reason: expect.stringContaining("no longer matches the pinned site grant") });
+    expect(pagesPuts()).toEqual([]);
+
+    // Unpinned publish + pinned administer verifies pin with manualRedirect before PUT /pages.
+    const pinnedAdminOnly = { ...call, ctx: { ...call.ctx, runQuery: administerQuery(JSON.stringify({ status: "allowed", immutableIds: ["42"] })) } };
+    github.identity.id = 43;
+    expect(await publishedFiles(pinnedAdminOnly)).toEqual({ status: "refused", reason: expect.stringContaining("no longer matches the pinned site grant") });
+    expect(pagesPuts()).toEqual([]);
+    github.identity.id = 42;
+    expect(await publishedFiles(pinnedAdminOnly)).toMatchObject({ status: "found" });
+    expect(pagesPuts()).toEqual([expect.objectContaining({ body: JSON.stringify({ https_enforced: true }) })]);
   });
 });

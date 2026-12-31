@@ -28,6 +28,8 @@ interface Pages {
   readonly maybeBuildType: Option.Option<"legacy" | "workflow">;
   readonly maybeSource: Option.Option<{ readonly branch: string; readonly path: string }>;
   readonly maybeDomain: Option.Option<string>;
+  readonly maybeHttpsEnforced: Option.Option<boolean>;
+  readonly maybeHttpsCertificateState: Option.Option<string>;
 }
 
 /** The site jive-sh/docs has: served from gh-pages, with no domain of its own. */
@@ -35,6 +37,8 @@ export const SERVED: Pages = {
   maybeBuildType: Option.some("legacy"),
   maybeSource: Option.some({ branch: "gh-pages", path: "/" }),
   maybeDomain: Option.none(),
+  maybeHttpsEnforced: Option.some(true),
+  maybeHttpsCertificateState: Option.none(),
 };
 
 interface Asked {
@@ -52,6 +56,7 @@ const ChangedSite = Schema.Struct({
   build_type: Schema.OptionFromOptionalKey(Schema.Literals(["legacy", "workflow"])),
   source: Schema.OptionFromOptionalKey(Source),
   cname: Schema.OptionFromOptionalKey(Schema.OptionFromNullOr(Schema.String)),
+  https_enforced: Schema.OptionFromOptionalKey(Schema.Boolean),
 });
 const NewBlob = Schema.Struct({ content: Schema.String, encoding: Schema.Literals(["base64", "utf-8"]) });
 export const NewTree = Schema.Struct({
@@ -286,7 +291,13 @@ export class FakeGitHub {
       if (Option.isSome(this.maybePages)) return json({ message: "GitHub Pages is already enabled." }, 409);
       const { build_type, source } = bodyOf(NewSite, body);
       if (!this.refs.has(source.branch)) return json({ message: "The gh-pages branch must exist before GitHub Pages can be built." }, 422);
-      const made = { maybeBuildType: Option.some(build_type), maybeSource: Option.some(source), maybeDomain: Option.none() };
+      const made: Pages = {
+        maybeBuildType: Option.some(build_type),
+        maybeSource: Option.some(source),
+        maybeDomain: Option.none(),
+        maybeHttpsEnforced: Option.some(true),
+        maybeHttpsCertificateState: Option.none(),
+      };
       this.maybePages = Option.some(made);
       return json(this.siteAnswer(made), 201);
     }
@@ -298,10 +309,23 @@ export class FakeGitHub {
     }
     if (method !== "PUT") return json(this.siteAnswer(pages));
     const changes = bodyOf(ChangedSite, body);
+    if (Option.exists(changes.source, (source) => !this.refs.has(source.branch))) {
+      return json({ message: "The gh-pages branch must exist before GitHub Pages can be built." }, 422);
+    }
+    const maybeNextDomain = Option.getOrElse(changes.cname, () => pages.maybeDomain);
+    if (
+      Option.contains(changes.https_enforced, true) &&
+      ((Option.isSome(maybeNextDomain) && !Option.contains(pages.maybeHttpsCertificateState, "approved")) ||
+        Option.exists(pages.maybeHttpsCertificateState, (state) => state !== "approved"))
+    ) {
+      return json({ message: "HTTPS cannot be enforced until the certificate is approved." }, 422);
+    }
     this.maybePages = Option.some({
       maybeBuildType: Option.orElse(changes.build_type, () => pages.maybeBuildType),
       maybeSource: Option.orElse(changes.source, () => pages.maybeSource),
-      maybeDomain: Option.getOrElse(changes.cname, () => pages.maybeDomain),
+      maybeDomain: maybeNextDomain,
+      maybeHttpsEnforced: Option.orElse(changes.https_enforced, () => pages.maybeHttpsEnforced),
+      maybeHttpsCertificateState: pages.maybeHttpsCertificateState,
     });
     return empty(204);
   }
@@ -316,7 +340,7 @@ export class FakeGitHub {
     if (isServed) this.builds.unshift({ status: "building", commit: input.commit, maybeError: Option.none() });
   }
 
-  private siteAnswer({ maybeBuildType, maybeSource, maybeDomain }: Pages) {
+  private siteAnswer({ maybeBuildType, maybeSource, maybeDomain, maybeHttpsEnforced, maybeHttpsCertificateState }: Pages) {
     return {
       url: "",
       status: "built",
@@ -325,6 +349,8 @@ export class FakeGitHub {
       public: true,
       html_url: Option.match(maybeDomain, { onNone: () => "https://jive-sh.github.io/docs/", onSome: (domain) => `https://${domain}/` }),
       ...Option.match(maybeSource, { onNone: () => ({}), onSome: (source) => ({ source }) }),
+      ...Option.match(maybeHttpsEnforced, { onNone: () => ({}), onSome: (https_enforced) => ({ https_enforced }) }),
+      ...Option.match(maybeHttpsCertificateState, { onNone: () => ({}), onSome: (state) => ({ https_certificate: { state } }) }),
     };
   }
 }

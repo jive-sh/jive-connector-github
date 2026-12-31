@@ -15,6 +15,8 @@ export interface PagesSite {
   readonly maybeBuildType: Option.Option<"legacy" | "workflow">;
   readonly maybeSource: Option.Option<{ readonly branch: string; readonly path: string }>;
   readonly maybeDomain: Option.Option<string>;
+  readonly maybeHttpsEnforced: Option.Option<boolean>;
+  readonly maybeHttpsCertificateState: Option.Option<string>;
   readonly url: string;
 }
 
@@ -71,6 +73,8 @@ const SiteResponse = Schema.Struct({
   source: Schema.OptionFromOptionalNullOr(Schema.Struct({ branch: Schema.String, path: Schema.String })),
   cname: Schema.OptionFromOptionalNullOr(Schema.String),
   html_url: Schema.String,
+  https_enforced: Schema.OptionFromOptionalNullOr(Schema.Boolean),
+  https_certificate: Schema.OptionFromOptionalNullOr(Schema.Struct({ state: Schema.String })),
 });
 
 const BuildResponse = Schema.Struct({
@@ -145,7 +149,14 @@ export class GitHub {
     const answer = yield* this.send(HttpClientRequest.get(path));
     if (answer.status === 404) return Option.none();
     const site = yield* this.decode({ answer, path, schema: SiteResponse, expected: 200 });
-    return Option.some({ maybeBuildType: site.build_type, maybeSource: site.source, maybeDomain: site.cname, url: site.html_url });
+    return Option.some({
+      maybeBuildType: site.build_type,
+      maybeSource: site.source,
+      maybeDomain: site.cname,
+      maybeHttpsEnforced: site.https_enforced,
+      maybeHttpsCertificateState: Option.map(site.https_certificate, ({ state }) => state),
+      url: site.html_url,
+    });
   }
 
   /** Makes the repository's site, served from `branch` at `path`. */
@@ -156,14 +167,28 @@ export class GitHub {
     if (answer.status !== 201 && answer.status !== 409) return yield* this.refusal({ answer, what: `POST ${path}` });
   }
 
-  /** Serves the site from `branch` at `path`. */
-  *changeSource(input: { readonly repository: Repository; readonly branch: string; readonly path: string }): Effect.fn.Return<void, GitHubFailure> {
-    yield* this.changeSite(input.repository, { build_type: "legacy", source: { branch: input.branch, path: input.path } });
-  }
-
-  /** Serves the site at the domain, or at none of its own. */
-  *changeDomain(input: { readonly repository: Repository; readonly maybeDomain: Option.Option<string> }): Effect.fn.Return<void, GitHubFailure> {
-    yield* this.changeSite(input.repository, encodeDomain({ cname: input.maybeDomain }));
+  /** Updates GitHub Pages settings in one PUT request, sending only the fields being changed or preserved. */
+  *updateSite(input: {
+    readonly repository: Repository;
+    readonly maybeSource: Option.Option<{ readonly branch: string; readonly path: string }>;
+    readonly maybeDomainChange: Option.Option<Option.Option<string>>;
+    readonly maybeHttpsEnforced: Option.Option<boolean>;
+  }): Effect.fn.Return<void, GitHubFailure> {
+    const body = {
+      ...Option.match(input.maybeDomainChange, {
+        onNone: () => ({}),
+        onSome: (maybeDomain) => encodeDomain({ cname: maybeDomain }),
+      }),
+      ...Option.match(input.maybeSource, {
+        onNone: () => ({}),
+        onSome: ({ branch, path }) => ({ build_type: "legacy" as const, source: { branch, path } }),
+      }),
+      ...Option.match(input.maybeHttpsEnforced, {
+        onNone: () => ({}),
+        onSome: (httpsEnforced) => ({ https_enforced: httpsEnforced }),
+      }),
+    };
+    yield* this.changeSite(input.repository, body);
   }
 
   private *changeSite(repository: Repository, body: unknown): Effect.fn.Return<void, GitHubFailure> {

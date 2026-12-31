@@ -16,8 +16,15 @@ const LONGEST_DOMAIN_FILE_BYTES = 1024;
 type Refused = { readonly status: "refused"; readonly reason: string };
 
 export type PublishOutcome = { readonly status: "published"; readonly revision: string } | Refused;
-export type PublishedFilesOutcome = { readonly status: "found"; readonly maybeHead: Option.Option<string>; readonly files: ReadonlyArray<SiteFile> };
+export type PublishedFilesOutcome = { readonly status: "found"; readonly maybeHead: Option.Option<string>; readonly files: ReadonlyArray<SiteFile> } | Refused;
 export type StageOutcome = { readonly status: "staged"; readonly files: ReadonlyArray<SiteFile> } | Refused;
+
+/**
+ * Checks whether the caller also holds an `administer` grant on this `static-site-host.site` and returns the `GitHub`
+ * client authorized for administrative Pages mutations (enforcing any immutable-ID pin on that grant), or none when the
+ * caller lacks the `administer` grant.
+ */
+export type AdministerAccess = () => Effect.fn.Return<Option.Option<GitHub>, GitHubFailure>;
 
 const refused = (reason: string): Refused => ({ status: "refused", reason });
 
@@ -29,11 +36,44 @@ const UNPROVISIONED_SITE: PagesSite = {
   maybeBuildType: Option.some("legacy"),
   maybeSource: Option.some({ branch: PUBLISHING_BRANCH, path: PUBLISHING_PATH }),
   maybeDomain: Option.none(),
+  maybeHttpsEnforced: Option.some(true),
+  maybeHttpsCertificateState: Option.none(),
   url: "",
 };
 
-const wrongSource = (repository: Repository, problem: string): string =>
-  `${repositoryName(repository)}'s GitHub Pages would not serve what this publishes: ${problem}, not the branch ${PUBLISHING_BRANCH} at ${PUBLISHING_PATH}. Set it to "Deploy from a branch", ${PUBLISHING_BRANCH}, ${PUBLISHING_PATH} at https://github.com/${repositoryName(repository)}/settings/pages`;
+const missingAdministerGrant = (repository: Repository, maybeSourceProblem: Option.Option<string>, needsHttps: boolean): string => {
+  const name = repositoryName(repository);
+  const settings = `https://github.com/${name}/settings/pages`;
+  const grant = `an "administer" grant on static-site-host.site "${name}"`;
+  if (Option.isSome(maybeSourceProblem) && needsHttps) {
+    return `${name}'s GitHub Pages would not serve what this publishes (${maybeSourceProblem.value}, not the branch ${PUBLISHING_BRANCH} at ${PUBLISHING_PATH}) and does not have Enforce HTTPS turned on. Correcting the Pages source and turning on Enforce HTTPS requires ${grant} (or update it at ${settings})`;
+  }
+  if (Option.isSome(maybeSourceProblem)) {
+    return `${name}'s GitHub Pages would not serve what this publishes: ${maybeSourceProblem.value}, not the branch ${PUBLISHING_BRANCH} at ${PUBLISHING_PATH}. Correcting the Pages source requires ${grant} (or set it to "Deploy from a branch", ${PUBLISHING_BRANCH}, ${PUBLISHING_PATH} at ${settings})`;
+  }
+  return `${name}'s GitHub Pages has an HTTPS certificate ready, but Enforce HTTPS is off. Turning on Enforce HTTPS requires ${grant} (or enable it at ${settings})`;
+};
+
+/**
+ * Whether GitHub has a ready TLS certificate for the site so `https_enforced: true` can be turned on:
+ * - For a custom domain (`cname`), GitHub reports `https_certificate.state === "approved"` once provisioned.
+ * - For the default `*.github.io` address (no custom domain), GitHub's built-in certificate already exists unless
+ *   GitHub explicitly reports a non-approved `https_certificate` state.
+ */
+export function hasHttpsCertificate(site: PagesSite): boolean {
+  if (Option.isSome(site.maybeDomain)) {
+    return Option.contains(site.maybeHttpsCertificateState, "approved");
+  }
+  return Option.match(site.maybeHttpsCertificateState, {
+    onNone: () => true,
+    onSome: (state) => state === "approved",
+  });
+}
+
+/** Whether GitHub reports HTTPS is not yet enforced and a certificate exists to turn it on. */
+export function needsHttpsEnforcement(site: PagesSite): boolean {
+  return Option.contains(site.maybeHttpsEnforced, false) && hasHttpsCertificate(site);
+}
 
 /**
  * Makes the publishing branch when the repository has none: GitHub makes no Pages site of a branch that doesn't exist.
@@ -47,23 +87,6 @@ export function* ensureBranch(input: { readonly github: GitHub; readonly reposit
   // False when another call made it meanwhile, which is the same outcome for callers that don't require an empty branch.
   const created = yield* github.moveBranch({ repository, branch: PUBLISHING_BRANCH, commit, maybeFrom: Option.none() });
   return created ? Option.some(commit) : Option.none();
-}
-
-/**
- * Ensures the repository has a GitHub Pages site when missing (creating `gh-pages` if needed and enabling Pages from
- * `gh-pages` at `/`), without ever modifying an existing site's source or custom domain.
- */
-function* ensurePagesSite(input: { readonly github: GitHub; readonly repository: Repository }): Effect.fn.Return<PagesSite, GitHubFailure> {
-  const { github, repository } = input;
-  const maybeExisting = yield* github.site(repository);
-  if (Option.isSome(maybeExisting)) return maybeExisting.value;
-  yield* ensureBranch({ github, repository });
-  yield* github.createSite({ repository, branch: PUBLISHING_BRANCH, path: PUBLISHING_PATH });
-  const maybeCreated = yield* github.site(repository);
-  if (Option.isNone(maybeCreated)) {
-    return yield* gitHubFailure(`GitHub shows no Pages site on ${repositoryName(repository)} after making one`);
-  }
-  return maybeCreated.value;
 }
 
 /** Why a repository's Pages settings wouldn't serve the publishing branch, or none when they would. */
@@ -81,6 +104,55 @@ export function sourceProblem(site: PagesSite): Option.Option<string> {
           onSome: ({ branch, path }) => `its Pages source is the branch ${branch} at ${path}`,
         }),
   );
+}
+
+/**
+ * Ensures the repository has a GitHub Pages site when missing (creating `gh-pages` if needed and enabling Pages from
+ * `gh-pages` at `/`), then reconciles any wrong source or ready-but-unenforced HTTPS when the caller holds an
+ * `administer` grant (preserving custom domains) and refuses naming the missing grant otherwise.
+ */
+function* ensurePagesSite(input: {
+  readonly github: GitHub;
+  readonly repository: Repository;
+  readonly administer: AdministerAccess;
+}): Effect.fn.Return<{ readonly status: "ready"; readonly site: PagesSite } | Refused, GitHubFailure> {
+  const { github, repository, administer } = input;
+  const maybeExisting = yield* github.site(repository);
+  let site: PagesSite;
+  if (Option.isSome(maybeExisting)) {
+    site = maybeExisting.value;
+  } else {
+    yield* ensureBranch({ github, repository });
+    yield* github.createSite({ repository, branch: PUBLISHING_BRANCH, path: PUBLISHING_PATH });
+    const maybeCreated = yield* github.site(repository);
+    if (Option.isNone(maybeCreated)) {
+      return yield* gitHubFailure(`GitHub shows no Pages site on ${repositoryName(repository)} after making one`);
+    }
+    site = maybeCreated.value;
+  }
+  const maybeSourceProblem = sourceProblem(site);
+  const enforceHttps = needsHttpsEnforcement(site);
+  if (Option.isNone(maybeSourceProblem) && !enforceHttps) return { status: "ready", site };
+  const maybeAdminGitHub = yield* administer();
+  if (Option.isNone(maybeAdminGitHub)) return refused(missingAdministerGrant(repository, maybeSourceProblem, enforceHttps));
+  const adminGitHub = maybeAdminGitHub.value;
+  if (Option.isSome(maybeSourceProblem)) yield* ensureBranch({ github: adminGitHub, repository });
+  yield* adminGitHub.updateSite({
+    repository,
+    maybeSource: Option.map(maybeSourceProblem, () => ({ branch: PUBLISHING_BRANCH, path: PUBLISHING_PATH })),
+    maybeDomainChange: Option.map(site.maybeDomain, Option.some),
+    maybeHttpsEnforced: enforceHttps ? Option.some(true) : Option.none(),
+  });
+  const maybeUpdated = yield* github.site(repository);
+  if (Option.isNone(maybeUpdated)) {
+    return yield* gitHubFailure(`GitHub shows no Pages site on ${repositoryName(repository)} after updating it`);
+  }
+  if (Option.isSome(sourceProblem(maybeUpdated.value))) {
+    return yield* gitHubFailure(
+      `${repositoryName(repository)}'s GitHub Pages source is still not ${PUBLISHING_BRANCH} at ${PUBLISHING_PATH} after updating it`,
+    );
+  }
+  return { status: "ready", site: maybeUpdated.value };
 }
 
 /** Every file the publishing branch holds at `head`, failing when GitHub lists only part of them or more than a site may have. */
@@ -101,11 +173,17 @@ function* filesAt(input: {
 
 /**
  * What the site serves now: the publishing branch's head and each of its files, nothing before the first publish.
- * Idempotently provisions GitHub Pages when missing without touching custom domains or existing Pages settings.
+ * Idempotently provisions GitHub Pages when missing, and with an `administer` grant corrects a wrong Pages source and
+ * turns on Enforce HTTPS once the certificate exists (preserving custom domains).
  */
-export function* publishedFiles(input: { readonly github: GitHub; readonly repository: Repository }): Effect.fn.Return<PublishedFilesOutcome, GitHubFailure> {
-  const { github, repository } = input;
-  yield* ensurePagesSite({ github, repository });
+export function* publishedFiles(input: {
+  readonly github: GitHub;
+  readonly repository: Repository;
+  readonly administer: AdministerAccess;
+}): Effect.fn.Return<PublishedFilesOutcome, GitHubFailure> {
+  const { github, repository, administer } = input;
+  const ensured = yield* ensurePagesSite({ github, repository, administer });
+  if (ensured.status === "refused") return ensured;
   const maybeHead = yield* github.branchHead({ repository, branch: PUBLISHING_BRANCH });
   if (Option.isNone(maybeHead)) return { status: "found", maybeHead, files: [] };
   return { status: "found", maybeHead, files: yield* filesAt({ github, repository, head: maybeHead.value }) };
@@ -115,17 +193,20 @@ export function* publishedFiles(input: { readonly github: GitHub; readonly repos
  * Gives GitHub the contents of one call's files and answers each file's blob, checked against what GitHub stored. Text
  * goes in one tree request whose tree nothing keeps, its files under names of their own so no path of the site can
  * clash; a file that isn't text goes as a blob of its own. The same contents twice go once. Idempotently provisions
- * GitHub Pages when missing after validating the staged files, without touching custom domains or existing Pages settings.
+ * GitHub Pages when missing after validating the staged files, and with an `administer` grant corrects a wrong Pages
+ * source and turns on Enforce HTTPS once the certificate exists (preserving custom domains).
  */
 export function* stageFiles(input: {
   readonly github: GitHub;
   readonly repository: Repository;
   readonly files: ReadonlyArray<{ readonly path: string; readonly contentBase64: string }>;
+  readonly administer: AdministerAccess;
 }): Effect.fn.Return<StageOutcome, GitHubFailure> {
-  const { github, repository } = input;
+  const { github, repository, administer } = input;
   const read = stagedContents(input.files);
   if (read.status === "refused") return read;
-  yield* ensurePagesSite({ github, repository });
+  const ensured = yield* ensurePagesSite({ github, repository, administer });
+  if (ensured.status === "refused") return ensured;
   const staged: Array<SiteFile> = [];
   const given = new Set<string>();
   const texts: Array<{ readonly path: string; readonly content: string; readonly sha: string }> = [];
@@ -203,7 +284,9 @@ const MOVED = `${PUBLISHING_BRANCH} moved while this deploy ran, most likely ano
  * Publishes the site the manifest names: makes the branch hold exactly its files, in one commit on top of what the
  * branch held when this started (only while that is `maybeExpectedHead`, when given), and moves the branch only from
  * there. Idempotently provisions GitHub Pages when missing (without touching custom domains) only after verifying the
- * manifest, `maybeExpectedHead`, and root/domain rules.
+ * manifest, `maybeExpectedHead`, and root/domain rules. When an existing site has a wrong Pages source or ready HTTPS
+ * certificate with Enforce HTTPS off, corrects it with an `administer` grant (preserving custom domains) or refuses
+ * naming the missing grant.
  */
 export function* publishSite(input: {
   readonly github: GitHub;
@@ -212,20 +295,59 @@ export function* publishSite(input: {
   readonly message: string;
   /** The head the caller read the site at, none for a branch that didn't exist; none at all to publish on whatever is there. */
   readonly maybeExpectedHead: Option.Option<Option.Option<string>>;
+  readonly administer: AdministerAccess;
 }): Effect.fn.Return<PublishOutcome, GitHubFailure> {
-  const { github, repository, files } = input;
+  const { github, repository, files, administer } = input;
   const maybeManifestProblem = manifestProblem(files);
   if (Option.isSome(maybeManifestProblem)) return refused(`the manifest isn't a site to publish: ${maybeManifestProblem.value}`);
   const maybeExistingSite = yield* github.site(repository);
   let maybeHead: Option.Option<string>;
   if (Option.isSome(maybeExistingSite)) {
-    const site = maybeExistingSite.value;
-    const maybeSourceProblem = sourceProblem(site);
-    if (Option.isSome(maybeSourceProblem)) return refused(wrongSource(repository, maybeSourceProblem.value));
-    maybeHead = yield* github.branchHead({ repository, branch: PUBLISHING_BRANCH });
-    if (Option.exists(input.maybeExpectedHead, (maybeExpected) => !Equal.equals(maybeExpected, maybeHead))) return refused(MOVED);
-    const maybeProblem = yield* siteProblem({ github, repository, files, site });
-    if (Option.isSome(maybeProblem)) return refused(maybeProblem.value);
+    const existingSite = maybeExistingSite.value;
+    const maybeSourceProblem = sourceProblem(existingSite);
+    const enforceHttps = needsHttpsEnforcement(existingSite);
+    if (Option.isSome(maybeSourceProblem) || enforceHttps) {
+      const maybeAdminGitHub = yield* administer();
+      if (Option.isNone(maybeAdminGitHub)) return refused(missingAdministerGrant(repository, maybeSourceProblem, enforceHttps));
+      const adminGitHub = maybeAdminGitHub.value;
+      const maybeInitialHead = yield* github.branchHead({ repository, branch: PUBLISHING_BRANCH });
+      if (Option.exists(input.maybeExpectedHead, (maybeExpected) => !Equal.equals(maybeExpected, maybeInitialHead))) return refused(MOVED);
+      const maybeInitialProblem = yield* siteProblem({ github, repository, files, site: existingSite });
+      if (Option.isSome(maybeInitialProblem)) return refused(maybeInitialProblem.value);
+      const needsBranch = Option.isSome(maybeSourceProblem) && Option.isNone(maybeInitialHead);
+      const maybeProvisionedHead = needsBranch ? yield* ensureBranch({ github: adminGitHub, repository }) : Option.none<string>();
+      if (needsBranch && Option.isNone(maybeProvisionedHead) && Option.isSome(input.maybeExpectedHead)) return refused(MOVED);
+      yield* adminGitHub.updateSite({
+        repository,
+        maybeSource: Option.map(maybeSourceProblem, () => ({ branch: PUBLISHING_BRANCH, path: PUBLISHING_PATH })),
+        maybeDomainChange: Option.map(existingSite.maybeDomain, Option.some),
+        maybeHttpsEnforced: enforceHttps ? Option.some(true) : Option.none(),
+      });
+      const maybeUpdatedSite = yield* github.site(repository);
+      if (Option.isNone(maybeUpdatedSite)) {
+        return yield* gitHubFailure(`GitHub shows no Pages site on ${repositoryName(repository)} after updating it`);
+      }
+      const updatedSite = maybeUpdatedSite.value;
+      if (Option.isSome(sourceProblem(updatedSite))) {
+        return yield* gitHubFailure(
+          `${repositoryName(repository)}'s GitHub Pages source is still not ${PUBLISHING_BRANCH} at ${PUBLISHING_PATH} after updating it`,
+        );
+      }
+      const maybeUpdatedProblem = yield* siteProblem({ github, repository, files, site: updatedSite });
+      if (Option.isSome(maybeUpdatedProblem)) return refused(maybeUpdatedProblem.value);
+      maybeHead = Option.isSome(maybeProvisionedHead)
+        ? maybeProvisionedHead
+        : Option.isSome(maybeInitialHead)
+          ? maybeInitialHead
+          : Option.isSome(maybeSourceProblem)
+            ? yield* github.branchHead({ repository, branch: PUBLISHING_BRANCH })
+            : Option.none();
+    } else {
+      maybeHead = yield* github.branchHead({ repository, branch: PUBLISHING_BRANCH });
+      if (Option.exists(input.maybeExpectedHead, (maybeExpected) => !Equal.equals(maybeExpected, maybeHead))) return refused(MOVED);
+      const maybeProblem = yield* siteProblem({ github, repository, files, site: existingSite });
+      if (Option.isSome(maybeProblem)) return refused(maybeProblem.value);
+    }
   } else {
     const maybeInitialHead = yield* github.branchHead({ repository, branch: PUBLISHING_BRANCH });
     if (Option.exists(input.maybeExpectedHead, (maybeExpected) => !Equal.equals(maybeExpected, maybeInitialHead))) return refused(MOVED);
@@ -238,9 +360,30 @@ export function* publishSite(input: {
     if (Option.isNone(maybeCreatedSite)) {
       return yield* gitHubFailure(`GitHub shows no Pages site on ${repositoryName(repository)} after making one`);
     }
-    const site = maybeCreatedSite.value;
+    let site = maybeCreatedSite.value;
     const maybeSourceProblem = sourceProblem(site);
-    if (Option.isSome(maybeSourceProblem)) return refused(wrongSource(repository, maybeSourceProblem.value));
+    const enforceHttps = needsHttpsEnforcement(site);
+    if (Option.isSome(maybeSourceProblem) || enforceHttps) {
+      const maybeAdminGitHub = yield* administer();
+      if (Option.isNone(maybeAdminGitHub)) return refused(missingAdministerGrant(repository, maybeSourceProblem, enforceHttps));
+      const adminGitHub = maybeAdminGitHub.value;
+      yield* adminGitHub.updateSite({
+        repository,
+        maybeSource: Option.map(maybeSourceProblem, () => ({ branch: PUBLISHING_BRANCH, path: PUBLISHING_PATH })),
+        maybeDomainChange: Option.map(site.maybeDomain, Option.some),
+        maybeHttpsEnforced: enforceHttps ? Option.some(true) : Option.none(),
+      });
+      const maybeUpdatedSite = yield* github.site(repository);
+      if (Option.isNone(maybeUpdatedSite)) {
+        return yield* gitHubFailure(`GitHub shows no Pages site on ${repositoryName(repository)} after updating it`);
+      }
+      site = maybeUpdatedSite.value;
+      if (Option.isSome(sourceProblem(site))) {
+        return yield* gitHubFailure(
+          `${repositoryName(repository)}'s GitHub Pages source is still not ${PUBLISHING_BRANCH} at ${PUBLISHING_PATH} after updating it`,
+        );
+      }
+    }
     const maybeProblem = yield* siteProblem({ github, repository, files, site });
     if (Option.isSome(maybeProblem)) return refused(maybeProblem.value);
     if (Option.isSome(maybeProvisionedHead)) {

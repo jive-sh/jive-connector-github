@@ -1106,7 +1106,7 @@ describe("the credential", () => {
       const publish = () => run("sites:publish", { connection, caller: JOB, id: "acme/site", files, message: "Deploy" });
       expect(await publish()).toEqual({
         status: "refused",
-        reason: `acme/site's GitHub Pages would not serve what this publishes: its Pages source is GitHub Actions, not the branch gh-pages at /. Set it to "Deploy from a branch", gh-pages, / at https://github.com/acme/site/settings/pages`,
+        reason: `acme/site's GitHub Pages would not serve what this publishes: its Pages source is GitHub Actions, not the branch gh-pages at /. Correcting the Pages source requires an "administer" grant on static-site-host.site "acme/site" (or set it to "Deploy from a branch", gh-pages, / at https://github.com/acme/site/settings/pages)`,
       });
       github.maybeEveryCall = Option.some(() => Response.json({ message: "Server Error" }, { status: 500 }));
       expect(await publish()).toEqual({ status: "refused", reason: "GitHub answered repos/acme/site/pages with HTTP 500: Server Error" });
@@ -1256,7 +1256,13 @@ describe("publishing a site", () => {
   const manifest = contents.map(({ path, bytes }) => ({ path, sha: gitBlobSha(bytes) }));
   const served = () => {
     const repository = github.add({ owner: "acme", name: "site" });
-    repository.maybePages = Option.some({ build_type: "legacy", source: { branch: "gh-pages", path: "/" }, maybeDomain: Option.none() });
+    repository.maybePages = Option.some({
+      build_type: "legacy",
+      source: { branch: "gh-pages", path: "/" },
+      maybeDomain: Option.none(),
+      maybeHttpsEnforced: Option.some(true),
+      maybeHttpsCertificateState: Option.none(),
+    });
     return repository;
   };
   const grant = (holder: string, grants: ReadonlyArray<Readonly<Record<string, string>>>) =>
@@ -1360,7 +1366,15 @@ describe("publishing a site", () => {
 
     const emptyNojekyll = { path: ".nojekyll", sha: gitBlobSha(new Uint8Array(0)) };
     expect(await call("publishedFiles", DEPLOY)).toEqual({ status: "found", headSha: COMMIT, files: [emptyNojekyll] });
-    expect(repository.maybePages).toEqual(Option.some({ build_type: "legacy", source: { branch: "gh-pages", path: "/" }, maybeDomain: Option.none() }));
+    expect(repository.maybePages).toEqual(
+      Option.some({
+        build_type: "legacy",
+        source: { branch: "gh-pages", path: "/" },
+        maybeDomain: Option.none(),
+        maybeHttpsEnforced: Option.some(true),
+        maybeHttpsCertificateState: Option.none(),
+      }),
+    );
     expect(github.requests("POST").filter((path) => path === "/repos/acme/site/pages")).toHaveLength(1);
     expect(github.requests("PUT")).toEqual([]);
 
@@ -1406,5 +1420,156 @@ describe("publishing a site", () => {
       }),
     ).toEqual({ status: "refused", reason: NO_NARROWER_CREDENTIAL });
     expect(github.seen).toEqual([]);
+  });
+
+  test("corrects a wrong Pages source and turns on Enforce HTTPS with a site administer grant, and refuses naming the missing grant without it", async () => {
+    const repository = github.add({ owner: "acme", name: "site" });
+    repository.maybePages = Option.some({
+      build_type: "workflow",
+      source: { branch: "main", path: "/" },
+      maybeDomain: Option.some("docs.acme.test"),
+      maybeHttpsEnforced: Option.some(false),
+      maybeHttpsCertificateState: Option.some("approved"),
+    });
+    const cnameBytes = bytesOf("docs.acme.test\n");
+    const domainStaged = [...staged, { path: "CNAME", contentBase64: Buffer.from(cnameBytes).toString("base64") }];
+    const domainManifest = [...manifest, { path: "CNAME", sha: gitBlobSha(cnameBytes) }];
+
+    // Without site administer (even with repository administer or site administer on another site), all deploy operations refuse with zero writes.
+    await grant(DEPLOY.holder, [
+      { immutableId: "1000" },
+      { resourceType: "repository", instance: "acme/site", permission: "administer" },
+      { resourceType: "site", instance: "acme/other", permission: "administer" },
+    ]);
+    for (const { name, args } of [
+      { name: "publishedFiles", args: {} },
+      { name: "stageFiles", args: { files: domainStaged } },
+      { name: "publish", args: { files: domainManifest, message: "Deploy" } },
+    ]) {
+      expect(await call(name, DEPLOY, args)).toEqual({
+        status: "refused",
+        reason: expect.stringContaining('an "administer" grant on static-site-host.site "acme/site"'),
+      });
+    }
+    expect(github.seen.filter(({ method }) => method !== "GET")).toEqual([]);
+
+    // A mismatched pinned administer grant is refused before any write.
+    await grant(DEPLOY.holder, [{ immutableId: "1000" }, { permission: "administer", immutableId: "1001" }]);
+    github.seen = [];
+    expect(await call("publishedFiles", DEPLOY)).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining("no longer matches the pinned site grant"),
+    });
+    expect(github.seen.filter(({ method }) => method !== "GET")).toEqual([]);
+
+    // With matching pinned publish + administer grants, source is corrected and Enforce HTTPS is turned on while preserving cname.
+    await grant(DEPLOY.holder, [{ immutableId: "1000" }, { permission: "administer", immutableId: "1000" }]);
+    github.seen = [];
+    const emptyNojekyll = { path: ".nojekyll", sha: gitBlobSha(new Uint8Array(0)) };
+    expect(await call("publishedFiles", DEPLOY)).toEqual({ status: "found", headSha: COMMIT, files: [emptyNojekyll] });
+    expect(repository.maybePages).toEqual(
+      Option.some({
+        build_type: "legacy",
+        source: { branch: "gh-pages", path: "/" },
+        maybeDomain: Option.some("docs.acme.test"),
+        maybeHttpsEnforced: Option.some(true),
+        maybeHttpsCertificateState: Option.some("approved"),
+      }),
+    );
+    expect(github.requests("PUT")).toEqual(["/repos/acme/site/pages"]);
+    expect(github.bodies("PUT")).toEqual([{ cname: "docs.acme.test", build_type: "legacy", source: { branch: "gh-pages", path: "/" }, https_enforced: true }]);
+
+    // Subsequent stage + publish make zero PUT /pages calls (idempotent).
+    github.seen = [];
+    expect(await call("stageFiles", DEPLOY, { files: domainStaged })).toEqual({ status: "staged", files: domainManifest });
+    expect(await call("publish", DEPLOY, { files: domainManifest, message: "Deploy", expectedHeadSha: COMMIT })).toEqual({
+      status: "published",
+      revision: COMMIT,
+    });
+    expect(github.requests("PUT")).toEqual([]);
+  });
+
+  test("waits to turn on Enforce HTTPS until a custom domain certificate is approved, then requires administer", async () => {
+    const repository = github.add({ owner: "acme", name: "site" });
+    repository.maybePages = Option.some({
+      build_type: "legacy",
+      source: { branch: "gh-pages", path: "/" },
+      maybeDomain: Option.some("docs.acme.test"),
+      maybeHttpsEnforced: Option.some(false),
+      maybeHttpsCertificateState: Option.some("authorization_pending"),
+    });
+    const cnameBytes = bytesOf("docs.acme.test\n");
+    const domainStaged = [...staged, { path: "CNAME", contentBase64: Buffer.from(cnameBytes).toString("base64") }];
+    const domainManifest = [...manifest, { path: "CNAME", sha: gitBlobSha(cnameBytes) }];
+
+    // Certificate not yet approved: deploy succeeds with only publish grant and zero PUT /pages writes.
+    await grant(DEPLOY.holder, [{ immutableId: "1000" }]);
+    expect(await call("publishedFiles", DEPLOY)).toEqual({ status: "found", headSha: JSON.parse("null"), files: [] });
+    expect(await call("stageFiles", DEPLOY, { files: domainStaged })).toEqual({ status: "staged", files: domainManifest });
+    expect(await call("publish", DEPLOY, { files: domainManifest, message: "Deploy", expectedHeadSha: JSON.parse("null") })).toEqual({
+      status: "published",
+      revision: COMMIT,
+    });
+    expect(github.requests("PUT")).toEqual([]);
+
+    // Once GitHub approves the certificate, publish-only refuses naming the missing administer grant with zero PUTs.
+    repository.maybePages = Option.some({
+      build_type: "legacy",
+      source: { branch: "gh-pages", path: "/" },
+      maybeDomain: Option.some("docs.acme.test"),
+      maybeHttpsEnforced: Option.some(false),
+      maybeHttpsCertificateState: Option.some("approved"),
+    });
+    github.seen = [];
+    expect(await call("publish", DEPLOY, { files: domainManifest, message: "Deploy", expectedHeadSha: COMMIT })).toEqual({
+      status: "refused",
+      reason: expect.stringContaining('Turning on Enforce HTTPS requires an "administer" grant on static-site-host.site "acme/site"'),
+    });
+    expect(github.requests("PUT")).toEqual([]);
+
+    // With an administer grant, Enforce HTTPS is turned on while preserving cname.
+    await grant(DEPLOY.holder, [{ immutableId: "1000" }, { permission: "administer", immutableId: "1000" }]);
+    github.seen = [];
+    expect(await call("publish", DEPLOY, { files: domainManifest, message: "Deploy", expectedHeadSha: COMMIT })).toEqual({
+      status: "published",
+      revision: COMMIT,
+    });
+    expect(github.bodies("PUT")).toEqual([{ cname: "docs.acme.test", https_enforced: true }]);
+    expect(repository.maybePages).toEqual(
+      Option.some({
+        build_type: "legacy",
+        source: { branch: "gh-pages", path: "/" },
+        maybeDomain: Option.some("docs.acme.test"),
+        maybeHttpsEnforced: Option.some(true),
+        maybeHttpsCertificateState: Option.some("approved"),
+      }),
+    );
+  });
+
+  test("sites.setup turns on Enforce HTTPS once the certificate is approved and skips while pending", async () => {
+    const repository = github.add({ owner: "acme", name: "site" });
+    repository.maybeGhPagesHead = Option.some(COMMIT);
+    repository.maybePages = Option.some({
+      build_type: "legacy",
+      source: { branch: "gh-pages", path: "/" },
+      maybeDomain: Option.some("docs.acme.test"),
+      maybeHttpsEnforced: Option.some(false),
+      maybeHttpsCertificateState: Option.some("authorization_pending"),
+    });
+    await grant(JOB.holder, [{ permission: "administer" }]);
+    const linked = { provider: "git-host", resourceType: "repository", id: "acme/site", system: "github" };
+
+    expect(await run("sites:setup", { connection, caller: JOB, id: "acme/site", repository: linked })).toMatchObject({ status: "ready" });
+    expect(github.requests("PUT")).toEqual([]);
+
+    repository.maybePages = Option.some({
+      build_type: "legacy",
+      source: { branch: "gh-pages", path: "/" },
+      maybeDomain: Option.some("docs.acme.test"),
+      maybeHttpsEnforced: Option.some(false),
+      maybeHttpsCertificateState: Option.some("approved"),
+    });
+    expect(await run("sites:setup", { connection, caller: JOB, id: "acme/site", repository: linked })).toMatchObject({ status: "ready" });
+    expect(github.bodies("PUT")).toEqual([{ cname: "docs.acme.test", https_enforced: true }]);
   });
 });
