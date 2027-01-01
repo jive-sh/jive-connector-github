@@ -69,9 +69,9 @@ const EVERYTHING = [
 
 const call = () => ({
   token: system.tokenOf(SEALED),
-  maybeImmutableIds: Option.none(),
   connection: "connection",
-  caller: { holder: "job", organization: "org" },
+  organization: "org",
+  reach: ["*"],
   ctx: { runQuery: unused, runMutation: unused, runAction: unused },
 });
 const unused = () => {
@@ -149,7 +149,7 @@ describe("the sealed credential", () => {
 
 describe("the repository's source", () => {
   const HEAD = "a".repeat(40);
-  const pinned = { id: "acme/site", maybeImmutableIds: Option.some(["1000"]), repositoryImmutableId: "1000", ownerImmutableId: "84" };
+  const pinned = { id: "acme/site", repositoryImmutableId: "1000", ownerImmutableId: "84" };
   const REPOSITORY = '{"id":1000,"node_id":"repo-1000","full_name":"acme/site","owner":{"id":84},"default_branch":"main","archived":false}';
   const branch = (fields: string) => `{"data":{"node":{"id":"repo-1000",${fields}}}}`;
   const REF = branch(`"ref":{"id":"branch","name":"main","prefix":"refs/heads/","target":{"oid":"${HEAD}"}}`);
@@ -273,7 +273,7 @@ describe("the repository's source", () => {
       system.resources.repository.defaultBranchHead({
         ...call(),
         id: "acme/site",
-        ...Option.match(maybePin, { onNone: () => ({}), onSome: (pin) => ({ maybeImmutableIds: Option.some(["1000"]), pin }) }),
+        ...Option.match(maybePin, { onNone: () => ({}), onSome: (pin) => ({ pin }) }),
       }),
     );
 
@@ -430,7 +430,7 @@ describe("a site", () => {
   const site = (fields: string) => ok(`{"html_url":"https://acme.github.io/site/"${fields}}`);
   const SERVED = ',"build_type":"legacy","source":{"branch":"gh-pages","path":"/"}';
   const parts = { owner: "acme", name: "site" };
-  const holding = (holder: string) => ({ ...call(), id: "acme/site", parts, caller: { holder, organization: "org" } });
+  const holding = () => ({ ...call(), id: "acme/site", parts });
   const head = '{"object":{"sha":"head"}}';
 
   test.each([
@@ -439,44 +439,44 @@ describe("a site", () => {
     { name: "with a domain", fields: `${SERVED},"cname":"docs.jive.sh"`, domain: '"domain":"docs.jive.sh"' },
   ])("$name is answered with $domain, and a missing branch as a null revision", async ({ fields, domain }) => {
     answer = ({ path }) => (path.endsWith("/pages") ? site(fields) : NOT_FOUND);
-    const text = JSON.stringify(await outcome(system.resources.site.get(holding("job"))));
+    const text = JSON.stringify(await outcome(system.resources.site.get(holding())));
     expect(text).toBe(`{"status":"found","resource":{"id":"acme/site","url":"https://acme.github.io/site/",${domain},"revision":null}}`);
   });
 
   test("changes only the domain a caller names: left out changes nothing, null clears it", async () => {
     answer = ({ method, path }) => (method === "PUT" ? NO_CONTENT : path.endsWith("/pages") ? site(`${SERVED},"cname":"old.example"`) : ok(head));
-    expect(await outcome(system.resources.site.update({ ...holding("job"), changes: {} }))).toMatchObject({ resource: { domain: "old.example" } });
+    expect(await outcome(system.resources.site.update({ ...holding(), changes: {} }))).toMatchObject({ resource: { domain: "old.example" } });
     expect(sent("PUT")).toEqual([]);
-    expect(await outcome(system.resources.site.update({ ...holding("job"), changes: { domain: "new.example" } }))).toMatchObject({
+    expect(await outcome(system.resources.site.update({ ...holding(), changes: { domain: "new.example" } }))).toMatchObject({
       resource: { domain: "new.example" },
     });
-    expect(JSON.stringify(await outcome(system.resources.site.update({ ...holding("job"), changes: withoutDomain })))).toContain('"domain":null');
+    expect(JSON.stringify(await outcome(system.resources.site.update({ ...holding(), changes: withoutDomain })))).toContain('"domain":null');
     expect(sent("PUT")).toEqual(['{"cname":"new.example"}', '{"cname":null}']);
   });
 
   test("setup leaves the domain untouched when omitted, sets a string, and clears it with null", async () => {
     const repository = { provider: "git-host" as const, resourceType: "repository" as const, id: "acme/site", system: "github" };
     answer = ({ method, path }) => (method === "PUT" ? NO_CONTENT : path.endsWith("/pages") ? site(`${SERVED},"cname":"old.example"`) : ok(head));
-    expect(await outcome(system.resources.site.setup({ ...holding("job"), repository }))).toMatchObject({
+    expect(await outcome(system.resources.site.setup({ ...holding(), repository }))).toMatchObject({
       status: "ready",
       resource: { domain: "old.example" },
     });
     expect(sent("PUT")).toEqual([]);
-    expect(await outcome(system.resources.site.setup({ ...holding("job"), repository, domain: "new.example" }))).toMatchObject({
+    expect(await outcome(system.resources.site.setup({ ...holding(), repository, domain: "new.example" }))).toMatchObject({
       status: "ready",
       resource: { domain: "new.example" },
     });
-    expect(JSON.stringify(await outcome(system.resources.site.setup({ ...holding("job"), repository, ...withoutDomain })))).toContain('"domain":null');
+    expect(JSON.stringify(await outcome(system.resources.site.setup({ ...holding(), repository, ...withoutDomain })))).toContain('"domain":null');
     expect(sent("PUT")).toEqual(['{"cname":"new.example"}', '{"cname":null}']);
     asked = [];
     answer = ({ method, path }) => (method === "PUT" ? NO_CONTENT : path.endsWith("/pages") ? site(SERVED) : ok(head));
-    expect(JSON.stringify(await outcome(system.resources.site.setup({ ...holding("job"), repository, ...withoutDomain })))).toContain('"domain":null');
+    expect(JSON.stringify(await outcome(system.resources.site.setup({ ...holding(), repository, ...withoutDomain })))).toContain('"domain":null');
     expect(sent("PUT")).toEqual([]);
   });
 
   test("whose source is wrong is given only the publishing branch", async () => {
     answer = ({ method, path }) => (method === "PUT" ? NO_CONTENT : path.endsWith("/pages") ? site(',"build_type":"workflow","source":null') : ok(head));
-    await outcome(system.resources.site.create({ ...holding("job"), spec: { repository: parts } }));
+    await outcome(system.resources.site.create({ ...holding(), spec: { repository: parts } }));
     expect(sent("PUT")).toEqual(['{"build_type":"legacy","source":{"branch":"gh-pages","path":"/"}}']);
   });
 
@@ -487,7 +487,7 @@ describe("a site", () => {
       asked = [];
       answer = ({ method, path }) =>
         method === "PUT" ? NO_CONTENT : path.endsWith("/pages") ? site(`${SERVED},"cname":"docs.example","https_enforced":false${cert}`) : ok(head);
-      expect(await outcome(system.resources.site.setup({ ...holding("job"), repository }))).toMatchObject({ status: "ready" });
+      expect(await outcome(system.resources.site.setup({ ...holding(), repository }))).toMatchObject({ status: "ready" });
       expect(sent("PUT")).toEqual([]);
     }
     // Approved certificate on a custom domain preserves cname while turning on https_enforced.
@@ -498,19 +498,19 @@ describe("a site", () => {
         : path.endsWith("/pages")
           ? site(`${SERVED},"cname":"docs.example","https_enforced":false,"https_certificate":{"state":"approved"}`)
           : ok(head);
-    expect(await outcome(system.resources.site.setup({ ...holding("job"), repository }))).toMatchObject({ status: "ready" });
+    expect(await outcome(system.resources.site.setup({ ...holding(), repository }))).toMatchObject({ status: "ready" });
     expect(sent("PUT")).toEqual(['{"cname":"docs.example","https_enforced":true}']);
     // Default github.io domain with null https_certificate turns on https_enforced without sending cname.
     asked = [];
     answer = ({ method, path }) =>
       method === "PUT" ? NO_CONTENT : path.endsWith("/pages") ? site(`${SERVED},"cname":null,"https_enforced":false,"https_certificate":null`) : ok(head);
-    expect(await outcome(system.resources.site.setup({ ...holding("job"), repository }))).toMatchObject({ status: "ready" });
+    expect(await outcome(system.resources.site.setup({ ...holding(), repository }))).toMatchObject({ status: "ready" });
     expect(sent("PUT")).toEqual(['{"https_enforced":true}']);
   });
 
   test("whose failed build gives no reason says how it ended", async () => {
     answer = ({ path }) => (path.endsWith("/pages/builds") ? ok('[{"status":"errored","commit":"r","error":{"message":null}}]') : site(SERVED));
-    expect(await outcome(system.resources.site.publication({ ...holding("job"), revision: "r" }))).toEqual({
+    expect(await outcome(system.resources.site.publication({ ...holding(), revision: "r" }))).toEqual({
       status: "failed",
       reason: 'its build ended "errored"',
     });
@@ -529,7 +529,7 @@ describe("a site", () => {
     { name: "a refusal with no header", status: 403, headers: () => ({}), reason: "HTTP 403: no reason given" },
   ])("is refused after $name", async ({ status, headers, reason }) => {
     answer = () => [status, "[]", headers()];
-    expect(await outcome(system.resources.site.get(holding("job")))).toContain(reason);
+    expect(await outcome(system.resources.site.get(holding()))).toContain(reason);
     expect(asked).toHaveLength(1);
   });
 
@@ -542,7 +542,7 @@ describe("a site", () => {
       }
       return path.endsWith("/pages") ? site(SERVED) : NOT_FOUND;
     };
-    expect(await outcome(system.resources.site.get(holding("job")))).toMatchObject({ status: "found" });
+    expect(await outcome(system.resources.site.get(holding()))).toMatchObject({ status: "found" });
   });
 });
 

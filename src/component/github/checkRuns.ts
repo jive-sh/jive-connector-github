@@ -1,13 +1,14 @@
 import type { Infer } from "convex/values";
 import { Option, Schema, type Effect } from "effect";
+import { reachIncludes } from "jive-abstract-connector";
 import type { gitHost } from "jive-resource-provider-git-host";
 import { decoded, isMissing, succeeded, unexpected } from "./answers";
-import { gitHubFailure, type GitHubFailure } from "./failure";
+import { gitHubFailure, outsideReach, type GitHubFailure } from "./failure";
 import { GitHubHttp, type GitHubToken } from "./http/interface";
 import { isArchiveRef, isNumericId, parseRepositoryId, repositoryId, type RepositoryName } from "./names";
 import { MOST_PAGES, PER_PAGE } from "./pages";
 
-/** GitHub's own numbers for a repository and its owner, which a read under a pinned grant names. */
+/** GitHub's own numbers for a repository and its owner, which a pinned read names. */
 export interface RepositoryPin {
   readonly repositoryImmutableId: string;
   readonly ownerImmutableId: string;
@@ -46,7 +47,7 @@ const CheckRunPage = Schema.fromJsonString(
   }),
 );
 
-/** The repository a pin numbers, as `GET /repositories/{id}` answers it, wherever it is now. */
+/** The repository a numeric ID or pin numbers, as `GET /repositories/{id}` answers it, wherever it is now. */
 const NumberedRepository = Schema.fromJsonString(
   Schema.Struct({
     id: Schema.Number,
@@ -107,42 +108,49 @@ function* listed({
 }
 
 /**
- * Every check run of `ref` in the repository `id` names. Without a pin, the grant is on the name, and GitHub is asked at
- * that name. With one, the grant must pin that repository, and GitHub's numbers for it and its owner, and its current
- * owner and name, must still be the pin's and the id's before the runs are read at that owner and name. Otherwise it
- * answers missing, as `archiveLink` does.
+ * Every check run of `ref` in the repository `id` names (either `owner/name` or a lasting numeric repository ID).
+ * Enforces `reachIncludes(reach, owner)` before reading check runs, and verifies `maybePin` when given.
  */
 export function* checkRuns({
   token,
   id,
+  reach,
   ref,
   maybePin,
-  maybeImmutableIds,
 }: {
   readonly token: GitHubToken;
   readonly id: string;
+  readonly reach: ReadonlyArray<string>;
   readonly ref: string;
   readonly maybePin: Option.Option<RepositoryPin>;
-  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<CheckRuns, GitHubFailure, GitHubHttp> {
+  if (!isArchiveRef(ref)) return yield* gitHubFailure("The ref must be a branch, tag or whole commit hash of the repository");
+  if (Option.isSome(maybePin) && (!isNumericId(maybePin.value.repositoryImmutableId) || !isNumericId(maybePin.value.ownerImmutableId))) {
+    return yield* gitHubFailure("Invalid check runs repository pin");
+  }
+
+  const http = yield* GitHubHttp;
+  if (isNumericId(id)) {
+    if (Option.isSome(maybePin) && maybePin.value.repositoryImmutableId !== id) return { status: "missing" };
+    const doing = "verifying the repository";
+    const numbered = yield* http.read({ token, path: ["repositories", id], query: {} });
+    if (isMissing(numbered)) return { status: "missing" };
+    if (!succeeded(numbered)) return yield* unexpected({ answer: numbered, doing });
+    const current = yield* decoded({ schema: NumberedRepository, answer: numbered, doing });
+    if (String(current.id) !== id) return { status: "missing" };
+    if (!reachIncludes(reach, current.owner.login)) return yield* outsideReach(current.owner.login);
+    if (Option.isSome(maybePin) && String(current.owner.id) !== maybePin.value.ownerImmutableId) return { status: "missing" };
+    return yield* listed({ token, repository: { owner: current.owner.login, name: current.name }, ref });
+  }
+
   const maybeName = parseRepositoryId(id);
   if (Option.isNone(maybeName)) return { status: "missing" };
-  if (!isArchiveRef(ref)) return yield* gitHubFailure("The ref must be a branch, tag or whole commit hash of the repository");
   const repository = maybeName.value;
-  if (Option.isNone(maybePin)) {
-    if (Option.isSome(maybeImmutableIds)) return yield* gitHubFailure("An immutable ID grant requires a repository and owner pin");
-    return yield* listed({ token, repository, ref });
-  }
+  if (!reachIncludes(reach, repository.owner)) return yield* outsideReach(repository.owner);
+  if (Option.isNone(maybePin)) return yield* listed({ token, repository, ref });
+
   const pin = maybePin.value;
-  if (
-    !isNumericId(pin.repositoryImmutableId) ||
-    !isNumericId(pin.ownerImmutableId) ||
-    !Option.exists(maybeImmutableIds, (pinned) => pinned.includes(pin.repositoryImmutableId))
-  ) {
-    return yield* gitHubFailure("The check runs pin requires an immutable ID grant on this repository");
-  }
   const doing = "verifying the pinned repository";
-  const http = yield* GitHubHttp;
   const numbered = yield* http.read({ token, path: ["repositories", pin.repositoryImmutableId], query: {} });
   if (isMissing(numbered)) return { status: "missing" };
   if (!succeeded(numbered)) return yield* unexpected({ answer: numbered, doing });
@@ -151,7 +159,9 @@ export function* checkRuns({
     String(current.id) !== pin.repositoryImmutableId ||
     String(current.owner.id) !== pin.ownerImmutableId ||
     repositoryId({ owner: current.owner.login, name: current.name }) !== repositoryId(repository)
-  )
+  ) {
     return { status: "missing" };
+  }
+  if (!reachIncludes(reach, current.owner.login)) return yield* outsideReach(current.owner.login);
   return yield* listed({ token, repository, ref });
 }

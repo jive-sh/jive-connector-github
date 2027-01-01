@@ -169,7 +169,7 @@ export class FakeGitHub {
     const maybeIntercepted = this.intercept(asked);
     if (Option.isSome(maybeIntercepted)) return maybeIntercepted.value;
     if (!Option.contains(asked.maybeAuthorization, `Bearer ${this.token}`)) return json({ message: "Bad credentials" }, 401);
-    if (path === "repositories/42") return json(this.identity);
+    if (path === "repositories/42" || path === `repositories/${this.identity.id}`) return json(this.identity);
     if (path === "orgs/jive-sh/repos") {
       return json([
         { name: "docs", owner: { login: "jive-sh" }, has_pages: Option.isSome(this.maybePages) },

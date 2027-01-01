@@ -1,10 +1,11 @@
 import type { Infer } from "convex/values";
 import { Array as Arr, Option, Record, Schema, pipe, type Effect } from "effect";
+import { reachIncludes, type SystemResolveResult } from "jive-abstract-connector";
 import type { gitHost } from "jive-resource-provider-git-host";
 import { decoded, isMissing, reasonOf, succeeded, unexpected } from "./answers";
-import { gitHubFailure, type GitHubFailure } from "./failure";
+import { gitHubFailure, outsideReach, type GitHubFailure } from "./failure";
 import { GitHubHttp, type GitHubToken } from "./http/interface";
-import { hasControlCharacter, isArchiveRef, isObjectId, isOrganizationName, isRepositoryName, repositoryId, type RepositoryName } from "./names";
+import { hasControlCharacter, isArchiveRef, isNumericId, isObjectId, isOrganizationName, isRepositoryName, repositoryId, type RepositoryName } from "./names";
 import { pages, PER_PAGE } from "./pages";
 
 const NUMBER = /^[1-9][0-9]{0,9}$/;
@@ -14,6 +15,8 @@ const MOST_FILE_PAGES = 30;
 /** GitHub caps issue and pull request comment bodies at 65,536 characters. */
 const LONGEST_COMMENT = 65_536;
 const LONGEST_COMMIT_TITLE = 256;
+
+const GitHubId = Schema.Int.check(Schema.isGreaterThan(0));
 
 /**
  * A pull request as GitHub sends it. `head.repo` is null once the repository its branch was in is deleted, and names
@@ -38,12 +41,25 @@ const GitHubPullRequest = Schema.Struct({
   }),
   base: Schema.Struct({
     ref: Schema.String,
-    repo: Schema.Struct({ full_name: Schema.String, name: Schema.String, owner: Schema.Struct({ login: Schema.String }) }),
+    repo: Schema.Struct({
+      id: Schema.OptionFromOptionalKey(GitHubId),
+      full_name: Schema.String,
+      name: Schema.String,
+      owner: Schema.Struct({ login: Schema.String }),
+    }),
   }),
 });
 type GitHubPullRequest = typeof GitHubPullRequest.Type;
 const One = Schema.fromJsonString(GitHubPullRequest);
 const Many = Schema.fromJsonString(Schema.Array(GitHubPullRequest));
+
+const NumberedRepository = Schema.fromJsonString(
+  Schema.Struct({
+    id: GitHubId,
+    name: Schema.String,
+    owner: Schema.Struct({ login: Schema.String }),
+  }),
+);
 
 const FileStatus = Schema.Literals(["added", "removed", "modified", "renamed", "copied", "changed", "unchanged"]);
 const GitHubPullRequestFile = Schema.Struct({
@@ -84,6 +100,7 @@ const encodeFileNullable = Schema.encodeSync(
 export interface NamedPullRequest {
   readonly token: GitHubToken;
   readonly id: string;
+  readonly reach: ReadonlyArray<string>;
 }
 
 type Ready = { readonly status: "ready"; readonly resource: PullRequest };
@@ -99,6 +116,12 @@ interface PullRequestName {
   readonly number: string;
 }
 
+/** Opaque immutable pull request ID: `<repoNumericId>/<number>`. */
+interface OpaquePullRequestId {
+  readonly repositoryId: string;
+  readonly number: string;
+}
+
 const parsePullRequestId = (id: string): Option.Option<PullRequestName> => {
   const parts = id.split("/");
   return pipe(
@@ -107,6 +130,35 @@ const parsePullRequestId = (id: string): Option.Option<PullRequestName> => {
     Option.map(({ owner, name, number }) => ({ repository: { owner, name }, number })),
   );
 };
+
+const parseOpaquePullRequestId = (id: string): Option.Option<OpaquePullRequestId> => {
+  const parts = id.split("/");
+  return pipe(
+    Option.all({ repositoryId: Arr.get(parts, 0), number: Arr.get(parts, 1) }),
+    Option.filter(({ repositoryId: repoId, number }) => parts.length === 2 && isNumericId(repoId) && NUMBER.test(number)),
+  );
+};
+
+/** Resolves either `owner/name/number` or `<repoNumericId>/<number>`, enforcing `reach` on the repository owner. */
+function* resolveTarget({ token, id, reach }: NamedPullRequest): Effect.fn.Return<Option.Option<PullRequestName>, GitHubFailure, GitHubHttp> {
+  const maybeName = parsePullRequestId(id);
+  if (Option.isSome(maybeName)) {
+    if (!reachIncludes(reach, maybeName.value.repository.owner)) return yield* outsideReach(maybeName.value.repository.owner);
+    return maybeName;
+  }
+  const maybeOpaque = parseOpaquePullRequestId(id);
+  if (Option.isNone(maybeOpaque)) return Option.none();
+  const { repositoryId: repoId, number } = maybeOpaque.value;
+  const doing = "reading the pull request's repository";
+  const http = yield* GitHubHttp;
+  const answer = yield* http.read({ token, path: ["repositories", repoId], query: {} });
+  if (isMissing(answer)) return Option.none();
+  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
+  const repo = yield* decoded({ schema: NumberedRepository, answer, doing });
+  if (String(repo.id) !== repoId) return Option.none();
+  if (!reachIncludes(reach, repo.owner.login)) return yield* outsideReach(repo.owner.login);
+  return Option.some({ repository: { owner: repo.owner.login, name: repo.name }, number });
+}
 
 /** Whether the pull request's branch is in the repository of this full name. One whose repository is deleted is in none. */
 const isFrom = (fullName: string, pullRequest: GitHubPullRequest): boolean =>
@@ -186,6 +238,29 @@ function* read(token: GitHubToken, { repository, number }: PullRequestName): Eff
   return isOf(repository, body) && String(body.number) === number ? Option.some(body) : Option.none();
 }
 
+/** Resolves `owner/repo/number` to `<repoNumericId>/<number>`. */
+export function* resolve({
+  token,
+  name,
+  reach,
+}: {
+  readonly token: GitHubToken;
+  readonly name: string;
+  readonly reach: ReadonlyArray<string>;
+}): Effect.fn.Return<SystemResolveResult, GitHubFailure, GitHubHttp> {
+  const maybeName = parsePullRequestId(name);
+  if (Option.isNone(maybeName)) return { status: "not_found" };
+  if (!reachIncludes(reach, maybeName.value.repository.owner)) return yield* outsideReach(maybeName.value.repository.owner);
+  const maybePullRequest = yield* read(token, maybeName.value);
+  if (Option.isNone(maybePullRequest)) return { status: "not_found" };
+  const pullRequest = maybePullRequest.value;
+  if (!reachIncludes(reach, pullRequest.base.repo.owner.login)) return yield* outsideReach(pullRequest.base.repo.owner.login);
+  if (Option.isNone(pullRequest.base.repo.id)) {
+    return yield* gitHubFailure("reading the pull request: GitHub's answer isn't in the shape its API documents");
+  }
+  return { status: "resolved", immutableId: `${pullRequest.base.repo.id.value}/${pullRequest.number}` };
+}
+
 /**
  * Opens a pull request from the branch `head` into `base`. One already open between them is answered as it is: it is
  * never changed or opened twice.
@@ -193,13 +268,16 @@ function* read(token: GitHubToken, { repository, number }: PullRequestName): Eff
 export function* create({
   token,
   spec,
+  reach,
 }: {
   readonly token: GitHubToken;
   readonly spec: Infer<Provided["spec"]>;
+  readonly reach: ReadonlyArray<string>;
 }): Effect.fn.Return<Ready | Refused, GitHubFailure, GitHubHttp> {
   const repository = { owner: spec.organization, name: spec.repository };
   if (!isOrganizationName(spec.organization) || !isRepositoryName(spec.repository))
     return refused(`"${spec.organization}/${spec.repository}" isn't a name GitHub gives a repository`);
+  if (!reachIncludes(reach, spec.organization)) return yield* outsideReach(spec.organization);
   for (const branch of [spec.head, spec.base]) {
     if (!isArchiveRef(branch)) return refused(`"${branch}" isn't a branch of ${spec.organization}/${spec.repository}`);
   }
@@ -232,8 +310,8 @@ export function* create({
   return { status: "ready", resource: resourceOf(opened) };
 }
 
-export function* get({ token, id }: NamedPullRequest): Effect.fn.Return<Found | Missing, GitHubFailure, GitHubHttp> {
-  const maybeName = parsePullRequestId(id);
+export function* get({ token, id, reach }: NamedPullRequest): Effect.fn.Return<Found | Missing, GitHubFailure, GitHubHttp> {
+  const maybeName = yield* resolveTarget({ token, id, reach });
   if (Option.isNone(maybeName)) return { status: "missing" };
   const maybePullRequest = yield* read(token, maybeName.value);
   return Option.isNone(maybePullRequest) ? { status: "missing" } : { status: "found", resource: resourceOf(maybePullRequest.value) };
@@ -242,13 +320,16 @@ export function* get({ token, id }: NamedPullRequest): Effect.fn.Return<Found | 
 export function* list({
   token,
   parent,
+  reach,
 }: {
   readonly token: GitHubToken;
   readonly parent: Infer<Provided["parent"]>;
+  readonly reach: ReadonlyArray<string>;
 }): Effect.fn.Return<ReadonlyArray<PullRequest>, GitHubFailure, GitHubHttp> {
   if (!isOrganizationName(parent.organization) || !isRepositoryName(parent.repository)) {
     return yield* gitHubFailure(`"${parent.organization}/${parent.repository}" isn't a name GitHub gives a repository`);
   }
+  if (!reachIncludes(reach, parent.organization)) return yield* outsideReach(parent.organization);
   const maybeHead = Option.fromUndefinedOr(parent.head);
   if (Option.isSome(maybeHead) && !isArchiveRef(maybeHead.value)) return yield* gitHubFailure(`"${maybeHead.value}" isn't a branch name`);
   const listed = yield* openOf({ token, repository: { owner: parent.organization, name: parent.repository }, maybeHead, maybeBase: Option.none() });
@@ -259,9 +340,10 @@ export function* list({
 export function* update({
   token,
   id,
+  reach,
   changes,
 }: NamedPullRequest & { readonly changes: Infer<Provided["changes"]> }): Effect.fn.Return<Ready | Refused | Missing, GitHubFailure, GitHubHttp> {
-  const maybeName = parsePullRequestId(id);
+  const maybeName = yield* resolveTarget({ token, id, reach });
   if (Option.isNone(maybeName)) return { status: "missing" };
   const name = maybeName.value;
   const maybePullRequest = yield* read(token, name);
@@ -292,8 +374,8 @@ export function* update({
 }
 
 /** GitHub deletes no pull request, whoever asks. */
-export function* remove({ token, id }: NamedPullRequest): Effect.fn.Return<Missing | Refused, GitHubFailure, GitHubHttp> {
-  const maybeName = parsePullRequestId(id);
+export function* remove({ token, id, reach }: NamedPullRequest): Effect.fn.Return<Missing | Refused, GitHubFailure, GitHubHttp> {
+  const maybeName = yield* resolveTarget({ token, id, reach });
   if (Option.isNone(maybeName)) return { status: "missing" };
   const maybePullRequest = yield* read(token, maybeName.value);
   if (Option.isNone(maybePullRequest)) return { status: "missing" };
@@ -305,8 +387,8 @@ export function* remove({ token, id }: NamedPullRequest): Effect.fn.Return<Missi
  * renamed repository or non-PR issue answers missing, refuses listings truncated by GitHub's 3,000-file cap, and
  * refuses when files or the head commit change mid-read.
  */
-export function* files({ token, id }: NamedPullRequest): Effect.fn.Return<FilesAnswer, GitHubFailure, GitHubHttp> {
-  const maybeName = parsePullRequestId(id);
+export function* files({ token, id, reach }: NamedPullRequest): Effect.fn.Return<FilesAnswer, GitHubFailure, GitHubHttp> {
+  const maybeName = yield* resolveTarget({ token, id, reach });
   if (Option.isNone(maybeName)) return { status: "missing" };
   const name = maybeName.value;
   const maybePullRequest = yield* read(token, name);
@@ -361,11 +443,11 @@ export function* files({ token, id }: NamedPullRequest): Effect.fn.Return<FilesA
  * Posts a conversation comment on the pull request via GitHub's issue-comments endpoint after verifying the target is
  * an existing pull request (never commenting on a plain GitHub issue or a renamed repository).
  */
-export function* comment({ token, id, body }: NamedPullRequest & { readonly body: string }): Effect.fn.Return<CommentAnswer, GitHubFailure, GitHubHttp> {
-  const maybeName = parsePullRequestId(id);
-  if (Option.isNone(maybeName)) return { status: "missing" };
+export function* comment({ token, id, reach, body }: NamedPullRequest & { readonly body: string }): Effect.fn.Return<CommentAnswer, GitHubFailure, GitHubHttp> {
   if (body.trim() === "") return yield* gitHubFailure("a pull request comment needs a body");
   if (body.length > LONGEST_COMMENT) return yield* gitHubFailure(`a pull request comment is at most ${LONGEST_COMMENT} characters`);
+  const maybeName = yield* resolveTarget({ token, id, reach });
+  if (Option.isNone(maybeName)) return { status: "missing" };
   const name = maybeName.value;
   const maybePullRequest = yield* read(token, name);
   if (Option.isNone(maybePullRequest)) return { status: "missing" };
@@ -401,17 +483,18 @@ export interface PullRequestMerge extends NamedPullRequest {
 export function* merge({
   token,
   id,
+  reach,
   expectedHeadCommit,
   maybeMethod,
   maybeCommitTitle,
   maybeCommitMessage,
 }: PullRequestMerge): Effect.fn.Return<MergeAnswer, GitHubFailure, GitHubHttp> {
-  const maybeName = parsePullRequestId(id);
-  if (Option.isNone(maybeName)) return { status: "missing" };
   if (!isObjectId(expectedHeadCommit)) return yield* gitHubFailure("expectedHeadCommit must be a 40-character lowercase commit SHA");
   if (Option.exists(maybeCommitTitle, (title) => title.trim() === "" || title.length > LONGEST_COMMIT_TITLE || hasControlCharacter(title))) {
     return yield* gitHubFailure(`commitTitle must be a single non-empty line of at most ${LONGEST_COMMIT_TITLE} characters`);
   }
+  const maybeName = yield* resolveTarget({ token, id, reach });
+  if (Option.isNone(maybeName)) return { status: "missing" };
   const name = maybeName.value;
   const maybePullRequest = yield* read(token, name);
   if (Option.isNone(maybePullRequest)) return { status: "missing" };

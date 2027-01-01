@@ -8,7 +8,7 @@ import { staticSiteHostProvider } from "./github/pages/provider";
 import { legacyMethod } from "./github/signIn";
 import { gitHubSystem } from "./github/system";
 
-/** GitHub behind `defineConnector`'s check of the grant and the connection's reach, which every function here goes through. */
+/** GitHub behind `defineConnector`'s check of organization ownership, connection reach, and enabled resource types. */
 export const github = gitHubSystem(() => ({
   api: Option.getOrElse(Option.fromUndefinedOr(process.env["GITHUB_API_URL"]), () => GITHUB.api),
   web: Option.getOrElse(Option.fromUndefinedOr(process.env["GITHUB_WEB_URL"]), () => GITHUB.web),

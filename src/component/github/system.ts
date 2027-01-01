@@ -15,11 +15,11 @@ import {
 import { gitHubFailure, ofConnection, type GitHubFailure } from "./failure";
 import { gitHubHttpLayer, type GitHubAddresses } from "./http/impl";
 import type { GitHubHttp, GitHubToken } from "./http/interface";
-import { issueCredential, NO_NARROWER_CREDENTIAL, PIN_UNSUPPORTED, type IssueCall } from "./issue";
+import { issueCredential, NO_NARROWER_CREDENTIAL, type IssueCall } from "./issue";
 import * as organizations from "./organizations";
 import { organizationSshKeySetupStep } from "./orgSshKey";
-import * as pullRequests from "./pullRequests";
 import { githubPagesSites } from "./pages/sites";
+import * as pullRequests from "./pullRequests";
 import * as repositories from "./repositories";
 import * as signIn from "./signIn";
 import { commitSource, defaultBranchHead, dispatchLockPreparation, sourceWriteAccess, type SourceCommit } from "./sourceCommit";
@@ -38,16 +38,16 @@ type Merged = Omit<pullRequests.PullRequestMerge, "maybeMethod" | "maybeCommitTi
   Pick<OperationArgs<typeof gitHost.resourceTypes.pullRequest.operations.merge>, "method" | "commitTitle" | "commitMessage">;
 
 /**
- * GitHub as a connector's system: what `defineConnector` runs, each function after the grant it needs was checked. The
- * token is only ever in memory, and no function answers with it.
+ * GitHub as a connector's system: what `defineConnector` runs, each function after organization ownership, connection
+ * reach, and enabled resource type checks. The token is only ever in memory, and no function answers with it.
  */
 export const gitHubSystem = (addresses: () => GitHubAddresses, maybeAppConfig: () => Option.Option<GitHubAppConfig> = readGitHubAppConfigFromEnv) => {
   const run = <A>(step: () => Effect.fn.Return<A, GitHubFailure, GitHubHttp>): Effect.Effect<A, GitHubFailure> =>
     pipe(Effect.gen(step), Effect.provide(Layer.suspend(() => gitHubHttpLayer(addresses()))));
-  const byName =
+  const execute =
     <Input, A>(step: (input: Input) => Effect.fn.Return<A, GitHubFailure, GitHubHttp>) =>
-    (input: Input & { readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>> }): Effect.Effect<A, SystemError> =>
-      Option.isNone(input.maybeImmutableIds) ? ofConnection(run(() => step(input))) : Effect.fail(gitHubFailure(PIN_UNSUPPORTED));
+    (input: Input): Effect.Effect<A, SystemError> =>
+      ofConnection(run(() => step(input)));
   return {
     system: githubIdentity.system,
     refusals: signIn.deviceRefusals,
@@ -89,41 +89,49 @@ export const gitHubSystem = (addresses: () => GitHubAddresses, maybeAppConfig: (
     legacyResources: LEGACY_RESOURCE_TYPES,
     issue: (input: IssueCall) => ofConnection(run(() => issueCredential({ ...input, maybeAppConfig: maybeAppConfig() }))),
     receiveWebhook: (input: SystemWebhookInput) => ofConnection(receiveWebhook(input)),
-    pollEvents: (input: { readonly token: GitHubToken; readonly maybeCursor: Option.Option<string> }) => ofConnection(run(() => pollEvents(input))),
+    pollEvents: (input: {
+      readonly token: GitHubToken;
+      readonly organization: string;
+      readonly reach: ReadonlyArray<string>;
+      readonly maybeCursor: Option.Option<string>;
+    }) => ofConnection(run(() => pollEvents(input))),
     resources: {
       organization: {
-        create: byName(organizations.create),
-        get: byName(organizations.get),
-        list: byName(organizations.list),
-        update: byName(organizations.update),
-        remove: byName(organizations.remove),
+        create: execute(organizations.create),
+        get: execute(organizations.get),
+        list: execute(organizations.list),
+        update: execute(organizations.update),
+        remove: execute(organizations.remove),
+        resolve: execute(organizations.resolve),
       },
       repository: {
-        create: byName(repositories.create),
-        get: byName(repositories.get),
-        list: byName(repositories.list),
-        update: byName(repositories.update),
-        remove: byName(repositories.remove),
+        create: execute(repositories.create),
+        get: execute(repositories.get),
+        list: execute(repositories.list),
+        update: execute(repositories.update),
+        remove: execute(repositories.remove),
+        resolve: execute(repositories.resolve),
         archiveLink: (input: Pinnable<Parameters<typeof repositories.archiveLink>[0]>) =>
           ofConnection(run(() => repositories.archiveLink({ ...input, maybePin: Option.fromUndefinedOr(input.pin) }))),
         checkRuns: (input: Pinnable<Parameters<typeof checkRuns>[0]>) =>
           ofConnection(run(() => checkRuns({ ...input, maybePin: Option.fromUndefinedOr(input.pin) }))),
         defaultBranchHead: (input: Pinnable<Parameters<typeof defaultBranchHead>[0]>) =>
           ofConnection(run(() => defaultBranchHead({ ...input, maybePin: Option.fromUndefinedOr(input.pin) }))),
-        sourceWriteAccess: (input: Parameters<typeof sourceWriteAccess>[0]) => ofConnection(run(() => sourceWriteAccess(input))),
-        dispatchLockPreparation: (input: Parameters<typeof dispatchLockPreparation>[0]) => ofConnection(run(() => dispatchLockPreparation(input))),
+        sourceWriteAccess: execute(sourceWriteAccess),
+        dispatchLockPreparation: execute(dispatchLockPreparation),
         commitSource: (input: Committed) =>
           ofConnection(run(() => commitSource({ ...input, deletions: Option.getOrElse(Option.fromUndefinedOr(input.deletions), () => []) }))),
       },
       pullRequest: {
-        create: byName(pullRequests.create),
-        get: byName(pullRequests.get),
-        list: byName(pullRequests.list),
-        update: byName(pullRequests.update),
-        remove: byName(pullRequests.remove),
-        files: byName(pullRequests.files),
-        comment: byName(pullRequests.comment),
-        merge: byName((input: Merged) =>
+        create: execute(pullRequests.create),
+        get: execute(pullRequests.get),
+        list: execute(pullRequests.list),
+        update: execute(pullRequests.update),
+        remove: execute(pullRequests.remove),
+        resolve: execute(pullRequests.resolve),
+        files: execute(pullRequests.files),
+        comment: execute(pullRequests.comment),
+        merge: execute((input: Merged) =>
           pullRequests.merge({
             ...input,
             maybeMethod: Option.fromUndefinedOr(input.method),

@@ -18,6 +18,9 @@ export class GitHubFailure extends Data.TaggedError("SystemFailure")<{
 /** A failure for which no declared refusal exists, and which says nothing of the sign-in. */
 export const gitHubFailure = (message: string): GitHubFailure => new GitHubFailure({ message, maybeCode: Option.none(), signInExpired: false });
 
+/** The connection's configured reach does not include `owner`. */
+export const outsideReach = (owner: string): GitHubFailure => gitHubFailure(`the connection doesn't reach "${owner}"`);
+
 export const SIGN_IN_REFUSED_STATUS = 401;
 
 /** GitHub no longer accepts the token `named` was sent with. */
