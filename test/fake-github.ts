@@ -287,6 +287,8 @@ export class FakeGitHub {
   maybeNextInstallationToken: Option.Option<string> = Option.none();
   /** Optional HTTP refusal for `POST /app/installations/{id}/access_tokens`. */
   maybeInstallationTokenRefusal: Option.Option<{ readonly status: number; readonly message: string }> = Option.none();
+  /** What `DELETE /installation/token` answers instead of ending the token, when a test sets it. */
+  maybeRevocationAnswer: Option.Option<() => Response> = Option.none();
   /** What GitHub answers every authenticated call with, whatever the call and however good its token. */
   maybeEveryCall: Option.Option<() => Response> = Option.none();
   userBroken = false;
@@ -445,6 +447,7 @@ export class FakeGitHub {
       return await this.appApi(request.method, path, maybeAuthorization, body);
     }
     if (request.method === "DELETE" && path.is(0, "installation") && path.is(1, "token") && path.count === 2) {
+      if (Option.isSome(this.maybeRevocationAnswer)) return this.maybeRevocationAnswer.value();
       const maybeBearer = Option.map(
         Option.filter(maybeAuthorization, (sent) => sent.startsWith("Bearer ")),
         (sent) => sent.slice("Bearer ".length),

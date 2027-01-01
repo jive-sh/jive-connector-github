@@ -634,6 +634,32 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      revokeToken: FunctionReference<
+        "action",
+        "internal",
+        {
+          accessToken: string;
+          connection: string;
+          id: string;
+          organization: string;
+        },
+        { status: "revoked" } | { reason: string; status: "refused" },
+        Name
+      >;
+      sourceToken: FunctionReference<
+        "action",
+        "internal",
+        { connection: string; id: string; organization: string },
+        | {
+            account: { email: string; login: string };
+            expiresAt: number;
+            status: "issued";
+            token: string;
+          }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       update: FunctionReference<
         "action",
         "internal",

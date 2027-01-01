@@ -23,6 +23,7 @@ import * as pullRequests from "./pullRequests";
 import * as repositories from "./repositories";
 import * as signIn from "./signIn";
 import { commitSource, defaultBranchHead, dispatchLockPreparation, sourceWriteAccess, type SourceCommit } from "./sourceCommit";
+import { revokeToken, sourceToken } from "./sourceToken";
 import { pollEvents, receiveWebhook } from "./webhooks";
 
 export { NO_NARROWER_CREDENTIAL };
@@ -103,6 +104,9 @@ export const gitHubSystem = (addresses: () => GitHubAddresses, maybeAppConfig: (
         update: execute(organizations.update),
         remove: execute(organizations.remove),
         resolve: execute(organizations.resolve),
+        sourceToken: (input: Omit<Parameters<typeof sourceToken>[0], "maybeAppConfig">) =>
+          ofConnection(run(() => sourceToken({ ...input, maybeAppConfig: maybeAppConfig() }))),
+        revokeToken: execute(revokeToken),
       },
       repository: {
         create: execute(repositories.create),

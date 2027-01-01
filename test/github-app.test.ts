@@ -790,6 +790,55 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
     });
   });
 
+  test("organizations:sourceToken and revokeToken give a jive-app connection's organization a source token and take it back", async () => {
+    github.installations.push({ id: 9020, owner: "acme", ownerType: "Organization", permissions: FULL_APP_PERMISSIONS, maybeSuspendedAt: Option.none() });
+    github.installationAppMeta.set(9020, { appId: GITHUB_APP_DEFAULT_ID, appSlug: GITHUB_APP_SLUG });
+    github.users.add(GITHUB_APP_BOT_LOGIN);
+    const uses = [{ organization: "org", reach: ["acme"] }];
+    const begun = started(
+      await run("deviceSignIn:start", {
+        owner: "owner-source",
+        organization: "org",
+        inputs: { organization: "acme" },
+        requested: EVERY_RESOURCE_TYPE,
+        method: GITHUB_APP_OPTION_ID,
+      }),
+    );
+    await permitPoll();
+    const { connectionId } = connected(await run("deviceSignIn:poll", { owner: "owner-source", requestId: begun.requestId, organization: "org", uses }));
+
+    // Another organization's call is refused by the component before GitHub hears of it.
+    github.seen = [];
+    expect(await run("organizations:sourceToken", { connection: connectionId, organization: "other-org", id: "acme" })).toMatchObject({ status: "refused" });
+    expect(github.seen).toEqual([]);
+    // A caller the trusted-caller contract no longer takes is refused by the function's own arguments.
+    await expect(run("organizations:sourceToken", { connection: connectionId, organization: "org", id: "acme", caller: { holder: "x", organization: "org" } })).rejects.toThrow();
+
+    const Issued = Schema.decodeUnknownSync(
+      Schema.Struct({
+        status: Schema.Literal("issued"),
+        token: Schema.String,
+        expiresAt: Schema.Number,
+        account: Schema.Struct({ login: Schema.String, email: Schema.String }),
+      }),
+    );
+    const issued = Issued(await run("organizations:sourceToken", { connection: connectionId, organization: "org", id: "acme" }));
+    expect(issued.token).toStartWith("ghs_installation-token-");
+    expect(issued.expiresAt).toBeLessThanOrEqual(Date.now() + 3_600_000);
+    expect(issued.account).toEqual({ login: GITHUB_APP_BOT_LOGIN, email: `99+${GITHUB_APP_BOT_LOGIN}@users.noreply.github.com` });
+    expect(github.bodies("POST").at(-1)).toEqual({ permissions: { contents: "write", pull_requests: "write", issues: "write", metadata: "read" } });
+
+    // The connector checks the token's form before it sends anything, and GitHub's fake names its tokens with dashes.
+    const refusedForm = await run("organizations:revokeToken", { connection: connectionId, organization: "org", id: "acme", accessToken: issued.token });
+    expect(refusedForm).toEqual({ status: "refused", reason: "that isn't a GitHub App installation token" });
+    github.maybeNextInstallationToken = Option.some(`ghs_${"Zz9".repeat(12)}`);
+    const shaped = Issued(await run("organizations:sourceToken", { connection: connectionId, organization: "org", id: "acme" }));
+    expect(await run("organizations:revokeToken", { connection: connectionId, organization: "org", id: "acme", accessToken: shaped.token })).toEqual({
+      status: "revoked",
+    });
+    expect(github.ended).toContain(shaped.token);
+  });
+
   test("connection:issue enforces org/reach gate, secret scrubbing, and scoped 1-hour token issuance for jive-app connections", async () => {
     github.installations.push({
       id: 9010,
