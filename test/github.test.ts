@@ -1104,9 +1104,10 @@ describe("pullRequests", () => {
 
   test("update changes the title and description, and closes and reopens", async () => {
     open();
-    expect(
-      await ask(pullRequests().update({ token, reach, id: "acme/site/1", changes: { title: "Fix every link", body: "All of them." } })),
-    ).toMatchObject({ status: "ready", resource: { title: "Fix every link", body: "All of them.", state: "open" } });
+    expect(await ask(pullRequests().update({ token, reach, id: "acme/site/1", changes: { title: "Fix every link", body: "All of them." } }))).toMatchObject({
+      status: "ready",
+      resource: { title: "Fix every link", body: "All of them.", state: "open" },
+    });
     expect(await ask(pullRequests().update({ token, reach, id: "acme/site/1", changes: { state: "closed" } }))).toMatchObject({
       status: "ready",
       resource: { state: "closed" },
