@@ -9,10 +9,11 @@ export default defineComponent("github", {
     // Unset, GitHub itself. Tests name a fake on this machine; any other address must be HTTPS.
     GITHUB_API_URL: v.optional(v.string()),
     GITHUB_WEB_URL: v.optional(v.string()),
-    // Jive GitHub App (`clanker-jive`, default App ID 4617825) or custom GitHub App private key (PEM or single-line base64 PEM).
+    // Shared Jive GitHub App (`clanker-jive`, default App ID 4617825) private key (PEM or single-line base64 PEM); never used by `custom-app`.
     GITHUB_APP_ID: v.optional(v.string()),
     GITHUB_APP_PRIVATE_KEY: v.optional(v.string()),
-    // Optional fallback symmetric secret used to verify `X-Hub-Signature-256` on inbound GitHub webhooks.
+    // Shared Jive GitHub App webhook secrets (`_PREVIOUS` optional during zero-downtime rotation); never used by `custom-app`.
     GITHUB_WEBHOOK_SECRET: v.optional(v.string()),
+    GITHUB_WEBHOOK_SECRET_PREVIOUS: v.optional(v.string()),
   },
 });

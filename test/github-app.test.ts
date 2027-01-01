@@ -4,6 +4,7 @@ import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import { Array as Arr, Effect, Option, Result, Schema } from "effect";
 import { Base64, Base64Url } from "effect/encoding";
+import { sealCredential } from "jive-abstract-connector";
 import {
   customGitHubAppCredentialFor,
   GITHUB_APP_BOT_LOGIN,
@@ -20,7 +21,13 @@ import {
   missingGitHubAppPermissions,
   PERSONAL_ACCOUNT_OPTION_ID,
 } from "../src/client/index";
-import { importGitHubAppPrivateKey, signGitHubAppJwt, type GitHubAppConfig } from "../src/component/github/appAuth";
+import {
+  createPemGitHubAppJwtSigner,
+  importGitHubAppPrivateKey,
+  signGitHubAppJwt,
+  type GitHubAppConfig,
+  type GitHubAppJwtSigner,
+} from "../src/component/github/appAuth";
 import { EVERY_RESOURCE_TYPE } from "../src/component/github/credential";
 import { isGitHubAppToken, type GitHubAppInstallationToken } from "../src/component/github/http/interface";
 import { scopesOf, tokenOf } from "../src/component/github/signIn";
@@ -126,6 +133,27 @@ describe("Web Crypto RS256 GitHub App JWT signing", () => {
       const jwt = await Effect.runPromise(signGitHubAppJwt({ appId: GITHUB_APP_DEFAULT_ID, privateKey: keyText, nowMs }));
       await verifyJwt(jwt, GITHUB_APP_DEFAULT_ID);
     }
+  });
+
+  test("createPemGitHubAppJwtSigner produces valid RS256 JWTs matching signGitHubAppJwt and rejects malformed keys", async () => {
+    const nowMs = Date.now();
+    for (const keyText of [pkcs8Pem, pkcs1Pem, pkcs8Pem.replaceAll("\n", "\\n"), base64Pem]) {
+      const signer: GitHubAppJwtSigner = createPemGitHubAppJwtSigner(GITHUB_APP_DEFAULT_ID, keyText);
+      const signerJwt = await Effect.runPromise(signer.signJwt(nowMs));
+      const directJwt = await Effect.runPromise(signGitHubAppJwt({ appId: GITHUB_APP_DEFAULT_ID, privateKey: keyText, nowMs }));
+      await verifyJwt(signerJwt, GITHUB_APP_DEFAULT_ID);
+      expect(signerJwt).toBe(directJwt);
+    }
+
+    const secretJunk = "SUPER_SECRET_SIGNER_KEY_MATERIAL_99999";
+    const badKeyResult = await Effect.runPromise(Effect.result(createPemGitHubAppJwtSigner(GITHUB_APP_DEFAULT_ID, secretJunk).signJwt(nowMs)));
+    expect(Result.isFailure(badKeyResult)).toBe(true);
+    if (Result.isFailure(badKeyResult)) {
+      expect(badKeyResult.failure.message).not.toContain(secretJunk);
+    }
+
+    const emptyAppIdResult = await Effect.runPromise(Effect.result(createPemGitHubAppJwtSigner("   ", pkcs8Pem).signJwt(nowMs)));
+    expect(Result.isFailure(emptyAppIdResult)).toBe(true);
   });
 
   test("rejects malformed private keys without leaking key text", async () => {
@@ -243,10 +271,34 @@ describe("GitHub App fine-grained permissions and legacy blob compatibility", ()
       appId: GITHUB_APP_DEFAULT_ID,
       owner: "acme",
       ownerType: "Organization",
+      maybeAppMode: Option.none(),
       maybePrivateKeyPem: Option.none(),
       maybeWebhookSecret: Option.none(),
     });
     expect(scopesOf(app)).toEqual([]);
+
+    const customApp = JSON.stringify({
+      kind: "github-app",
+      appMode: "custom-app",
+      accessToken: "ghs_custom",
+      installationId: 888,
+      appId: "999111",
+      owner: "acme",
+      ownerType: "Organization",
+      permissions: FULL_APP_PERMISSIONS,
+    });
+    expect(tokenOf(customApp)).toEqual({
+      kind: "github-app",
+      accessToken: "ghs_custom",
+      maybeRefreshToken: Option.none(),
+      installationId: 888,
+      appId: "999111",
+      owner: "acme",
+      ownerType: "Organization",
+      maybeAppMode: Option.some("custom-app"),
+      maybePrivateKeyPem: Option.none(),
+      maybeWebhookSecret: Option.none(),
+    });
   });
 });
 
@@ -427,13 +479,13 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
     github.installationAppMeta.set(customInstallationId, { appId: customAppId, appSlug: "acme-internal" });
     const repo = github.add({ owner: "acme", name: "site" });
 
-    // Connect using custom-app blob with per-app appId and installationId (while GITHUB_APP_ID stays at default 4617825!).
+    // Connect using custom-app blob with per-app appId, installationId, and its own privateKey (while GITHUB_APP_ID stays at default 4617825).
     const connectAnswer = await run("connection:connect", {
       organization: "org",
       reach: ["acme"],
       method: GITHUB_CUSTOM_APP_OPTION_ID,
       requested: EVERY_RESOURCE_TYPE,
-      blob: JSON.stringify({ kind: "custom-app", appId: customAppId, installationId: String(customInstallationId) }),
+      blob: JSON.stringify({ kind: "custom-app", appId: customAppId, installationId: String(customInstallationId), privateKey: pkcs1Pem }),
     });
     const customConnected = Schema.decodeUnknownSync(
       Schema.Struct({
@@ -1007,6 +1059,119 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
     });
     expect(issued).toMatchObject({ status: "issued", variables: { GITHUB_TOKEN: expect.stringMatching(/^ghs_/) } });
   });
+
+  test("custom-app connect, refresh, and issue fail closed when privateKey is missing despite GITHUB_APP_PRIVATE_KEY in env", async () => {
+    process.env["GITHUB_APP_ID"] = GITHUB_APP_DEFAULT_ID;
+    process.env["GITHUB_APP_PRIVATE_KEY"] = base64Pem;
+    const repo = github.add({ owner: "acme", name: "site" });
+    github.installations = [
+      {
+        id: 9099,
+        owner: "acme",
+        ownerType: "Organization",
+        permissions: FULL_APP_PERMISSIONS,
+        maybeSuspendedAt: Option.none(),
+      },
+      {
+        id: 8801,
+        owner: "acme",
+        ownerType: "Organization",
+        permissions: FULL_APP_PERMISSIONS,
+        maybeSuspendedAt: Option.none(),
+      },
+    ];
+    github.installationAppMeta.set(8801, { appId: "998877", appSlug: "acme-ci-bot" });
+
+    // 1. Connect MUST refuse when privateKey is omitted or blank — even when targeting clanker-jive's own App ID!
+    for (const badBlob of [
+      JSON.stringify({ kind: "custom-app", appId: GITHUB_APP_DEFAULT_ID, installationId: "9099" }),
+      JSON.stringify({ kind: "custom-app", appId: GITHUB_APP_DEFAULT_ID, installationId: "9099", privateKey: "   " }),
+      JSON.stringify({ kind: "custom-app", appId: "998877", installationId: "8801" }),
+      JSON.stringify({ appId: GITHUB_APP_DEFAULT_ID, installationId: "9099" }),
+    ]) {
+      github.seen = [];
+      const refusedConnect = await run("connection:connect", {
+        organization: "org",
+        reach: ["acme"],
+        method: GITHUB_CUSTOM_APP_OPTION_ID,
+        requested: EVERY_RESOURCE_TYPE,
+        blob: badBlob,
+      });
+      expect(refusedConnect).toEqual({
+        status: "refused",
+        reason: "connecting failed: Custom GitHub App requires its own private key (.pem); it cannot fall back to Jive's GitHub App key.",
+      });
+      expect(github.seen).toEqual([]);
+    }
+    expect(await ask("connection:forOrganization", { organization: "org" })).toEqual([]);
+
+    // 2. Connect a valid custom-app, then simulate a sealed custom-app row missing privateKeyPem (e.g., corrupted/legacy row).
+    const validCustom = Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("connected"), connection: Schema.String }))(
+      await run("connection:connect", {
+        organization: "org",
+        reach: ["acme"],
+        method: GITHUB_CUSTOM_APP_OPTION_ID,
+        requested: EVERY_RESOURCE_TYPE,
+        blob: JSON.stringify({ kind: "custom-app", appId: "998877", installationId: "8801", privateKey: pkcs1Pem }),
+      }),
+    );
+
+    const strippedCustomBlob = JSON.stringify({
+      kind: "github-app",
+      appMode: "custom-app",
+      accessToken: "ghs_stripped_custom_token",
+      installationId: 9099,
+      appId: GITHUB_APP_DEFAULT_ID,
+      owner: "acme",
+      ownerType: "Organization",
+      permissions: FULL_APP_PERMISSIONS,
+    });
+    const resealed = await sealCredential(Option.fromUndefinedOr(process.env["CONNECTION_KEY"]), strippedCustomBlob, JSON.stringify(["org", "github"]));
+    if (typeof resealed === "string") throw new Error(resealed);
+    await t.run(async ({ db }) => {
+      for (const row of await db.query("connections").withIndex("by_creation_time").take(256)) {
+        if (String(row._id) === validCustom.connection) {
+          await db.patch(row._id, { sealed: resealed.sealed, keyVersion: resealed.keyVersion });
+        }
+      }
+    });
+
+    // connection:issue MUST refuse without touching GitHub (never signing with GITHUB_APP_PRIVATE_KEY).
+    github.seen = [];
+    const refusedIssue = await run("connection:issue", {
+      connection: validCustom.connection,
+      organization: "org",
+      grant: { resourceType: "repository", instance: "acme/site", permission: "read" },
+      job: {
+        repository: { id: String(repo.id), owner: "acme", name: "site" },
+        step: "build",
+        environment: "latest",
+        idToken: JSON.parse("null"),
+      },
+    });
+    expect(refusedIssue).toEqual({
+      status: "refused",
+      reason: "Custom GitHub App connection is missing its own private key (.pem); it cannot fall back to Jive's GitHub App key.",
+    });
+    expect(github.seen).toEqual([]);
+
+    // Near-expiry automatic refresh MUST also fail closed without touching GitHub!
+    await t.run(async ({ db }) => {
+      for (const row of await db.query("connections").withIndex("by_creation_time").take(256)) {
+        if (String(row._id) === validCustom.connection) {
+          await db.patch(row._id, { expiresAt: Date.now() + 1_000 });
+        }
+      }
+    });
+    github.seen = [];
+    const refusedRefreshRead = await run("repositories:get", {
+      connection: validCustom.connection,
+      organization: "org",
+      id: "acme/site",
+    });
+    expect(refusedRefreshRead).toMatchObject({ status: "refused" });
+    expect(github.seen).toEqual([]);
+  });
 });
 
 describe("gitHubSystem.issue for jive-app scoped installation tokens", () => {
@@ -1022,6 +1187,7 @@ describe("gitHubSystem.issue for jive-app scoped installation tokens", () => {
     appId: GITHUB_APP_DEFAULT_ID,
     owner: "acme",
     ownerType: "Organization",
+    maybeAppMode: Option.some("jive-app"),
     maybePrivateKeyPem: Option.none(),
     maybeWebhookSecret: Option.none(),
   };
@@ -1246,6 +1412,76 @@ describe("gitHubSystem.issue for jive-app scoped installation tokens", () => {
     expect(Result.isFailure(gone)).toBe(true);
     if (Result.isFailure(gone)) {
       expect(gone.failure._tag).toBe("SignInExpired");
+    }
+  });
+
+  test("custom-app refresh and issue fail closed when privateKeyPem is missing despite GITHUB_APP_PRIVATE_KEY", async () => {
+    const customAppMissingKey: GitHubAppInstallationToken = {
+      kind: "github-app",
+      accessToken: "ghs_custom-token-no-key",
+      maybeRefreshToken: Option.none(),
+      installationId: appToken.installationId,
+      appId: GITHUB_APP_DEFAULT_ID,
+      owner: "acme",
+      ownerType: "Organization",
+      maybeAppMode: Option.some("custom-app"),
+      maybePrivateKeyPem: Option.none(),
+      maybeWebhookSecret: Option.none(),
+    };
+    const legacyCustomAppMissingKey: GitHubAppInstallationToken = {
+      kind: "github-app",
+      accessToken: "ghs_legacy-custom-token-no-key",
+      maybeRefreshToken: Option.none(),
+      installationId: appToken.installationId,
+      appId: "999111",
+      owner: "acme",
+      ownerType: "Organization",
+      maybeAppMode: Option.none(),
+      maybePrivateKeyPem: Option.none(),
+      maybeWebhookSecret: Option.none(),
+    };
+
+    for (const token of [customAppMissingKey, legacyCustomAppMissingKey]) {
+      github.seen = [];
+      const answer = await ask(
+        system.issue({
+          token,
+          reach: ["acme"],
+          grant: { resourceType: "repository", instance: "acme/site", permission: "read" },
+        }),
+      );
+      expect(answer).toEqual({
+        status: "refused",
+        reason: "Custom GitHub App connection is missing its own private key (.pem); it cannot fall back to Jive's GitHub App key.",
+      });
+      expect(github.seen).toEqual([]);
+    }
+
+    for (const blob of [
+      JSON.stringify({
+        kind: "github-app",
+        appMode: "custom-app",
+        accessToken: "ghs_custom-token-no-key",
+        installationId: appToken.installationId,
+        appId: GITHUB_APP_DEFAULT_ID,
+        owner: "acme",
+        ownerType: "Organization",
+        permissions: FULL_APP_PERMISSIONS,
+      }),
+      JSON.stringify({
+        kind: "github-app",
+        accessToken: "ghs_legacy-custom-token-no-key",
+        installationId: appToken.installationId,
+        appId: "999111",
+        owner: "acme",
+        ownerType: "Organization",
+        permissions: FULL_APP_PERMISSIONS,
+      }),
+    ]) {
+      github.seen = [];
+      const refreshed = await Effect.runPromise(Effect.result(system.refresh({ blob })));
+      expect(Result.isFailure(refreshed)).toBe(true);
+      expect(github.seen).toEqual([]);
     }
   });
 });

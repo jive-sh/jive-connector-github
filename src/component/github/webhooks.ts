@@ -6,17 +6,33 @@ import { decoded, isMissing, reasonOf, succeeded, unexpected } from "./answers";
 import { gitHubFailure, type GitHubFailure } from "./failure";
 import { GitHubHttp, isGitHubAppToken, type GitHubAnswer, type GitHubToken } from "./http/interface";
 import { isNumericId, isOrganizationName, parseRepositoryId } from "./names";
-import { storedAppWebhookSecretOf } from "./signIn";
+import { storedAppMetadataOf } from "./signIn";
 
 const SIGNATURE_PREFIX = "sha256=";
 const HEX_64 = /^[0-9a-fA-F]{64}$/;
 const HANDLED_PR_ACTIONS = new Set(["opened", "synchronize"]);
+const APP_ACCOUNT_PREFIX = "app:";
+const CUSTOM_APP_ACCOUNT_PREFIX = "custom-app:";
 
-const readWebhookSecretFromEnv = (): Option.Option<string> =>
-  Option.filter(
-    Option.map(Option.fromUndefinedOr(process.env["GITHUB_WEBHOOK_SECRET"]), (value) => value.trim()),
-    (value) => value.length > 0,
-  );
+/**
+ * Reads all non-empty Jive GitHub webhook secrets from environment variables in rotation order:
+ * current `GITHUB_WEBHOOK_SECRET` first, followed by optional `GITHUB_WEBHOOK_SECRET_PREVIOUS` for zero-downtime rotation.
+ */
+export const readWebhookSecretsFromEnv = (): ReadonlyArray<string> => {
+  const secrets: Array<string> = [];
+  const seen = new Set<string>();
+  for (const name of ["GITHUB_WEBHOOK_SECRET", "GITHUB_WEBHOOK_SECRET_PREVIOUS"]) {
+    const maybeValue = Option.filter(
+      Option.map(Option.fromUndefinedOr(process.env[name]), (value) => value.trim()),
+      (value) => value.length > 0,
+    );
+    if (Option.isSome(maybeValue) && !seen.has(maybeValue.value)) {
+      seen.add(maybeValue.value);
+      secrets.push(maybeValue.value);
+    }
+  }
+  return secrets;
+};
 
 const headerOf = (headers: Readonly<Record<string, string>>, name: string): Option.Option<string> => {
   const wanted = name.toLowerCase();
@@ -76,6 +92,27 @@ const verifyGitHubSignature = (input: {
       catch: () => gitHubFailure("Failed to compute HMAC-SHA256 webhook signature."),
     });
     return constantTimeEqual(new Uint8Array(computed), maybeExpectedBytes.value);
+  });
+
+/**
+ * Verifies GitHub's `X-Hub-Signature-256` (`sha256=<hex>`) in constant time against every non-empty candidate secret
+ * (supporting zero-downtime dual-secret rotation across `[GITHUB_WEBHOOK_SECRET, GITHUB_WEBHOOK_SECRET_PREVIOUS]`).
+ */
+export const verifyGitHubWebhookSignature = (input: {
+  readonly webhookSecrets: ReadonlyArray<string>;
+  readonly body: string;
+  readonly signatureHeader: string;
+}): Effect.Effect<boolean, GitHubFailure> =>
+  Effect.gen(function* () {
+    let matched = false;
+    for (const rawSecret of input.webhookSecrets) {
+      const secret = rawSecret.trim();
+      if (secret.length === 0) continue;
+      if (yield* verifyGitHubSignature({ secret, body: input.body, signatureHeader: input.signatureHeader })) {
+        matched = true;
+      }
+    }
+    return matched;
   });
 
 const parseTimestampMs = (candidates: ReadonlyArray<Option.Option<string>>): number => {
@@ -252,56 +289,169 @@ const sealedWebhookConnectionsRef = makeFunctionReference<"query", { readonly or
 
 const maybeConnectionKeyFromEnv = (): Option.Option<string> => Option.fromUndefinedOr(process.env["CONNECTION_KEY"]);
 
+interface AccountClassification {
+  readonly kind: "custom-app" | "jive-app" | "oauth";
+  readonly maybeInstallationId: Option.Option<number>;
+}
+
+const classifyAccountId = (accountId: string): AccountClassification => {
+  if (accountId.startsWith(CUSTOM_APP_ACCOUNT_PREFIX)) {
+    const parts = accountId.slice(CUSTOM_APP_ACCOUNT_PREFIX.length).split(":");
+    const maybeInstallationPart = parts.length === 2 ? Arr.get(parts, 1) : Option.none<string>();
+    const maybeInstallationId = Option.map(Option.filter(maybeInstallationPart, isNumericId), Number);
+    return { kind: "custom-app", maybeInstallationId };
+  }
+  if (accountId.startsWith(APP_ACCOUNT_PREFIX)) {
+    const rest = accountId.slice(APP_ACCOUNT_PREFIX.length);
+    return { kind: "jive-app", maybeInstallationId: isNumericId(rest) ? Option.some(Number(rest)) : Option.none() };
+  }
+  return { kind: "oauth", maybeInstallationId: Option.none() };
+};
+
+interface InspectedWebhookConnection {
+  readonly kind: "custom-app" | "jive-app" | "oauth";
+  readonly maybeInstallationId: Option.Option<number>;
+  readonly maybeWebhookSecret: Option.Option<string>;
+}
+
+const inspectWebhookRow = async (maybeKey: Option.Option<string>, row: SealedWebhookConnectionRow): Promise<InspectedWebhookConnection> => {
+  const fromAccountId = classifyAccountId(row.accountId);
+  if (Option.isNone(maybeKey)) {
+    return {
+      kind: fromAccountId.kind,
+      maybeInstallationId: fromAccountId.maybeInstallationId,
+      maybeWebhookSecret: Option.none(),
+    };
+  }
+  const opened = await openCredential(maybeKey, { sealed: row.sealed, keyVersion: row.keyVersion }, JSON.stringify([row.organization, "github"]));
+  if (typeof opened === "string") {
+    return {
+      kind: fromAccountId.kind,
+      maybeInstallationId: fromAccountId.maybeInstallationId,
+      maybeWebhookSecret: Option.none(),
+    };
+  }
+  const maybeMeta = storedAppMetadataOf(opened.plaintext);
+  if (Option.isNone(maybeMeta)) {
+    return {
+      kind: fromAccountId.kind,
+      maybeInstallationId: fromAccountId.maybeInstallationId,
+      maybeWebhookSecret: Option.none(),
+    };
+  }
+  const meta = maybeMeta.value;
+  const isCustom = fromAccountId.kind === "custom-app" || Option.contains(meta.maybeAppMode, "custom-app") || meta.hasPrivateKey;
+  return {
+    kind: isCustom ? "custom-app" : "jive-app",
+    maybeInstallationId: Option.some(meta.installationId),
+    maybeWebhookSecret: isCustom ? meta.maybeWebhookSecret : Option.none(),
+  };
+};
+
+const jiveWebhookSecretsOf = (maybeCallerSecret: Option.Option<string>): ReadonlyArray<string> => {
+  const candidates: Array<string> = [];
+  const seen = new Set<string>();
+  const add = (secret: string) => {
+    const trimmed = secret.trim();
+    if (trimmed.length > 0 && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      candidates.push(trimmed);
+    }
+  };
+  if (Option.isSome(maybeCallerSecret)) add(maybeCallerSecret.value);
+  for (const envSecret of readWebhookSecretsFromEnv()) {
+    add(envSecret);
+  }
+  return candidates;
+};
+
 /**
- * Resolves candidate webhook secrets for this delivery in strict priority order:
- * 1. Per-connection sealed `webhookSecret` (matched by `maybeConnectionId`, or by payload `installation.id` across
- *    active GitHub App connections for `organization` using bounded indexed reads).
- * 2. Caller-provided `maybeSecret` (for legacy/external callers).
- * 3. `GITHUB_WEBHOOK_SECRET` environment variable (backward-compatible fallback).
+ * Resolves candidate webhook secrets under strict multi-tenant custody isolation:
+ * - `custom-app` deliveries strictly verify against that connection's own sealed `webhookSecret` with ZERO fallback
+ *   to Jive's `GITHUB_WEBHOOK_SECRET` / `GITHUB_WEBHOOK_SECRET_PREVIOUS`.
+ * - `jive-app` (and legacy/OAuth) deliveries verify against Jive's configured webhook secrets
+ *   (`[maybeSecret, GITHUB_WEBHOOK_SECRET, GITHUB_WEBHOOK_SECRET_PREVIOUS]`) for zero-downtime dual-secret rotation.
  */
 const resolveCandidateWebhookSecrets = (input: SystemWebhookInput): Effect.Effect<ReadonlyArray<string>> =>
   Effect.promise(async () => {
-    const candidates: Array<string> = [];
-    const seen = new Set<string>();
-    const add = (secret: string) => {
-      const trimmed = secret.trim();
-      if (trimmed.length > 0 && !seen.has(trimmed)) {
-        seen.add(trimmed);
-        candidates.push(trimmed);
-      }
-    };
-
     const maybeKey = maybeConnectionKeyFromEnv();
-    if (Option.isSome(maybeKey)) {
-      const maybeInstallationId = Option.flatMap(Schema.decodeUnknownOption(InstallationEnvelope)(input.body), ({ installation }) =>
-        Option.map(installation, ({ id }) => id),
-      );
-      try {
-        const rows = await input.ctx.runQuery(sealedWebhookConnectionsRef, { organization: input.organization });
-        const matchedRows = Option.match(input.maybeConnectionId, {
-          onSome: (connectionId) => rows.filter((row) => row.connection === connectionId),
-          onNone: () => rows,
-        });
-        for (const row of matchedRows) {
-          const opened = await openCredential(maybeKey, { sealed: row.sealed, keyVersion: row.keyVersion }, JSON.stringify([row.organization, "github"]));
-          if (typeof opened === "string") continue;
-          const maybeStored = storedAppWebhookSecretOf(opened.plaintext);
-          if (Option.isNone(maybeStored)) continue;
-          if (Option.isNone(input.maybeConnectionId) && Option.isSome(maybeInstallationId) && maybeStored.value.installationId !== maybeInstallationId.value) {
-            continue;
-          }
-          add(maybeStored.value.webhookSecret);
+    const maybeInstallationId = Option.flatMap(Schema.decodeUnknownOption(InstallationEnvelope)(input.body), ({ installation }) =>
+      Option.map(installation, ({ id }) => id),
+    );
+
+    let maybeRows = Option.none<ReadonlyArray<SealedWebhookConnectionRow>>();
+    try {
+      maybeRows = Option.some(await input.ctx.runQuery(sealedWebhookConnectionsRef, { organization: input.organization }));
+    } catch {
+      // Fall back cleanly if the internal lookup is unavailable in an isolated unit harness.
+    }
+
+    if (Option.isSome(maybeRows)) {
+      const rows = maybeRows.value;
+
+      if (Option.isSome(input.maybeConnectionId)) {
+        const targetId = input.maybeConnectionId.value;
+        const maybeRow = Arr.findFirst(rows, (row) => row.connection === targetId);
+        if (Option.isNone(maybeRow)) {
+          return [];
         }
-      } catch {
-        // Fall back cleanly if the internal lookup is unavailable in an isolated unit harness.
+        const inspected = await inspectWebhookRow(maybeKey, maybeRow.value);
+        if (inspected.kind === "custom-app") {
+          return Option.toArray(inspected.maybeWebhookSecret);
+        }
+        return jiveWebhookSecretsOf(input.maybeSecret);
+      }
+
+      const inspectedRows: Array<InspectedWebhookConnection> = [];
+      for (const row of rows) {
+        inspectedRows.push(await inspectWebhookRow(maybeKey, row));
+      }
+
+      const matchesInstallation = (entry: InspectedWebhookConnection): boolean =>
+        Option.match(maybeInstallationId, {
+          onNone: () => true,
+          onSome: (wantedId) => Option.contains(entry.maybeInstallationId, wantedId),
+        });
+
+      const matchingCustomApps = inspectedRows.filter((entry) => entry.kind === "custom-app" && matchesInstallation(entry));
+      const matchingJiveApps = inspectedRows.filter((entry) => entry.kind === "jive-app" && matchesInstallation(entry));
+
+      if (matchingCustomApps.length > 0 && matchingJiveApps.length === 0) {
+        const customSecrets: Array<string> = [];
+        const seen = new Set<string>();
+        for (const entry of matchingCustomApps) {
+          if (Option.isSome(entry.maybeWebhookSecret) && !seen.has(entry.maybeWebhookSecret.value)) {
+            seen.add(entry.maybeWebhookSecret.value);
+            customSecrets.push(entry.maybeWebhookSecret.value);
+          }
+        }
+        return customSecrets;
+      }
+
+      if (matchingJiveApps.length > 0 && matchingCustomApps.length === 0) {
+        return jiveWebhookSecretsOf(input.maybeSecret);
+      }
+
+      if (matchingCustomApps.length > 0 && matchingJiveApps.length > 0) {
+        const combined: Array<string> = [];
+        const seen = new Set<string>();
+        const add = (secret: string) => {
+          if (!seen.has(secret)) {
+            seen.add(secret);
+            combined.push(secret);
+          }
+        };
+        for (const entry of matchingCustomApps) {
+          if (Option.isSome(entry.maybeWebhookSecret)) add(entry.maybeWebhookSecret.value);
+        }
+        for (const secret of jiveWebhookSecretsOf(input.maybeSecret)) {
+          add(secret);
+        }
+        return combined;
       }
     }
 
-    if (Option.isSome(input.maybeSecret)) add(input.maybeSecret.value);
-    const maybeEnvSecret = readWebhookSecretFromEnv();
-    if (Option.isSome(maybeEnvSecret)) add(maybeEnvSecret.value);
-
-    return candidates;
+    return jiveWebhookSecretsOf(input.maybeSecret);
   });
 
 /**
@@ -318,13 +468,11 @@ export const receiveWebhook = (input: SystemWebhookInput): Effect.Effect<SystemW
     if (Option.isNone(maybeSignature)) {
       return { status: "refused" as const, reason: "Missing X-Hub-Signature-256 header." };
     }
-    let valid = false;
-    for (const secret of secrets) {
-      if (yield* verifyGitHubSignature({ secret, body: input.body, signatureHeader: maybeSignature.value })) {
-        valid = true;
-        break;
-      }
-    }
+    const valid = yield* verifyGitHubWebhookSignature({
+      webhookSecrets: secrets,
+      body: input.body,
+      signatureHeader: maybeSignature.value,
+    });
     if (!valid) {
       return { status: "refused" as const, reason: "Invalid GitHub webhook signature." };
     }

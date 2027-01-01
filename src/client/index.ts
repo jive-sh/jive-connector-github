@@ -23,4 +23,4 @@ export {
   type RequestedResource,
   type Scope,
 } from "../component/github/credential";
-export type { GitHubAppInstallationToken, GitHubOAuthToken, GitHubToken } from "../component/github/http/interface";
+export type { GitHubAppInstallationToken, GitHubAppMode, GitHubOAuthToken, GitHubToken } from "../component/github/http/interface";

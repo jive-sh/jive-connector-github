@@ -17,6 +17,14 @@ export interface GitHubAppConfig {
   readonly privateKey: string;
 }
 
+/**
+ * 1-method port for signing short-lived RS256 GitHub App JWTs, keeping PEM/Web Crypto behind a clean boundary so
+ * non-exportable KMS signers can replace raw PEM custody without touching callers.
+ */
+export interface GitHubAppJwtSigner {
+  readonly signJwt: (nowMs: number) => Effect.Effect<string, GitHubFailure>;
+}
+
 /** Reads `GITHUB_APP_ID` (default `"4617825"`) and `GITHUB_APP_PRIVATE_KEY` from component environment variables. */
 export const readGitHubAppConfigFromEnv = (): Option.Option<GitHubAppConfig> => {
   const maybePrivateKey = Option.filter(
@@ -217,3 +225,8 @@ export const signGitHubAppJwt = (input: {
     const signature = Base64Url.encode(new Uint8Array(signatureBuffer));
     return `${signingInput}.${signature}`;
   });
+
+/** Creates a `GitHubAppJwtSigner` backed by a PEM or base64-encoded RSA private key via Web Crypto RS256. */
+export const createPemGitHubAppJwtSigner = (appId: string, privateKeyPem: string): GitHubAppJwtSigner => ({
+  signJwt: (nowMs: number) => signGitHubAppJwt({ appId, privateKey: privateKeyPem, nowMs }),
+});

@@ -1,16 +1,19 @@
 import { Option, type Effect } from "effect";
 import { reachIncludes, type SystemIssueGrant, type SystemJobCredential } from "jive-abstract-connector";
-import { signGitHubAppJwt, type GitHubAppConfig } from "./appAuth";
+import type { GitHubAppConfig } from "./appAuth";
 import { gitHubFailure, type GitHubFailure } from "./failure";
 import { isGitHubAppToken, type GitHubHttp, type GitHubToken } from "./http/interface";
 import { isOrganizationName, parseRepositoryId } from "./names";
-import { createInstallationAccessToken, secretsOf } from "./signIn";
+import { createInstallationAccessToken, resolveGitHubAppSigner, secretsOf } from "./signIn";
 
 /** Personal-account OAuth sign-ins cannot mint narrower job credentials: jobs act through the connector's own functions. */
 export const NO_NARROWER_CREDENTIAL =
   "GitHub makes no narrower credential from this sign-in; a deploy job publishes a site through sites.publish and fetches source by repositories.archiveLink";
 
 const APP_NOT_CONFIGURED_FOR_ISSUE = "GITHUB_APP_PRIVATE_KEY is not configured for this GitHub connector.";
+const CUSTOM_APP_MISSING_PRIVATE_KEY_FOR_ISSUE =
+  "Custom GitHub App connection is missing its own private key (.pem); it cannot fall back to Jive's GitHub App key.";
+const INVALID_APP_ID_FOR_ISSUE = "GitHub App connection has an invalid or mismatched appId.";
 
 /** Narrowed permissions for org-scoped `organization:administer` jobs: never `administration`, `members`, `pages`, or `actions`. */
 const ORGANIZATION_ADMINISTER_PERMISSIONS: Readonly<Record<string, string>> = {
@@ -61,9 +64,20 @@ export function* issueCredential({
   if (!isGitHubAppToken(token)) {
     return refused(NO_NARROWER_CREDENTIAL);
   }
-  const maybeSigningKey = Option.orElse(token.maybePrivateKeyPem, () => Option.map(maybeAppConfig, ({ privateKey }) => privateKey));
-  if (Option.isNone(maybeSigningKey)) {
+  const resolved = resolveGitHubAppSigner({
+    appId: token.appId,
+    maybeAppMode: token.maybeAppMode,
+    maybePrivateKeyPem: token.maybePrivateKeyPem,
+    maybeAppConfig,
+  });
+  if (resolved.status === "jiveAppNotConfigured") {
     return { status: "unavailable", reason: APP_NOT_CONFIGURED_FOR_ISSUE };
+  }
+  if (resolved.status === "customAppMissingPrivateKey") {
+    return refused(CUSTOM_APP_MISSING_PRIVATE_KEY_FOR_ISSUE);
+  }
+  if (resolved.status === "invalidAppId") {
+    return refused(INVALID_APP_ID_FOR_ISSUE);
   }
 
   let permissions: Readonly<Record<string, string>>;
@@ -99,8 +113,7 @@ export function* issueCredential({
     return refused(`GitHub does not issue job credentials for "${grant.permission}" on "${grant.resourceType}".`);
   }
 
-  const appId = token.appId.trim().length > 0 ? token.appId.trim() : Option.match(maybeAppConfig, { onNone: () => "", onSome: (config) => config.appId });
-  const appJwt = yield* signGitHubAppJwt({ appId, privateKey: maybeSigningKey.value, nowMs: Date.now() });
+  const appJwt = yield* resolved.signer.signJwt(Date.now());
   const minted = yield* createInstallationAccessToken({
     installationId: token.installationId,
     appJwt,
