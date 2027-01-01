@@ -128,6 +128,21 @@ function* readById({ token, id, reach }: NamedRepository): Effect.fn.Return<Opti
   return maybeRepository;
 }
 
+/** A repository an operation is bound to: GitHub's lasting number for it, which every later call is addressed by, and its name now. */
+export interface BoundRepository {
+  readonly immutableId: string;
+  readonly fullName: string;
+}
+
+/**
+ * The repository `id` names (its lasting number or `owner/name`) within `reach`, or none. A caller addresses every later
+ * call by `immutableId` (`/repositories/{id}/…`), so a rename, or another repository given the old name, can't move it.
+ */
+export function* boundRepository(named: NamedRepository): Effect.fn.Return<Option.Option<BoundRepository>, GitHubFailure, GitHubHttp> {
+  const maybeRepository = yield* readById(named);
+  return Option.map(maybeRepository, (repository) => ({ immutableId: immutableIdOf(repository), fullName: repository.full_name }));
+}
+
 /** Resolves `owner/repo` to its lasting numeric GitHub repository ID. */
 export function* resolve({
   token,

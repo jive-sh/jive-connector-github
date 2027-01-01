@@ -172,7 +172,7 @@ describe("GitHub App fine-grained permissions and legacy blob compatibility", ()
     {
       name: "repository",
       requested: [REPOSITORY],
-      scopes: ["actions:write", "administration:write", "checks:read", "contents:write", "metadata:read"],
+      scopes: ["actions:write", "administration:write", "checks:read", "contents:write", "issues:write", "metadata:read", "pull_requests:read"],
     },
     {
       name: "pullRequest",
@@ -413,14 +413,14 @@ describe("dual-option GitHub component with Jive GitHub App", () => {
     expect(await ask("connection:request", { requested: [REPOSITORY], method: GITHUB_APP_OPTION_ID })).toMatchObject({
       status: "ready",
       request: {
-        scopes: ["actions:write", "administration:write", "checks:read", "contents:write", "metadata:read"],
+        scopes: ["actions:write", "administration:write", "checks:read", "contents:write", "issues:write", "metadata:read", "pull_requests:read"],
         parameters: { app: "clanker-jive", appId: GITHUB_APP_DEFAULT_ID, method: GITHUB_APP_OPTION_ID },
       },
     });
     expect(await ask("connection:request", { requested: [REPOSITORY], method: GITHUB_CUSTOM_APP_OPTION_ID })).toMatchObject({
       status: "ready",
       request: {
-        scopes: ["actions:write", "administration:write", "checks:read", "contents:write", "metadata:read"],
+        scopes: ["actions:write", "administration:write", "checks:read", "contents:write", "issues:write", "metadata:read", "pull_requests:read"],
         parameters: { method: GITHUB_CUSTOM_APP_OPTION_ID },
       },
     });

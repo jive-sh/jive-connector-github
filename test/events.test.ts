@@ -1039,4 +1039,86 @@ describe("events:receive and events:poll on the GitHub Convex component", () => 
       }
     }
   });
+
+  /** An `issue_comment` delivery as GitHub documents it (https://docs.github.com/en/webhooks/webhook-events-and-payloads#issue_comment). */
+  const issueCommentBody = (action: string, onPullRequest: boolean, commentId = 3001): string =>
+    JSON.stringify({
+      action,
+      installation: { id: 9001 },
+      repository: { full_name: "Acme/Site" },
+      issue: {
+        number: 42,
+        title: "Bump effect to 4.1.7",
+        ...(onPullRequest
+          ? { pull_request: { url: "https://api.github.com/repos/Acme/Site/pulls/42", html_url: "https://github.com/Acme/Site/pull/42" } }
+          : {}),
+      },
+      comment: {
+        id: commentId,
+        html_url: `https://github.com/Acme/Site/${onPullRequest ? "pull" : "issues"}/42#issuecomment-${commentId}`,
+        body: "@clanker why does this pin effect?",
+        created_at: "2027-01-01T09:00:00Z",
+        updated_at: "2027-01-01T09:00:00Z",
+        user: { login: "Maintainer" },
+      },
+      sender: { login: "Maintainer" },
+    });
+  const receiveIssueComment = (body: string, delivery: string, signature = signWebhook(body)) =>
+    run("events:receive", {
+      organization: "org",
+      secret: WEBHOOK_SECRET,
+      headers: { "x-hub-signature-256": signature, "x-github-event": "issue_comment", "x-github-delivery": delivery },
+      body,
+    });
+
+  test("events:receive emits pull_request.comment.created for a signed issue_comment created on a pull request, named by the comment", async () => {
+    const body = issueCommentBody("created", true);
+    const expected = {
+      status: "received",
+      events: [
+        {
+          provider: "git-host",
+          resourceType: "repository",
+          instance: "acme/site",
+          eventType: "pull_request.comment.created",
+          eventId: "pull_request.comment.created:3001",
+          occurredAt: Date.parse("2027-01-01T09:00:00Z"),
+          payload: {
+            repository: "Acme/Site",
+            prNumber: 42,
+            commentId: "3001",
+            author: "Maintainer",
+            url: "https://github.com/Acme/Site/pull/42#issuecomment-3001",
+          },
+        },
+      ],
+    };
+    expect(await receiveIssueComment(body, "delivery-comment-1")).toEqual(expected);
+    // GitHub redelivering it is another delivery of the same comment: the same event, which the organization's server takes once.
+    expect(await receiveIssueComment(body, "delivery-comment-1-redelivered")).toEqual(expected);
+  });
+
+  test.each([
+    { name: "a comment on a plain issue", action: "created", onPullRequest: false, reason: "GitHub issue_comment on a plain issue, not a pull request" },
+    { name: "an edit", action: "edited", onPullRequest: true, reason: 'Unhandled GitHub issue_comment action "edited"' },
+    { name: "a deletion", action: "deleted", onPullRequest: true, reason: 'Unhandled GitHub issue_comment action "deleted"' },
+  ])("events:receive emits nothing for $name", async ({ action, onPullRequest, reason }) => {
+    expect(await receiveIssueComment(issueCommentBody(action, onPullRequest), "delivery-comment-2")).toEqual({ status: "ignored", reason });
+  });
+
+  test("events:receive emits no pull_request.comment.created from an issue_comment signed with another secret, or unsigned", async () => {
+    const body = issueCommentBody("created", true);
+    expect(await receiveIssueComment(body, "delivery-comment-3", signWebhook(body, "not-the-secret"))).toEqual({
+      status: "refused",
+      reason: "Invalid GitHub webhook signature.",
+    });
+    expect(
+      await run("events:receive", {
+        organization: "org",
+        secret: WEBHOOK_SECRET,
+        headers: { "x-github-event": "issue_comment", "x-github-delivery": "delivery-comment-4" },
+        body,
+      }),
+    ).toEqual({ status: "refused", reason: "Missing X-Hub-Signature-256 header." });
+  });
 });
