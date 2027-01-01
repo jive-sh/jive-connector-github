@@ -4,10 +4,11 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
-import { Option, Result, Schema } from "effect";
+import { Effect, Option, Result, Schema } from "effect";
 import { validateWebhookIngressDescriptor } from "jive-abstract-connector";
-import { GITHUB_CUSTOM_APP_OPTION_ID, githubIdentity } from "../src/client/index";
+import { GITHUB_APP_OPTION_ID, GITHUB_CUSTOM_APP_OPTION_ID, githubIdentity } from "../src/client/index";
 import { EVERY_RESOURCE_TYPE } from "../src/component/github/credential";
+import { readWebhookSecretsFromEnv, verifyGitHubWebhookSignature } from "../src/component/github/webhooks";
 import schema from "../src/component/schema";
 import { CODE, FakeGitHub, REDIRECT, VERIFIER } from "./fake-github";
 
@@ -29,17 +30,25 @@ const modules = {
   "/convex/sites.ts": () => import("../src/component/sites"),
 };
 
-const ENVIRONMENT = ["CONNECTION_KEY", "GITHUB_API_URL", "GITHUB_WEB_URL", "GITHUB_WEBHOOK_SECRET"] as const;
+const ENVIRONMENT = [
+  "CONNECTION_KEY",
+  "GITHUB_API_URL",
+  "GITHUB_WEB_URL",
+  "GITHUB_APP_ID",
+  "GITHUB_APP_PRIVATE_KEY",
+  "GITHUB_WEBHOOK_SECRET",
+  "GITHUB_WEBHOOK_SECRET_PREVIOUS",
+] as const;
 const savedEnv = ENVIRONMENT.map((name) => ({ name, maybeValue: Option.fromUndefinedOr(process.env[name]) }));
 const BROUGHT = JSON.stringify({ code: CODE, codeVerifier: VERIFIER, redirectUri: REDIRECT });
 const WEBHOOK_SECRET = "whsec_test_github_secret_12345";
 
 const signWebhook = (body: string, secret = WEBHOOK_SECRET): string => `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
 
-const pullRequestWebhookBody = (action: string, overrides: Readonly<Record<string, unknown>> = {}): string =>
+const pullRequestWebhookBody = (action: string, overrides: Readonly<Record<string, unknown>> = {}, installationId = 9001): string =>
   JSON.stringify({
     action,
-    installation: { id: 9001 },
+    installation: { id: installationId },
     repository: { full_name: "Acme/Site" },
     pull_request: {
       number: 42,
@@ -137,6 +146,7 @@ describe("secret-free webhookIngress manifest", () => {
     expect(manifest.jive.connector.identity).toBe("githubIdentity");
     expect(manifest.jive.connector.component).toBe("github");
     expect(manifest.jive.connector.environment).toContain("GITHUB_WEBHOOK_SECRET");
+    expect(manifest.jive.connector.environment).toContain("GITHUB_WEBHOOK_SECRET_PREVIOUS");
     const validated = validateWebhookIngressDescriptor(manifest.jive.connector.webhookIngress);
     expect(Result.isSuccess(validated)).toBe(true);
     if (Result.isSuccess(validated)) {
@@ -160,6 +170,9 @@ describe("events:receive and events:poll on the GitHub Convex component", () => 
     process.env["GITHUB_API_URL"] = github.address;
     process.env["GITHUB_WEB_URL"] = github.address;
     delete process.env["GITHUB_WEBHOOK_SECRET"];
+    delete process.env["GITHUB_WEBHOOK_SECRET_PREVIOUS"];
+    delete process.env["GITHUB_APP_ID"];
+    delete process.env["GITHUB_APP_PRIVATE_KEY"];
     t = convexTest(schema, modules);
     const answer = await run("connection:connectShared", {
       owner: "owner",
@@ -735,6 +748,8 @@ describe("events:receive and events:poll on the GitHub Convex component", () => 
 
   test("events:receive verifies X-Hub-Signature-256 against per-connection sealed webhookSecret matched by installation.id with NO GITHUB_WEBHOOK_SECRET env var", async () => {
     delete process.env["GITHUB_WEBHOOK_SECRET"];
+    delete process.env["GITHUB_WEBHOOK_SECRET_PREVIOUS"];
+    delete process.env["GITHUB_APP_ID"];
     delete process.env["GITHUB_APP_PRIVATE_KEY"];
     const pair = generateKeyPairSync("rsa", { modulusLength: 2048 });
     const privateKeyPem = pair.privateKey.export({ type: "pkcs1", format: "pem" }).toString();
@@ -823,5 +838,205 @@ describe("events:receive and events:poll on the GitHub Convex component", () => 
     });
     expect(badReply).toEqual({ status: "refused", reason: "Invalid GitHub webhook signature." });
     expect(JSON.stringify(badReply)).not.toContain(perConnectionSecret);
+  });
+
+  test("custom-app webhook verification NEVER falls back to Jive's GITHUB_WEBHOOK_SECRET or GITHUB_WEBHOOK_SECRET_PREVIOUS", async () => {
+    const jiveCurrent = "whsec_jive_shared_current_secret";
+    const jivePrevious = "whsec_jive_shared_previous_secret";
+    process.env["GITHUB_WEBHOOK_SECRET"] = jiveCurrent;
+    process.env["GITHUB_WEBHOOK_SECRET_PREVIOUS"] = jivePrevious;
+
+    const pair = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const privateKeyPem = pair.privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+    const publicKeySpki = pair.publicKey.export({ type: "spki", format: "der" });
+    const importedPublicKey = await crypto.subtle.importKey("spki", publicKeySpki, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+    github.maybeAppPublicKey = Option.some(importedPublicKey);
+    const fullPermissions = {
+      actions: "write",
+      administration: "write",
+      checks: "read",
+      contents: "write",
+      issues: "write",
+      members: "read",
+      metadata: "read",
+      pages: "write",
+      pull_requests: "write",
+    };
+    github.installations = [
+      { id: 9101, owner: "acme", ownerType: "Organization", permissions: fullPermissions, maybeSuspendedAt: Option.none() },
+      { id: 9102, owner: "acme", ownerType: "Organization", permissions: fullPermissions, maybeSuspendedAt: Option.none() },
+    ];
+    github.installationAppMeta.set(9101, { appId: "777101", appSlug: "acme-no-whsec" });
+    github.installationAppMeta.set(9102, { appId: "777102", appSlug: "acme-own-whsec" });
+
+    // 1. Custom app with NO webhookSecret MUST refuse payloads signed with Jive's current or previous webhook secrets.
+    const noSecretConn = connected(
+      await run("connection:connect", {
+        organization: "org",
+        reach: ["acme"],
+        method: GITHUB_CUSTOM_APP_OPTION_ID,
+        requested: EVERY_RESOURCE_TYPE,
+        blob: JSON.stringify({ appId: "777101", installationId: "9101", privateKey: privateKeyPem }),
+      }),
+    );
+    const noSecretBody = pullRequestWebhookBody("opened", {}, 9101);
+    for (const forgedSecret of [jiveCurrent, jivePrevious]) {
+      for (const extra of [{}, { connectionId: noSecretConn.connection }]) {
+        const reply = await run("events:receive", {
+          organization: "org",
+          ...extra,
+          headers: {
+            "x-hub-signature-256": signWebhook(noSecretBody, forgedSecret),
+            "x-github-event": "pull_request",
+            "x-github-delivery": "delivery-custom-no-whsec",
+          },
+          body: noSecretBody,
+        });
+        expect(reply).toEqual({ status: "refused", reason: "GitHub webhook secret is not configured." });
+      }
+    }
+
+    // 2. Custom app with its own webhookSecret MUST refuse payloads signed with Jive's secrets and accept only its own.
+    const customSecret = "whsec_custom_isolated_9102";
+    const ownSecretConn = connected(
+      await run("connection:connect", {
+        organization: "org",
+        reach: ["acme"],
+        method: GITHUB_CUSTOM_APP_OPTION_ID,
+        requested: EVERY_RESOURCE_TYPE,
+        blob: JSON.stringify({ appId: "777102", installationId: "9102", privateKey: privateKeyPem, webhookSecret: customSecret }),
+      }),
+    );
+    const ownSecretBody = pullRequestWebhookBody("opened", {}, 9102);
+    for (const jiveSecret of [jiveCurrent, jivePrevious]) {
+      for (const extra of [{}, { connectionId: ownSecretConn.connection }]) {
+        const reply = await run("events:receive", {
+          organization: "org",
+          ...extra,
+          headers: {
+            "x-hub-signature-256": signWebhook(ownSecretBody, jiveSecret),
+            "x-github-event": "pull_request",
+            "x-github-delivery": "delivery-custom-jive-secret-rejected",
+          },
+          body: ownSecretBody,
+        });
+        expect(reply).toEqual({ status: "refused", reason: "Invalid GitHub webhook signature." });
+      }
+    }
+
+    const acceptedOwn = await run("events:receive", {
+      organization: "org",
+      headers: {
+        "x-hub-signature-256": signWebhook(ownSecretBody, customSecret),
+        "x-github-event": "pull_request",
+        "x-github-delivery": "delivery-custom-own-secret-ok",
+      },
+      body: ownSecretBody,
+    });
+    expect(acceptedOwn).toMatchObject({
+      status: "received",
+      events: [expect.objectContaining({ eventId: "delivery-custom-own-secret-ok", eventType: "pull_request.opened" })],
+    });
+  });
+
+  test("jive-app webhook rotation accepts GITHUB_WEBHOOK_SECRET or GITHUB_WEBHOOK_SECRET_PREVIOUS and rejects forged secrets", async () => {
+    const jiveCurrent = "whsec_jive_rotation_current_2027";
+    const jivePrevious = "whsec_jive_rotation_previous_2026";
+    process.env["GITHUB_WEBHOOK_SECRET"] = jiveCurrent;
+    process.env["GITHUB_WEBHOOK_SECRET_PREVIOUS"] = jivePrevious;
+    expect(readWebhookSecretsFromEnv()).toEqual([jiveCurrent, jivePrevious]);
+
+    const pair = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const privateKeyPem = pair.privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+    const publicKeySpki = pair.publicKey.export({ type: "spki", format: "der" });
+    const importedPublicKey = await crypto.subtle.importKey("spki", publicKeySpki, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+    process.env["GITHUB_APP_PRIVATE_KEY"] = privateKeyPem;
+    github.maybeAppPublicKey = Option.some(importedPublicKey);
+    const fullPermissions = {
+      actions: "write",
+      administration: "write",
+      checks: "read",
+      contents: "write",
+      issues: "write",
+      members: "read",
+      metadata: "read",
+      pages: "write",
+      pull_requests: "write",
+    };
+    github.installations = [
+      { id: 9201, owner: "acme", ownerType: "Organization", permissions: fullPermissions, maybeSuspendedAt: Option.none() },
+      { id: 9202, owner: "acme", ownerType: "Organization", permissions: fullPermissions, maybeSuspendedAt: Option.none() },
+    ];
+    github.installationAppMeta.set(9202, { appId: "777202", appSlug: "acme-sidecar" });
+
+    const jiveConn = connected(
+      await run("connection:connect", {
+        organization: "org",
+        reach: ["acme"],
+        method: GITHUB_APP_OPTION_ID,
+        requested: EVERY_RESOURCE_TYPE,
+        blob: JSON.stringify({ kind: "github-app", owner: "acme" }),
+      }),
+    );
+    const unrelatedCustomSecret = "whsec_unrelated_custom_app_secret";
+    await run("connection:connect", {
+      organization: "org",
+      reach: ["acme"],
+      method: GITHUB_CUSTOM_APP_OPTION_ID,
+      requested: EVERY_RESOURCE_TYPE,
+      blob: JSON.stringify({ appId: "777202", installationId: "9202", privateKey: privateKeyPem, webhookSecret: unrelatedCustomSecret }),
+    });
+
+    const jiveBody = pullRequestWebhookBody("opened", {}, 9201);
+
+    // Direct helper accepts either current or previous secret (ignoring empty entries) and rejects forged signatures.
+    const verifyRotation = (webhookSecrets: ReadonlyArray<string>, secret: string) =>
+      Effect.runPromise(verifyGitHubWebhookSignature({ webhookSecrets, body: jiveBody, signatureHeader: signWebhook(jiveBody, secret) }));
+    expect(await verifyRotation(["  ", jiveCurrent, jivePrevious], jiveCurrent)).toBe(true);
+    expect(await verifyRotation([jiveCurrent, jivePrevious], jivePrevious)).toBe(true);
+    expect(await verifyRotation([jiveCurrent, jivePrevious], "whsec_forged_attacker_secret")).toBe(false);
+
+    // events:receive accepts jive-app delivery signed with CURRENT or PREVIOUS secret (with or without explicit connectionId).
+    const rotationSecrets = [
+      { label: "current", secret: jiveCurrent },
+      { label: "previous", secret: jivePrevious },
+    ];
+    for (const { label, secret } of rotationSecrets) {
+      for (const extra of [{}, { connectionId: jiveConn.connection }]) {
+        const reply = await run("events:receive", {
+          organization: "org",
+          ...extra,
+          headers: {
+            "x-hub-signature-256": signWebhook(jiveBody, secret),
+            "x-github-event": "pull_request",
+            "x-github-delivery": `delivery-jive-${label}`,
+          },
+          body: jiveBody,
+        });
+        expect(reply).toMatchObject({
+          status: "received",
+          events: [expect.objectContaining({ eventId: `delivery-jive-${label}`, eventType: "pull_request.opened", instance: "acme/site" })],
+        });
+      }
+    }
+
+    // Forged signature or another custom-app's webhookSecret MUST be refused without leaking Jive's secrets.
+    for (const badSecret of ["whsec_forged_attacker", unrelatedCustomSecret]) {
+      for (const extra of [{}, { connectionId: jiveConn.connection }]) {
+        const refused = await run("events:receive", {
+          organization: "org",
+          ...extra,
+          headers: {
+            "x-hub-signature-256": signWebhook(jiveBody, badSecret),
+            "x-github-event": "pull_request",
+            "x-github-delivery": "delivery-jive-forged",
+          },
+          body: jiveBody,
+        });
+        expect(refused).toEqual({ status: "refused", reason: "Invalid GitHub webhook signature." });
+        expect(JSON.stringify(refused)).not.toContain(jiveCurrent);
+        expect(JSON.stringify(refused)).not.toContain(jivePrevious);
+      }
+    }
   });
 });

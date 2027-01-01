@@ -7,6 +7,8 @@ export interface GitHubOAuthToken {
   readonly maybeRefreshToken: Option.Option<string>;
 }
 
+export type GitHubAppMode = "jive-app" | "custom-app";
+
 export interface GitHubAppInstallationToken {
   readonly kind: "github-app";
   readonly accessToken: string;
@@ -15,6 +17,7 @@ export interface GitHubAppInstallationToken {
   readonly appId: string;
   readonly owner: string;
   readonly ownerType: "Organization" | "User";
+  readonly maybeAppMode: Option.Option<GitHubAppMode>;
   readonly maybePrivateKeyPem: Option.Option<string>;
   readonly maybeWebhookSecret: Option.Option<string>;
 }

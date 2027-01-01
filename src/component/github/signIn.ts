@@ -2,10 +2,10 @@ import { Data, Effect, Option, Schema, pipe } from "effect";
 import { GITHUB_APP_OPTION_ID, GITHUB_CUSTOM_APP_OPTION_ID, INDIVIDUAL_ACCOUNT_OPTION_ID } from "../../identity";
 import { EXPIRING_TOKEN_SCOPE } from "../../oauth-app";
 import { decoded, succeeded, unexpected } from "./answers";
-import { GITHUB_APP_BOT_LOGIN, normalizeGitHubAppPrivateKeyPem, signGitHubAppJwt, type GitHubAppConfig } from "./appAuth";
+import { createPemGitHubAppJwtSigner, GITHUB_APP_BOT_LOGIN, normalizeGitHubAppPrivateKeyPem, type GitHubAppConfig, type GitHubAppJwtSigner } from "./appAuth";
 import { githubAppResourceTypesCoveredBy, missingGitHubAppPermissions, resourceTypesCoveredBy, sameScopes, type RequestedResource } from "./credential";
 import { GitHubFailure, gitHubFailure } from "./failure";
-import { GitHubHttp, isGitHubAppToken, type GitHubToken } from "./http/interface";
+import { GitHubHttp, isGitHubAppToken, type GitHubAppMode, type GitHubToken } from "./http/interface";
 import { isNumericId } from "./names";
 
 const APP_ACCOUNT_PREFIX = "app:";
@@ -72,6 +72,7 @@ export const deviceRefusals = {
     "The GitHub App installation is missing required permissions for the selected resources. Update the app's permissions on GitHub and try again.",
   appNotConfigured: "GitHub App is not configured on this server (GITHUB_APP_PRIVATE_KEY is missing or invalid).",
   invalidCustomApp: "Custom GitHub App requires a numeric appId and a positive numeric installationId.",
+  missingPrivateKey: "Custom GitHub App requires its own private key (.pem); it cannot fall back to Jive's GitHub App key.",
   invalidPrivateKey: "Custom GitHub App private key is not a valid PEM or base64-encoded RSA private key.",
 };
 
@@ -157,6 +158,7 @@ const StoredGitHubAppToken = Schema.fromJsonString(
     owner: Schema.String,
     ownerType: Schema.Literals(["Organization", "User"]),
     permissions: Schema.Record(Schema.String, Schema.String),
+    appMode: Schema.OptionFromOptionalKey(Schema.Literals(["jive-app", "custom-app"])),
     privateKeyPem: Schema.OptionFromOptionalKey(Schema.String),
     webhookSecret: Schema.OptionFromOptionalKey(Schema.String),
   }),
@@ -226,11 +228,126 @@ export const storedAppWebhookSecretOf = (blob: string): Option.Option<{ readonly
     ),
   );
 
+/** Extracts custody metadata (`installationId`, `appId`, `maybeAppMode`, `hasPrivateKey`, `maybeWebhookSecret`) from an opened GitHub App blob. */
+export const storedAppMetadataOf = (
+  blob: string,
+): Option.Option<{
+  readonly installationId: number;
+  readonly appId: string;
+  readonly maybeAppMode: Option.Option<GitHubAppMode>;
+  readonly hasPrivateKey: boolean;
+  readonly maybeWebhookSecret: Option.Option<string>;
+}> =>
+  Option.map(storedAppTokenOf(blob), (stored) => {
+    const maybeWebhookSecret = Option.filter(
+      Option.map(stored.webhookSecret, (value) => value.trim()),
+      (value) => value.length > 0,
+    );
+    const hasPrivateKey = Option.isSome(
+      Option.filter(
+        Option.map(stored.privateKeyPem, (value) => value.trim()),
+        (value) => value.length > 0,
+      ),
+    );
+    return {
+      installationId: stored.installationId,
+      appId: stored.appId.trim(),
+      maybeAppMode: stored.appMode,
+      hasPrivateKey,
+      maybeWebhookSecret,
+    };
+  });
+
+export type ResolvedGitHubAppSigner =
+  | { readonly status: "ready"; readonly mode: GitHubAppMode; readonly appId: string; readonly signer: GitHubAppJwtSigner }
+  | { readonly status: "jiveAppNotConfigured" }
+  | { readonly status: "customAppMissingPrivateKey" }
+  | { readonly status: "invalidAppId" };
+
+/**
+ * Resolves the RS256 JWT signer for a stored GitHub App connection under strict multi-tenant custody isolation:
+ * - `jive-app` exclusively uses Jive's configured `GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY`.
+ * - `custom-app` strictly requires its own sealed `privateKeyPem` with ZERO fallback to Jive's env key.
+ * - Legacy blobs without an explicit `appMode` are treated as `custom-app` whenever they carry a `privateKeyPem` or
+ *   their `appId` differs from Jive's configured `GITHUB_APP_ID`, failing closed when `privateKeyPem` is missing.
+ */
+export const resolveGitHubAppSigner = ({
+  appId,
+  maybeAppMode,
+  maybePrivateKeyPem,
+  maybeAppConfig,
+}: {
+  readonly appId: string;
+  readonly maybeAppMode: Option.Option<GitHubAppMode>;
+  readonly maybePrivateKeyPem: Option.Option<string>;
+  readonly maybeAppConfig: Option.Option<GitHubAppConfig>;
+}): ResolvedGitHubAppSigner => {
+  const trimmedAppId = appId.trim();
+  const maybeNonEmptyKey = Option.filter(
+    Option.map(maybePrivateKeyPem, (value) => value.trim()),
+    (value) => value.length > 0,
+  );
+
+  if (Option.contains(maybeAppMode, "custom-app")) {
+    if (!isNumericId(trimmedAppId)) return { status: "invalidAppId" };
+    if (Option.isNone(maybeNonEmptyKey)) return { status: "customAppMissingPrivateKey" };
+    return {
+      status: "ready",
+      mode: "custom-app",
+      appId: trimmedAppId,
+      signer: createPemGitHubAppJwtSigner(trimmedAppId, maybeNonEmptyKey.value),
+    };
+  }
+
+  if (Option.contains(maybeAppMode, "jive-app")) {
+    if (Option.isNone(maybeAppConfig)) return { status: "jiveAppNotConfigured" };
+    const config = maybeAppConfig.value;
+    if (trimmedAppId.length > 0 && trimmedAppId !== config.appId) return { status: "invalidAppId" };
+    return {
+      status: "ready",
+      mode: "jive-app",
+      appId: config.appId,
+      signer: createPemGitHubAppJwtSigner(config.appId, config.privateKey),
+    };
+  }
+
+  // Legacy blob created before explicit `appMode`:
+  if (Option.isSome(maybeNonEmptyKey)) {
+    if (!isNumericId(trimmedAppId)) return { status: "invalidAppId" };
+    return {
+      status: "ready",
+      mode: "custom-app",
+      appId: trimmedAppId,
+      signer: createPemGitHubAppJwtSigner(trimmedAppId, maybeNonEmptyKey.value),
+    };
+  }
+  if (Option.isNone(maybeAppConfig)) return { status: "jiveAppNotConfigured" };
+  const config = maybeAppConfig.value;
+  if (trimmedAppId.length > 0 && trimmedAppId !== config.appId) {
+    return { status: "customAppMissingPrivateKey" };
+  }
+  return {
+    status: "ready",
+    mode: "jive-app",
+    appId: config.appId,
+    signer: createPemGitHubAppJwtSigner(config.appId, config.privateKey),
+  };
+};
+
 /** The token GitHub's own calls carry, out of a sealed blob. A blob this connector didn't write holds none. */
 export const tokenOf = (blob: string): GitHubToken => {
   const maybeApp = storedAppTokenOf(blob);
   if (Option.isSome(maybeApp)) {
-    const { accessToken, installationId, appId, owner, ownerType, privateKeyPem, webhookSecret } = maybeApp.value;
+    const {
+      accessToken,
+      installationId,
+      appId,
+      owner,
+      ownerType,
+      appMode: maybeAppMode,
+      privateKeyPem: maybePrivateKeyPem,
+      webhookSecret: maybeWebhookSecret,
+    } = maybeApp.value;
     return {
       kind: "github-app",
       accessToken,
@@ -239,8 +356,9 @@ export const tokenOf = (blob: string): GitHubToken => {
       appId,
       owner,
       ownerType,
-      maybePrivateKeyPem: privateKeyPem,
-      maybeWebhookSecret: webhookSecret,
+      maybeAppMode,
+      maybePrivateKeyPem,
+      maybeWebhookSecret,
     };
   }
   return pipe(
@@ -384,6 +502,7 @@ function* mintInstallationToken({
   owner,
   ownerType,
   fallbackPermissions,
+  maybeAppMode,
   maybePrivateKeyPem,
   maybeWebhookSecret,
   appJwt,
@@ -394,6 +513,7 @@ function* mintInstallationToken({
   readonly owner: string;
   readonly ownerType: "Organization" | "User";
   readonly fallbackPermissions: Readonly<Record<string, string>>;
+  readonly maybeAppMode: Option.Option<GitHubAppMode>;
   readonly maybePrivateKeyPem: Option.Option<string>;
   readonly maybeWebhookSecret: Option.Option<string>;
   readonly appJwt: string;
@@ -418,6 +538,7 @@ function* mintInstallationToken({
         owner,
         ownerType,
         permissions,
+        appMode: maybeAppMode,
         privateKeyPem: maybePrivateKeyPem,
         webhookSecret: maybeWebhookSecret,
       }),
@@ -447,8 +568,9 @@ function* exchangeGitHubApp({
   const doing = "connecting Jive GitHub App";
   if (Option.isNone(maybeAppConfig)) return yield* refusalWithCode("appNotConfigured");
   const appConfig = maybeAppConfig.value;
+  const signer = createPemGitHubAppJwtSigner(appConfig.appId, appConfig.privateKey);
   const appJwt = yield* pipe(
-    signGitHubAppJwt({ appId: appConfig.appId, privateKey: appConfig.privateKey, nowMs: Date.now() }),
+    signer.signJwt(Date.now()),
     Effect.mapError(() => refusalWithCode("appNotConfigured")),
   );
   const http = yield* GitHubHttp;
@@ -471,6 +593,7 @@ function* exchangeGitHubApp({
     owner: installation.account.login,
     ownerType: installation.account.type,
     fallbackPermissions: installation.permissions,
+    maybeAppMode: Option.some("jive-app"),
     maybePrivateKeyPem: Option.none(),
     maybeWebhookSecret: Option.none(),
     appJwt,
@@ -489,14 +612,12 @@ function* exchangeCustomGitHubApp({
   maybePrivateKey,
   maybeWebhookSecret,
   requested,
-  maybeAppConfig,
 }: {
   readonly appId: string;
   readonly installationId: number | string;
   readonly maybePrivateKey: Option.Option<string>;
   readonly maybeWebhookSecret: Option.Option<string>;
   readonly requested: ReadonlyArray<RequestedResource>;
-  readonly maybeAppConfig: Option.Option<GitHubAppConfig>;
 }): Effect.fn.Return<
   {
     readonly credential: Credential;
@@ -520,26 +641,21 @@ function* exchangeCustomGitHubApp({
     Option.map(maybePrivateKey, (value) => value.trim()),
     (value) => value.length > 0,
   );
-  let maybeSealedPrivateKeyPem = Option.none<string>();
-  let signingKey: string;
-  if (Option.isSome(maybeProvidedKey)) {
-    const normalizedPem = yield* pipe(
-      normalizeGitHubAppPrivateKeyPem(maybeProvidedKey.value),
-      Effect.mapError(() => refusalWithCode("invalidPrivateKey")),
-    );
-    maybeSealedPrivateKeyPem = Option.some(normalizedPem);
-    signingKey = normalizedPem;
-  } else {
-    if (Option.isNone(maybeAppConfig)) return yield* refusalWithCode("appNotConfigured");
-    signingKey = maybeAppConfig.value.privateKey;
+  if (Option.isNone(maybeProvidedKey)) {
+    return yield* refusalWithCode("missingPrivateKey");
   }
+  const normalizedPem = yield* pipe(
+    normalizeGitHubAppPrivateKeyPem(maybeProvidedKey.value),
+    Effect.mapError(() => refusalWithCode("invalidPrivateKey")),
+  );
   const maybeNormalizedWebhookSecret = Option.filter(
     Option.map(maybeWebhookSecret, (value) => value.trim()),
     (value) => value.length > 0,
   );
+  const signer = createPemGitHubAppJwtSigner(normalizedAppId, normalizedPem);
   const appJwt = yield* pipe(
-    signGitHubAppJwt({ appId: normalizedAppId, privateKey: signingKey, nowMs: Date.now() }),
-    Effect.mapError(() => refusalWithCode(Option.isSome(maybeSealedPrivateKeyPem) ? "invalidPrivateKey" : "appNotConfigured")),
+    signer.signJwt(Date.now()),
+    Effect.mapError(() => refusalWithCode("invalidPrivateKey")),
   );
   const http = yield* GitHubHttp;
   const answer = yield* http.appRead({ appJwt, path: ["app", "installations", normalizedInstallationId] });
@@ -555,7 +671,8 @@ function* exchangeCustomGitHubApp({
     owner: installation.account.login,
     ownerType: installation.account.type,
     fallbackPermissions: installation.permissions,
-    maybePrivateKeyPem: maybeSealedPrivateKeyPem,
+    maybeAppMode: Option.some("custom-app"),
+    maybePrivateKeyPem: Option.some(normalizedPem),
     maybeWebhookSecret: maybeNormalizedWebhookSecret,
     appJwt,
     doing,
@@ -604,7 +721,6 @@ export function* exchange({
         maybePrivateKey: brought.privateKey,
         maybeWebhookSecret: brought.webhookSecret,
         requested,
-        maybeAppConfig,
       });
     }
     return yield* gitHubFailure(`${doing}: custom-app credentials require the custom-app connection option`);
@@ -645,21 +761,28 @@ export function* refresh({
   const maybeApp = storedAppTokenOf(blob);
   if (Option.isSome(maybeApp)) {
     const stored = maybeApp.value;
-    const maybeSigningKey = Option.orElse(stored.privateKeyPem, () => Option.map(maybeAppConfig, ({ privateKey }) => privateKey));
-    if (Option.isNone(maybeSigningKey)) return yield* refusalWithCode("appNotConfigured");
-    const appId = stored.appId.trim().length > 0 ? stored.appId.trim() : Option.match(maybeAppConfig, { onNone: () => "", onSome: (config) => config.appId });
+    const resolved = resolveGitHubAppSigner({
+      appId: stored.appId,
+      maybeAppMode: stored.appMode,
+      maybePrivateKeyPem: stored.privateKeyPem,
+      maybeAppConfig,
+    });
+    if (resolved.status === "jiveAppNotConfigured") return yield* refusalWithCode("appNotConfigured");
+    if (resolved.status === "customAppMissingPrivateKey") return yield* refusalWithCode("missingPrivateKey");
+    if (resolved.status === "invalidAppId") return yield* refusalWithCode("invalidCustomApp");
     const appJwt = yield* pipe(
-      signGitHubAppJwt({ appId, privateKey: maybeSigningKey.value, nowMs: Date.now() }),
-      Effect.mapError(() => refusalWithCode(Option.isSome(stored.privateKeyPem) ? "invalidPrivateKey" : "appNotConfigured")),
+      resolved.signer.signJwt(Date.now()),
+      Effect.mapError(() => refusalWithCode(resolved.mode === "custom-app" ? "invalidPrivateKey" : "appNotConfigured")),
     );
     const { credential } = yield* mintInstallationToken({
       installationId: stored.installationId,
-      appId,
+      appId: resolved.appId,
       owner: stored.owner,
       ownerType: stored.ownerType,
       fallbackPermissions: stored.permissions,
-      maybePrivateKeyPem: stored.privateKeyPem,
-      maybeWebhookSecret: stored.webhookSecret,
+      maybeAppMode: Option.some(resolved.mode),
+      maybePrivateKeyPem: resolved.mode === "custom-app" ? stored.privateKeyPem : Option.none(),
+      maybeWebhookSecret: resolved.mode === "custom-app" ? stored.webhookSecret : Option.none(),
       appJwt,
       doing,
     });
