@@ -8,7 +8,7 @@ export const {
   options,
   setupSteps,
   forget,
-  allow,
+  clearGrants,
   issue,
   sealedOf,
   beginRefresh,
@@ -30,6 +30,5 @@ export const additionalAccountsActive: typeof connector.connection.additionalAcc
 export const connect: typeof connector.connection.connect = connector.connection.connect;
 export const connectShared: typeof connector.connection.connectShared = connector.connection.connectShared;
 export const disconnect: typeof connector.connection.disconnect = connector.connection.disconnect;
-export const authorized: typeof connector.connection.authorized = connector.connection.authorized;
 export const request: typeof connector.connection.request = connector.connection.request;
 export const importSealed: typeof connector.connection.importSealed = connector.connection.importSealed;

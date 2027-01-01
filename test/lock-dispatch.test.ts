@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { Effect, Option } from "effect";
+import { Effect, Option, Result } from "effect";
 import { gitHubSystem } from "../src/component/github/system";
 import { FakeGitHub, SOURCE_HEAD } from "./fake-github";
 
-test("dispatches the pinned organization's caller and returns GitHub's run id", async () => {
+test("dispatches the pinned repository's caller by name or numeric ID and returns GitHub's run id", async () => {
   const github = new FakeGitHub();
   try {
     github.add({ owner: "acme", name: "site" });
@@ -15,7 +15,7 @@ test("dispatches the pinned organization's caller and returns GitHub's run id", 
       package: "jive-connector-task-board-jira",
       version: "0.2.1",
       token: { accessToken: "good-token", maybeRefreshToken: Option.none() },
-      maybeImmutableIds: Option.some(["1000"]),
+      reach: ["acme"],
       repositoryImmutableId: "1000",
       ownerImmutableId: "84",
     };
@@ -27,12 +27,19 @@ test("dispatches the pinned organization's caller and returns GitHub's run id", 
     expect(github.bodies("POST")).toEqual([
       { ref: "main", return_run_details: true, inputs: { package: input.package, version: input.version, expected_head: SOURCE_HEAD } },
     ]);
+
+    // Accepts opaque numeric repository ID and enforces reach on owner.
+    github.seen = [];
+    expect(await Effect.runPromise(dispatch({ ...input, id: "1000" }))).toEqual({ status: "dispatched", runId: "321" });
+    expect(github.requests("GET")).toEqual(["/repositories/1000", "/repos/acme/site/git/ref/heads/main"]);
+    const outOfReach = await Effect.runPromise(Effect.result(dispatch({ ...input, id: "1000", reach: ["other"] })));
+    expect(Result.isFailure(outOfReach)).toBe(true);
   } finally {
     github.stop();
   }
 });
 
-test("checks actual write access on the pinned repository without writing", async () => {
+test("checks actual write access on the pinned repository by name or numeric ID without writing", async () => {
   const github = new FakeGitHub();
   try {
     github.add({ owner: "acme", name: "site" });
@@ -40,12 +47,15 @@ test("checks actual write access on the pinned repository without writing", asyn
     const input = {
       id: "acme/site",
       token: { accessToken: "good-token", maybeRefreshToken: Option.none() },
-      maybeImmutableIds: Option.some(["1000"]),
+      reach: ["acme"],
       repositoryImmutableId: "1000",
       ownerImmutableId: "84",
     };
     expect(await Effect.runPromise(probe(input))).toEqual({ writable: true });
+    expect(await Effect.runPromise(probe({ ...input, id: "1000" }))).toEqual({ writable: true });
     expect(await Effect.runPromise(probe({ ...input, ownerImmutableId: "85" }))).toEqual({ writable: false });
+    const outOfReach = await Effect.runPromise(Effect.result(probe({ ...input, id: "1000", reach: ["other"] })));
+    expect(Result.isFailure(outOfReach)).toBe(true);
     github.sourceWritable = false;
     expect(await Effect.runPromise(probe(input))).toEqual({ writable: false });
     expect(github.requests("POST")).toEqual([]);

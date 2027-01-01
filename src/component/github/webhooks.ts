@@ -1,11 +1,11 @@
 import { makeFunctionReference } from "convex/server";
 import { Array as Arr, Effect, Option, Record, Schema } from "effect";
-import { openCredential, type SystemPollEventsResult, type SystemWebhookInput, type SystemWebhookResult } from "jive-abstract-connector";
+import { openCredential, reachIncludes, type SystemPollEventsResult, type SystemWebhookInput, type SystemWebhookResult } from "jive-abstract-connector";
 import type { PullRequestEventPayload, PushEventPayload } from "jive-resource-provider-git-host";
 import { decoded, isMissing, reasonOf, succeeded, unexpected } from "./answers";
 import { gitHubFailure, type GitHubFailure } from "./failure";
 import { GitHubHttp, isGitHubAppToken, type GitHubAnswer, type GitHubToken } from "./http/interface";
-import { isNumericId, isOrganizationName } from "./names";
+import { isNumericId, isOrganizationName, parseRepositoryId } from "./names";
 import { storedAppWebhookSecretOf } from "./signIn";
 
 const SIGNATURE_PREFIX = "sha256=";
@@ -461,9 +461,12 @@ const isSeenEvent = (eventId: string, lastEventId: string): boolean => {
  */
 export function* pollEvents({
   token,
+  reach,
   maybeCursor,
 }: {
   readonly token: GitHubToken;
+  readonly organization: string;
+  readonly reach: ReadonlyArray<string>;
   readonly maybeCursor: Option.Option<string>;
 }): Effect.fn.Return<SystemPollEventsResult, GitHubFailure, GitHubHttp> {
   const doing = "polling GitHub events";
@@ -492,6 +495,9 @@ export function* pollEvents({
 
   if (Option.isSome(maybeOwner) && !isOrganizationName(maybeOwner.value)) {
     return { status: "refused" as const, reason: `"${maybeOwner.value}" isn't a valid GitHub organization or user login.` };
+  }
+  if (Option.isSome(maybeOwner) && !reachIncludes(reach, maybeOwner.value)) {
+    return { status: "refused" as const, reason: `the connection doesn't reach "${maybeOwner.value}"` };
   }
 
   const http = yield* GitHubHttp;
@@ -569,6 +575,7 @@ export function* pollEvents({
       if (Option.isNone(maybePush) || Option.isNone(maybeBranch)) continue;
       const push = maybePush.value;
       const fullName = event.repo.value.name;
+      if (!Option.exists(parseRepositoryId(fullName), ({ owner }) => reachIncludes(reach, owner))) continue;
       const deleted = isNoCommit(push.head);
       const maybeDefaultBranch = yield* defaultBranchOf(fullName);
       const maybeForced = Option.isNone(maybeDefaultBranch)
@@ -603,6 +610,7 @@ export function* pollEvents({
     if (Option.isNone(maybePrPayload)) continue;
     const { action, pull_request: pr } = maybePrPayload.value;
     const fullName = event.repo.value.name;
+    if (!Option.exists(parseRepositoryId(fullName), ({ owner }) => reachIncludes(reach, owner))) continue;
     const author = Option.getOrElse(
       Option.orElse(
         Option.map(Option.flatten(pr.user), ({ login }) => login),

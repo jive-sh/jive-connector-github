@@ -1,9 +1,10 @@
 import type { Infer } from "convex/values";
 import { Effect, Option, Schema } from "effect";
+import { reachIncludes, type SystemResolveResult } from "jive-abstract-connector";
 import type { gitHost } from "jive-resource-provider-git-host";
 import { decoded, isMissing, reasonOf, succeeded, unexpected } from "./answers";
 import type { RepositoryPin } from "./checkRuns";
-import { gitHubFailure, type GitHubFailure } from "./failure";
+import { gitHubFailure, outsideReach, type GitHubFailure } from "./failure";
 import { GitHubHttp, isGitHubAppToken, type GitHubToken } from "./http/interface";
 import { isArchiveRef, isNumericId, isOrganizationName, isRepositoryName, parseRepositoryId, repositoryId, type RepositoryName } from "./names";
 import * as organizations from "./organizations";
@@ -52,6 +53,7 @@ type PersonNeeded = { readonly status: "personNeeded"; readonly reason: string; 
 export interface NamedRepository {
   readonly token: GitHubToken;
   readonly id: string;
+  readonly reach: ReadonlyArray<string>;
 }
 
 const refused = (reason: string): Refused => ({ status: "refused", reason });
@@ -96,10 +98,53 @@ function* read(token: GitHubToken, repository: RepositoryName): Effect.fn.Return
   return body.full_name.toLowerCase() === repositoryId(repository) ? Option.some(body) : Option.none();
 }
 
-function* readByName({ token, id }: NamedRepository): Effect.fn.Return<Option.Option<GitHubRepository>, GitHubFailure, GitHubHttp> {
+/** The repository of this lasting numeric GitHub ID, verifying its owner falls within the connection's reach. */
+function* readByNumericId(
+  token: GitHubToken,
+  numericId: string,
+  reach: ReadonlyArray<string>,
+): Effect.fn.Return<Option.Option<GitHubRepository>, GitHubFailure, GitHubHttp> {
+  const doing = "reading the repository";
+  const http = yield* GitHubHttp;
+  const answer = yield* http.read({ token, path: ["repositories", numericId], query: {} });
+  if (isMissing(answer)) return Option.none();
+  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
+  const body = yield* decoded({ schema: One, answer, doing });
+  if (String(body.id) !== numericId) return Option.none();
+  if (!reachIncludes(reach, body.owner.login)) return yield* outsideReach(body.owner.login);
+  return Option.some(body);
+}
+
+/** Reads a repository by either its lasting numeric ID or `owner/name`, enforcing `reach` on its owner. */
+function* readById({ token, id, reach }: NamedRepository): Effect.fn.Return<Option.Option<GitHubRepository>, GitHubFailure, GitHubHttp> {
+  if (isNumericId(id)) return yield* readByNumericId(token, id, reach);
   const maybeName = parseRepositoryId(id);
   if (Option.isNone(maybeName)) return Option.none();
-  return yield* read(token, maybeName.value);
+  if (!reachIncludes(reach, maybeName.value.owner)) return yield* outsideReach(maybeName.value.owner);
+  const maybeRepository = yield* read(token, maybeName.value);
+  if (Option.isSome(maybeRepository) && !reachIncludes(reach, maybeRepository.value.owner.login)) {
+    return yield* outsideReach(maybeRepository.value.owner.login);
+  }
+  return maybeRepository;
+}
+
+/** Resolves `owner/repo` to its lasting numeric GitHub repository ID. */
+export function* resolve({
+  token,
+  name,
+  reach,
+}: {
+  readonly token: GitHubToken;
+  readonly name: string;
+  readonly reach: ReadonlyArray<string>;
+}): Effect.fn.Return<SystemResolveResult, GitHubFailure, GitHubHttp> {
+  const maybeName = parseRepositoryId(name);
+  if (Option.isNone(maybeName)) return { status: "not_found" };
+  if (!reachIncludes(reach, maybeName.value.owner)) return yield* outsideReach(maybeName.value.owner);
+  const maybeRepository = yield* read(token, maybeName.value);
+  if (Option.isNone(maybeRepository)) return { status: "not_found" };
+  if (!reachIncludes(reach, maybeRepository.value.owner.login)) return yield* outsideReach(maybeRepository.value.owner.login);
+  return { status: "resolved", immutableId: immutableIdOf(maybeRepository.value) };
 }
 
 /** A retry also finishes any protection left undone after the repository was created. */
@@ -138,13 +183,16 @@ function* nameDefaultBranch(
 export function* create({
   token,
   spec,
+  reach,
 }: {
   readonly token: GitHubToken;
   readonly spec: Infer<Provided["spec"]>;
+  readonly reach: ReadonlyArray<string>;
 }): Effect.fn.Return<Ready | Refused | InProgress, GitHubFailure, GitHubHttp> {
   if (!isOrganizationName(spec.organization) || !isRepositoryName(spec.name))
     return refused(`"${spec.organization}/${spec.name}" isn't a name GitHub gives a repository`);
   if (!isArchiveRef(spec.defaultBranch)) return refused(`"${spec.defaultBranch}" isn't a name for a default branch`);
+  if (!reachIncludes(reach, spec.organization)) return yield* outsideReach(spec.organization);
   const signing = Option.getOrElse(Option.fromUndefinedOr(spec.requireSignedCommits), () => true);
   const maybeExisting = yield* read(token, { owner: spec.organization, name: spec.name });
   if (Option.isSome(maybeExisting)) {
@@ -155,7 +203,7 @@ export function* create({
     return yield* finished(token, existing, signing);
   }
 
-  const maybeOrganization = yield* organizations.found({ token, id: spec.organization });
+  const maybeOrganization = yield* organizations.found({ token, id: spec.organization, reach });
   if (Option.isNone(maybeOrganization)) return refused(`GitHub has no organization ${spec.organization} that the connected account can see`);
   // Asked before anything is created, because the sign-in can't delete what it created.
   if (spec.visibility === "private" && isFree(maybeOrganization.value.maybePlan)) {
@@ -189,7 +237,7 @@ export function* create({
 export function* get(
   named: NamedRepository,
 ): Effect.fn.Return<{ readonly status: "found"; readonly resource: Repository } | Missing, GitHubFailure, GitHubHttp> {
-  const maybeRepository = yield* readByName(named);
+  const maybeRepository = yield* readById(named);
   return Option.isNone(maybeRepository) ? { status: "missing" } : { status: "found", resource: yield* resourceOf(named.token, maybeRepository.value) };
 }
 
@@ -257,11 +305,14 @@ function* listOwnerRepositories({
 export function* list({
   token,
   parent,
+  reach,
 }: {
   readonly token: GitHubToken;
   readonly parent: { readonly organization: string };
+  readonly reach: ReadonlyArray<string>;
 }): Effect.fn.Return<ReadonlyArray<Repository>, GitHubFailure, GitHubHttp> {
   if (!isOrganizationName(parent.organization)) return yield* gitHubFailure(`"${parent.organization}" isn't a name GitHub gives an organization`);
+  if (!reachIncludes(reach, parent.organization)) return yield* outsideReach(parent.organization);
   const repositories = yield* listOwnerRepositories({
     token,
     owner: parent.organization,
@@ -277,16 +328,17 @@ export function* list({
 export function* update({
   token,
   id,
+  reach,
   changes,
 }: NamedRepository & { readonly changes: Infer<Provided["changes"]> }): Effect.fn.Return<Ready | Refused | Missing, GitHubFailure, GitHubHttp> {
-  const maybeRepository = yield* readByName({ token, id });
+  const maybeRepository = yield* readById({ token, id, reach });
   if (Option.isNone(maybeRepository)) return { status: "missing" };
   let repository = maybeRepository.value;
   const maybeName = Option.fromUndefinedOr(changes.name);
   const maybeVisibility = Option.fromUndefinedOr(changes.visibility);
   if (Option.isSome(maybeName) && !isRepositoryName(maybeName.value)) return refused(`"${maybeName.value}" isn't a name GitHub gives a repository`);
   if (Option.contains(maybeVisibility, "private") && visibilityOf(repository) === "public") {
-    const maybeOrganization = yield* organizations.found({ token, id: repository.owner.login });
+    const maybeOrganization = yield* organizations.found({ token, id: repository.owner.login, reach });
     if (isFree(Option.flatMap(maybeOrganization, ({ maybePlan }) => maybePlan)))
       return refused(
         `GitHub's free plan doesn't protect a private repository's branches, so making ${repository.full_name} private would end its protection. Nothing was changed.`,
@@ -326,7 +378,7 @@ export function* update({
 
 /** Deleting needs `delete_repo`, which no connection asks for. */
 export function* remove(named: NamedRepository): Effect.fn.Return<Missing | PersonNeeded, GitHubFailure, GitHubHttp> {
-  const maybeRepository = yield* readByName(named);
+  const maybeRepository = yield* readById(named);
   if (Option.isNone(maybeRepository)) return { status: "missing" };
   const { full_name } = maybeRepository.value;
   return {
@@ -340,7 +392,7 @@ const ArchiveRepository = Schema.fromJsonString(
   Schema.Struct({
     id: Schema.Number,
     full_name: Schema.String,
-    owner: Schema.Struct({ id: Schema.Number }),
+    owner: Schema.Struct({ id: Schema.Number, login: Schema.String }),
     private: Schema.Boolean,
   }),
 );
@@ -359,57 +411,82 @@ const encodeLink = Schema.encodeSync(
 );
 
 /**
- * GitHub's archive redirect, never followed. Pinned reads address GitHub by immutable repository ID and return
- * only the redirect for the verified commit in that repository.
+ * GitHub's archive redirect, never followed. Accepts either `owner/name` or a lasting numeric repository ID, and when
+ * pinned verifies the repository's immutable IDs and exact commit SHA before returning the redirect.
  */
 export function* archiveLink({
   token,
   id,
+  reach,
   ref,
   maybePin,
-  maybeImmutableIds,
 }: NamedRepository & {
   readonly ref: string;
   readonly maybePin: Option.Option<RepositoryPin>;
-  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<ArchiveLink, GitHubFailure, GitHubHttp> {
-  const maybeName = parseRepositoryId(id);
-  if (Option.isNone(maybeName)) return { status: "missing" };
   if (!isArchiveRef(ref)) return yield* gitHubFailure("The ref must be a branch, tag or whole commit hash of the repository");
-  const { owner, name } = maybeName.value;
-  const named = repositoryId({ owner, name });
-  const http = yield* GitHubHttp;
-  let path = ["repos", owner, name];
-  let privateArchive = false;
-  if (Option.isNone(maybePin)) {
-    if (Option.isSome(maybeImmutableIds)) return yield* gitHubFailure("An immutable ID grant requires a repository and owner pin");
-  } else {
+  if (Option.isSome(maybePin)) {
     const pin = maybePin.value;
-    if (
-      !isNumericId(pin.repositoryImmutableId) ||
-      !isNumericId(pin.ownerImmutableId) ||
-      !Option.exists(maybeImmutableIds, (pinned) => pinned.includes(pin.repositoryImmutableId))
-    ) {
-      return yield* gitHubFailure("The archive pin requires an immutable ID grant on this repository");
+    if (!isNumericId(pin.repositoryImmutableId) || !isNumericId(pin.ownerImmutableId)) {
+      return yield* gitHubFailure("Invalid archive repository pin");
     }
     if (!commitSha.test(ref)) return yield* gitHubFailure("A pinned archive requires a full commit SHA");
-    path = ["repositories", pin.repositoryImmutableId];
+  }
+
+  const http = yield* GitHubHttp;
+  let path: ReadonlyArray<string>;
+  let named: string;
+  let privateArchive = false;
+
+  if (isNumericId(id)) {
+    if (Option.isSome(maybePin) && maybePin.value.repositoryImmutableId !== id) return { status: "missing" };
+    path = ["repositories", id];
     const found = yield* http.read({ token, path, query: {} });
     if (isMissing(found)) return { status: "missing" };
-    if (!succeeded(found)) return yield* unexpected({ answer: found, doing: "verifying the pinned archive repository" });
-    const repository = yield* decoded({ schema: ArchiveRepository, answer: found, doing: "verifying the pinned archive repository" });
-    if (
-      String(repository.id) !== pin.repositoryImmutableId ||
-      String(repository.owner.id) !== pin.ownerImmutableId ||
-      repository.full_name.toLowerCase() !== named
-    )
-      return { status: "missing" };
+    if (!succeeded(found)) return yield* unexpected({ answer: found, doing: "verifying the archive repository" });
+    const repository = yield* decoded({ schema: ArchiveRepository, answer: found, doing: "verifying the archive repository" });
+    if (String(repository.id) !== id) return { status: "missing" };
+    if (!reachIncludes(reach, repository.owner.login)) return yield* outsideReach(repository.owner.login);
+    if (Option.isSome(maybePin) && String(repository.owner.id) !== maybePin.value.ownerImmutableId) return { status: "missing" };
+    named = repository.full_name.toLowerCase();
     privateArchive = repository.private;
-    const resolved = yield* http.read({ token, path: [...path, "commits", ref], query: {} });
-    if (isMissing(resolved) || resolved.status === 422) return { status: "missing" };
-    if (!succeeded(resolved)) return yield* unexpected({ answer: resolved, doing: "verifying the pinned archive commit" });
-    const { sha } = yield* decoded({ schema: ArchiveCommit, answer: resolved, doing: "verifying the pinned archive commit" });
-    if (sha !== ref) return { status: "missing" };
+    if (Option.isSome(maybePin)) {
+      const resolved = yield* http.read({ token, path: [...path, "commits", ref], query: {} });
+      if (isMissing(resolved) || resolved.status === 422) return { status: "missing" };
+      if (!succeeded(resolved)) return yield* unexpected({ answer: resolved, doing: "verifying the pinned archive commit" });
+      const { sha } = yield* decoded({ schema: ArchiveCommit, answer: resolved, doing: "verifying the pinned archive commit" });
+      if (sha !== ref) return { status: "missing" };
+    }
+  } else {
+    const maybeName = parseRepositoryId(id);
+    if (Option.isNone(maybeName)) return { status: "missing" };
+    const { owner, name } = maybeName.value;
+    if (!reachIncludes(reach, owner)) return yield* outsideReach(owner);
+    named = repositoryId({ owner, name });
+    if (Option.isNone(maybePin)) {
+      path = ["repos", owner, name];
+    } else {
+      const pin = maybePin.value;
+      path = ["repositories", pin.repositoryImmutableId];
+      const found = yield* http.read({ token, path, query: {} });
+      if (isMissing(found)) return { status: "missing" };
+      if (!succeeded(found)) return yield* unexpected({ answer: found, doing: "verifying the pinned archive repository" });
+      const repository = yield* decoded({ schema: ArchiveRepository, answer: found, doing: "verifying the pinned archive repository" });
+      if (
+        String(repository.id) !== pin.repositoryImmutableId ||
+        String(repository.owner.id) !== pin.ownerImmutableId ||
+        repository.full_name.toLowerCase() !== named
+      ) {
+        return { status: "missing" };
+      }
+      if (!reachIncludes(reach, repository.owner.login)) return yield* outsideReach(repository.owner.login);
+      privateArchive = repository.private;
+      const resolved = yield* http.read({ token, path: [...path, "commits", ref], query: {} });
+      if (isMissing(resolved) || resolved.status === 422) return { status: "missing" };
+      if (!succeeded(resolved)) return yield* unexpected({ answer: resolved, doing: "verifying the pinned archive commit" });
+      const { sha } = yield* decoded({ schema: ArchiveCommit, answer: resolved, doing: "verifying the pinned archive commit" });
+      if (sha !== ref) return { status: "missing" };
+    }
   }
 
   const askedAt = Date.now();

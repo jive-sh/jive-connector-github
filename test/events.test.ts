@@ -350,7 +350,7 @@ describe("events:receive and events:poll on the GitHub Convex component", () => 
     });
     const polled = await run("events:poll", {
       connection,
-      caller: { organization: "org", holder: "events:poller" },
+      organization: "org",
       cursor: JSON.stringify({ owner: "acme" }),
     });
     const at = Date.parse("2026-12-31T09:00:00Z");
@@ -386,7 +386,7 @@ describe("events:receive and events:poll on the GitHub Convex component", () => 
     repo: { name: repository },
     payload: { repository_id: 1000, push_id: Number(id), ref: "refs/heads/main", head, before },
   });
-  const poller = { organization: "org", holder: "events:poller" };
+  const organization = "org";
 
   test.each([
     { name: "a repository that was deleted (404)", repository: "Acme/Gone", refusal: Option.none<{ status: number; message: string }>() },
@@ -413,7 +413,7 @@ describe("events:receive and events:poll on the GitHub Convex component", () => 
         pushApiEvent("200", repository, "1".repeat(40), "2".repeat(40)),
       ],
     });
-    const polled = await run("events:poll", { connection, caller: poller, cursor: JSON.stringify({ owner: "acme" }) });
+    const polled = await run("events:poll", { connection, organization, cursor: JSON.stringify({ owner: "acme" }) });
     expect(polled).toMatchObject({ status: "polled", events: [{ eventId: "gh-event:300", eventType: "pull_request.opened" }] });
     expect(polled).toHaveProperty("events", [expect.objectContaining({ eventId: "gh-event:300" })]);
     expect(JSON.parse(Schema.decodeUnknownSync(Schema.Struct({ nextCursor: Schema.String }))(polled).nextCursor)).toMatchObject({ lastEventId: "300" });
@@ -428,9 +428,9 @@ describe("events:receive and events:poll on the GitHub Convex component", () => 
     github.orgEvents.set("acme", { etag: '"etag-busy"', events: [pushApiEvent("400", "Acme/Site", "1".repeat(40), "2".repeat(40))] });
     github.compares.set(`${"1".repeat(40)}...${"2".repeat(40)}`, "ahead");
     const cursor = JSON.stringify({ owner: "acme" });
-    expect(await run("events:poll", { connection, caller: poller, cursor })).toMatchObject({ status: "refused" });
+    expect(await run("events:poll", { connection, organization, cursor })).toMatchObject({ status: "refused" });
     github.maybeRepositoryRefusal = Option.none();
-    expect(await run("events:poll", { connection, caller: poller, cursor })).toMatchObject({
+    expect(await run("events:poll", { connection, organization, cursor })).toMatchObject({
       status: "polled",
       events: [{ eventId: "gh-event:400", eventType: "push", payload: { forced: false, deleted: false } }],
     });
@@ -583,10 +583,9 @@ describe("events:receive and events:poll on the GitHub Convex component", () => 
       ],
     });
 
-    const caller = { organization: "org", holder: "events:poller" };
     const rawFirst = await run("events:poll", {
       connection,
-      caller,
+      organization: "org",
       cursor: JSON.stringify({ owner: "acme" }),
     });
     expect(rawFirst).toMatchObject({ status: "polled" });
@@ -640,7 +639,7 @@ describe("events:receive and events:poll on the GitHub Convex component", () => 
 
     // Second poll with same ETag -> 304 Not Modified, empty events, unchanged cursor!
     github.seen = [];
-    const rawSecond = await run("events:poll", { connection, caller, cursor: cursor1 });
+    const rawSecond = await run("events:poll", { connection, organization: "org", cursor: cursor1 });
     expect(rawSecond).toMatchObject({ status: "polled" });
     const second = Polled(rawSecond);
     expect(second.events).toEqual([]);
@@ -671,7 +670,7 @@ describe("events:receive and events:poll on the GitHub Convex component", () => 
         }),
       ],
     });
-    const third = Polled(await run("events:poll", { connection, caller, cursor: cursor1 }));
+    const third = Polled(await run("events:poll", { connection, organization: "org", cursor: cursor1 }));
     expect(third.events).toEqual([
       expect.objectContaining({
         eventId: "gh-event:300",
@@ -699,8 +698,7 @@ describe("events:receive and events:poll on the GitHub Convex component", () => 
       ],
     });
 
-    const caller = { organization: "org", holder: "events:poller" };
-    const first = await run("events:poll", { connection, caller });
+    const first = await run("events:poll", { connection, organization: "org" });
     expect(first).toEqual({
       status: "polled",
       events: [
@@ -715,17 +713,21 @@ describe("events:receive and events:poll on the GitHub Convex component", () => 
     });
     expect(github.requests("GET")).toEqual(["/user", "/users/ozyman42/received_events"]);
 
-    // Invalid cursor is refused cleanly before touching GitHub.
+    // Invalid cursor and out-of-reach owner are refused cleanly before touching GitHub.
     github.seen = [];
-    expect(await run("events:poll", { connection, caller, cursor: "not-json" })).toEqual({
+    expect(await run("events:poll", { connection, organization: "org", cursor: "not-json" })).toEqual({
       status: "refused",
       reason: "Invalid GitHub poll cursor.",
+    });
+    expect(await run("events:poll", { connection, organization: "org", cursor: JSON.stringify({ owner: "other" }) })).toEqual({
+      status: "refused",
+      reason: 'the connection doesn\'t reach "other"',
     });
     expect(github.seen).toEqual([]);
 
     // 401 marks the connection SignInExpired.
     github.tokens.clear();
-    expect(await run("events:poll", { connection, caller })).toMatchObject({ status: "refused" });
+    expect(await run("events:poll", { connection, organization: "org" })).toMatchObject({ status: "refused" });
     expect(await ask("connection:forOrganization", { organization: "org" })).toEqual([
       expect.objectContaining({ connection, status: { _tag: "SignInExpired" } }),
     ]);

@@ -215,24 +215,39 @@ export class GitHub {
   }
 
   /**
-   * Verifies that `GET /repos/{owner}/{name}` resolves directly (no redirect) to a repository matching `pinned`, and
-   * answers it with GitHub's own numbers, for `pinnedTo`.
+   * Reads `GET /repos/{owner}/{name}` without following redirects (so a renamed repository answers none) and returns
+   * GitHub's lasting numeric IDs for the repository and its owner.
    */
-  *verifyPinnedRepository(input: {
-    readonly repository: Repository;
-    readonly pinned: ReadonlyArray<string>;
-  }): Effect.fn.Return<OwnedRepository, GitHubFailure> {
-    const { repository, pinned } = input;
+  *repositoryByName(repository: Repository): Effect.fn.Return<Option.Option<OwnedRepository>, GitHubFailure> {
     const path = `repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.name)}`;
     const answer = yield* this.send(HttpClientRequest.get(path));
-    if (answer.status === 404 || (answer.status >= 300 && answer.status < 400)) {
-      return yield* gitHubFailure(`GitHub repository "${repositoryName(repository)}" was not found`);
-    }
+    if (answer.status === 404 || (answer.status >= 300 && answer.status < 400)) return Option.none();
     const found = yield* this.decode({ answer, path, schema: PinnedRepositoryIdentity, expected: 200 });
-    if (found.full_name.toLowerCase() !== repositoryName(repository).toLowerCase() || !pinned.includes(String(found.id))) {
-      return yield* gitHubFailure("GitHub's repository no longer matches the pinned site grant");
-    }
-    return { owner: found.owner.login.toLowerCase(), name: found.name.toLowerCase(), repositoryId: String(found.id), ownerId: String(found.owner.id) };
+    if (found.full_name.toLowerCase() !== repositoryName(repository).toLowerCase()) return Option.none();
+    return Option.some({
+      owner: found.owner.login.toLowerCase(),
+      name: found.name.toLowerCase(),
+      repositoryId: String(found.id),
+      ownerId: String(found.owner.id),
+    });
+  }
+
+  /**
+   * Reads `GET /repositories/{id}` and returns the repository's current owner, name, and lasting numeric IDs, or none
+   * when GitHub has no repository with that ID.
+   */
+  *repositoryById(repositoryId: string): Effect.fn.Return<Option.Option<OwnedRepository>, GitHubFailure> {
+    const path = `repositories/${encodeURIComponent(repositoryId)}`;
+    const answer = yield* this.send(HttpClientRequest.get(path));
+    if (answer.status === 404 || (answer.status >= 300 && answer.status < 400)) return Option.none();
+    const found = yield* this.decode({ answer, path, schema: RepositoryIdentity, expected: 200 });
+    if (String(found.id) !== repositoryId) return Option.none();
+    return Option.some({
+      owner: found.owner.login.toLowerCase(),
+      name: found.name.toLowerCase(),
+      repositoryId: String(found.id),
+      ownerId: String(found.owner.id),
+    });
   }
 
   /**

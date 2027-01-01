@@ -1,16 +1,17 @@
 import { Option, Schema, pipe, type Effect } from "effect";
+import { reachIncludes } from "jive-abstract-connector";
 import { decoded, isMissing, succeeded } from "./answers";
 import type { RepositoryPin } from "./checkRuns";
-import { gitHubFailure, type GitHubFailure } from "./failure";
+import { gitHubFailure, outsideReach, type GitHubFailure } from "./failure";
 import { GitHubHttp, type GitHubToken } from "./http/interface";
-import { hasControlCharacter, isBase64, isNumericId, isObjectId, parseRepositoryId, type RepositoryName } from "./names";
+import { hasControlCharacter, isBase64, isNumericId, isObjectId, parseRepositoryId, repositoryId } from "./names";
 
 const repository = Schema.fromJsonString(
   Schema.Struct({
     id: Schema.Number,
     node_id: Schema.String,
     full_name: Schema.String,
-    owner: Schema.Struct({ id: Schema.Number }),
+    owner: Schema.Struct({ id: Schema.Number, login: Schema.OptionFromOptionalKey(Schema.String) }),
     default_branch: Schema.String,
   }),
 );
@@ -18,7 +19,7 @@ const repositoryAccess = Schema.fromJsonString(
   Schema.Struct({
     id: Schema.Number,
     full_name: Schema.String,
-    owner: Schema.Struct({ id: Schema.Number }),
+    owner: Schema.Struct({ id: Schema.Number, login: Schema.OptionFromOptionalKey(Schema.String) }),
     archived: Schema.Boolean,
     permissions: Schema.OptionFromOptionalKey(Schema.Struct({ push: Schema.Boolean })),
   }),
@@ -85,7 +86,7 @@ interface FileDeletion {
 export interface SourceCommit {
   readonly id: string;
   readonly token: GitHubToken;
-  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
+  readonly reach: ReadonlyArray<string>;
   readonly repositoryImmutableId: string;
   readonly ownerImmutableId: string;
   readonly branch: string;
@@ -97,8 +98,11 @@ export interface SourceCommit {
 
 type Answer = { readonly status: "committed"; readonly commit: string } | { readonly status: "conflict" } | { readonly status: "missing" };
 
-/** The repository as the source operations read it at its owner and name. */
+/** The repository as the source operations read it. */
 type SourceRepository = typeof repository.Type;
+
+const ownerOf = (entry: { readonly full_name: string; readonly owner: { readonly login: Option.Option<string> } }): Option.Option<string> =>
+  Option.orElse(entry.owner.login, () => Option.map(parseRepositoryId(entry.full_name), ({ owner }) => owner));
 
 /**
  * At least one change and at most 32, additions and deletions together; a path GitHub's tree can take, never twice
@@ -128,32 +132,52 @@ function validChanges({ files, deletions }: Pick<SourceCommit, "files" | "deleti
 }
 
 /**
- * The repository of exactly this owner and name, and when a pin is given, of exactly its GitHub numbers. None when GitHub
- * has no such repository, answers another or redirects: a redirect is a renamed or moved repository, which no id names.
+ * The repository addressed by either its lasting numeric ID or `owner/name`, enforcing `reach` on its owner and
+ * verifying `maybePin` when given. A redirect on a name lookup is treated as missing.
  */
 function* readSourceRepository({
   token,
-  name,
   id,
+  reach,
   maybePin,
   purpose,
 }: {
   readonly token: GitHubToken;
-  readonly name: RepositoryName;
   readonly id: string;
+  readonly reach: ReadonlyArray<string>;
   readonly maybePin: Option.Option<RepositoryPin>;
   readonly purpose: string;
 }): Effect.fn.Return<Option.Option<SourceRepository>, GitHubFailure, GitHubHttp> {
   const http = yield* GitHubHttp;
+  if (isNumericId(id)) {
+    if (Option.isSome(maybePin) && maybePin.value.repositoryImmutableId !== id) return Option.none();
+    const found = yield* http.read({ token, path: ["repositories", id], query: {} });
+    if (isMissing(found)) return Option.none();
+    if (!succeeded(found)) return yield* gitHubFailure(`GitHub refused to read the repository ${purpose}`);
+    const entry = yield* decoded({ schema: repository, answer: found, doing: "reading the source repository" });
+    if (String(entry.id) !== id) return Option.none();
+    const maybeOwner = ownerOf(entry);
+    if (Option.isNone(maybeOwner)) return Option.none();
+    if (!reachIncludes(reach, maybeOwner.value)) return yield* outsideReach(maybeOwner.value);
+    if (Option.isSome(maybePin) && String(entry.owner.id) !== maybePin.value.ownerImmutableId) return Option.none();
+    return Option.some(entry);
+  }
+
+  const maybeName = parseRepositoryId(id);
+  if (Option.isNone(maybeName)) return Option.none();
+  const name = maybeName.value;
+  if (!reachIncludes(reach, name.owner)) return yield* outsideReach(name.owner);
   const found = yield* http.read({ token, path: ["repos", name.owner, name.name], query: {} });
   if (isMissing(found)) return Option.none();
   if (!succeeded(found)) return yield* gitHubFailure(`GitHub refused to read the repository ${purpose}`);
   const entry = yield* decoded({ schema: repository, answer: found, doing: "reading the source repository" });
+  const maybeOwner = ownerOf(entry);
+  if (Option.isSome(maybeOwner) && !reachIncludes(reach, maybeOwner.value)) return yield* outsideReach(maybeOwner.value);
   const isPinned = Option.match(maybePin, {
     onNone: () => true,
     onSome: (pin) => String(entry.id) === pin.repositoryImmutableId && String(entry.owner.id) === pin.ownerImmutableId,
   });
-  return isPinned && entry.full_name.toLowerCase() === id ? Option.some(entry) : Option.none();
+  return isPinned && entry.full_name.toLowerCase() === repositoryId(name) ? Option.some(entry) : Option.none();
 }
 
 /**
@@ -189,38 +213,29 @@ function* defaultBranchRef({
 }
 
 /**
- * The default branch and the commit at its head, read the way `commitSource` checks `expectedHead`. Without a pin, the
- * grant is on the name. With one, the grant must pin that repository, and GitHub's numbers for it and its owner must
- * still be the pin's, or it answers missing, as `archiveLink` does.
+ * The default branch and the commit at its head, read the way `commitSource` checks `expectedHead`. Accepts either
+ * `owner/name` or a lasting numeric repository ID, enforcing `reach` on its owner.
  */
 export function* defaultBranchHead({
   token,
   id,
+  reach,
   maybePin,
-  maybeImmutableIds,
 }: {
   readonly token: GitHubToken;
   readonly id: string;
+  readonly reach: ReadonlyArray<string>;
   readonly maybePin: Option.Option<RepositoryPin>;
-  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<
   { readonly status: "found"; readonly branch: string; readonly headCommit: string } | { readonly status: "missing" },
   GitHubFailure,
   GitHubHttp
 > {
-  const maybeName = parseRepositoryId(id);
-  if (Option.isNone(maybeName)) return { status: "missing" };
-  if (Option.isNone(maybePin)) {
-    if (Option.isSome(maybeImmutableIds)) return yield* gitHubFailure("An immutable ID grant requires a repository and owner pin");
-  } else if (
-    !isNumericId(maybePin.value.repositoryImmutableId) ||
-    !isNumericId(maybePin.value.ownerImmutableId) ||
-    !Option.exists(maybeImmutableIds, (pinned) => pinned.includes(maybePin.value.repositoryImmutableId))
-  ) {
-    return yield* gitHubFailure("The default branch head pin requires an immutable ID grant on this repository");
+  if (Option.isSome(maybePin) && (!isNumericId(maybePin.value.repositoryImmutableId) || !isNumericId(maybePin.value.ownerImmutableId))) {
+    return yield* gitHubFailure("Invalid default branch head repository pin");
   }
   const purpose = "for its default branch head";
-  const maybeEntry = yield* readSourceRepository({ token, name: maybeName.value, id, maybePin, purpose });
+  const maybeEntry = yield* readSourceRepository({ token, id, reach, maybePin, purpose });
   if (Option.isNone(maybeEntry)) return { status: "missing" };
   const maybeRef = yield* defaultBranchRef({ token, entry: maybeEntry.value, purpose });
   if (Option.isNone(maybeRef)) return { status: "missing" };
@@ -233,39 +248,50 @@ const dispatchedRun = Schema.fromJsonString(Schema.Struct({ workflow_run_id: Sch
 
 /** Reads repository access with the same credential that would write the commit. */
 export function* sourceWriteAccess(
-  input: Pick<SourceCommit, "token" | "id" | "maybeImmutableIds" | "repositoryImmutableId" | "ownerImmutableId">,
-): Effect.fn.Return<
-  {
-    readonly writable: boolean;
-  },
-  GitHubFailure,
-  GitHubHttp
-> {
-  const { token, id, maybeImmutableIds, repositoryImmutableId, ownerImmutableId } = input;
-  const maybeName = parseRepositoryId(id);
-  if (
-    Option.isNone(maybeName) ||
-    !isNumericId(repositoryImmutableId) ||
-    !isNumericId(ownerImmutableId) ||
-    !Option.exists(maybeImmutableIds, (pinned) => pinned.includes(repositoryImmutableId))
-  )
-    return { writable: false };
+  input: Pick<SourceCommit, "token" | "id" | "reach" | "repositoryImmutableId" | "ownerImmutableId">,
+): Effect.fn.Return<{ readonly writable: boolean }, GitHubFailure, GitHubHttp> {
+  const { token, id, reach, repositoryImmutableId, ownerImmutableId } = input;
+  if (!isNumericId(repositoryImmutableId) || !isNumericId(ownerImmutableId)) return { writable: false };
+
   const http = yield* GitHubHttp;
+  if (isNumericId(id)) {
+    if (id !== repositoryImmutableId) return { writable: false };
+    const answer = yield* http.read({ token, path: ["repositories", id], query: {} });
+    if (isMissing(answer) || answer.status === 403) return { writable: false };
+    if (!succeeded(answer)) return yield* gitHubFailure("GitHub did not answer the repository access check");
+    const found = yield* decoded({ schema: repositoryAccess, answer, doing: "checking repository access" });
+    const maybeOwner = ownerOf(found);
+    if (Option.isNone(maybeOwner)) return { writable: false };
+    if (!reachIncludes(reach, maybeOwner.value)) return yield* outsideReach(maybeOwner.value);
+    return {
+      writable:
+        String(found.id) === repositoryImmutableId &&
+        String(found.owner.id) === ownerImmutableId &&
+        !found.archived &&
+        Option.exists(found.permissions, ({ push }) => push),
+    };
+  }
+
+  const maybeName = parseRepositoryId(id);
+  if (Option.isNone(maybeName)) return { writable: false };
+  if (!reachIncludes(reach, maybeName.value.owner)) return yield* outsideReach(maybeName.value.owner);
   const answer = yield* http.read({ token, path: ["repos", maybeName.value.owner, maybeName.value.name], query: {} });
   if (isMissing(answer) || answer.status === 403) return { writable: false };
   if (!succeeded(answer)) return yield* gitHubFailure("GitHub did not answer the repository access check");
   const found = yield* decoded({ schema: repositoryAccess, answer, doing: "checking repository access" });
+  const maybeOwner = ownerOf(found);
+  if (Option.isSome(maybeOwner) && !reachIncludes(reach, maybeOwner.value)) return yield* outsideReach(maybeOwner.value);
   return {
     writable:
       String(found.id) === repositoryImmutableId &&
       String(found.owner.id) === ownerImmutableId &&
-      found.full_name.toLowerCase() === id &&
+      found.full_name.toLowerCase() === repositoryId(maybeName.value) &&
       !found.archived &&
       Option.exists(found.permissions, ({ push }) => push),
   };
 }
 
-/** Dispatches only the standard caller in the pinned repository. The callback must use the returned run ID. */
+/** Dispatches the standard lock preparation workflow in the pinned repository. The callback must use the returned run ID. */
 export function* dispatchLockPreparation(
   input: Omit<SourceCommit, "title" | "files" | "deletions"> & {
     readonly package: string;
@@ -276,13 +302,12 @@ export function* dispatchLockPreparation(
   GitHubFailure,
   GitHubHttp
 > {
-  const { token, id, maybeImmutableIds, repositoryImmutableId, ownerImmutableId, expectedHead, branch } = input;
+  const { token, id, reach, repositoryImmutableId, ownerImmutableId, expectedHead, branch } = input;
   const maybeName = parseRepositoryId(id);
   if (
-    Option.isNone(maybeName) ||
+    (!isNumericId(id) && Option.isNone(maybeName)) ||
     !isNumericId(repositoryImmutableId) ||
     !isNumericId(ownerImmutableId) ||
-    !Option.exists(maybeImmutableIds, (pinned) => pinned.includes(repositoryImmutableId)) ||
     !isObjectId(expectedHead) ||
     branch !== "main" ||
     !/^jive-(?:connector|agentic-workflow)-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(input.package) ||
@@ -292,15 +317,22 @@ export function* dispatchLockPreparation(
   ) {
     return yield* gitHubFailure("Invalid pinned lock preparation dispatch");
   }
-  const http = yield* GitHubHttp;
-  const path = ["repos", maybeName.value.owner, maybeName.value.name];
-  const found = yield* http.read({ token, path, query: {} });
-  if (isMissing(found)) return { status: "missing" };
-  if (!succeeded(found)) return yield* gitHubFailure("GitHub refused to read the repository for lock preparation");
-  const entry = yield* decoded({ schema: repository, answer: found, doing: "reading the preparation repository" });
-  if (String(entry.id) !== repositoryImmutableId || String(entry.owner.id) !== ownerImmutableId || entry.full_name.toLowerCase() !== id)
-    return { status: "missing" };
+
+  const maybeEntry = yield* readSourceRepository({
+    token,
+    id,
+    reach,
+    maybePin: Option.some({ repositoryImmutableId, ownerImmutableId }),
+    purpose: "for lock preparation",
+  });
+  if (Option.isNone(maybeEntry)) return { status: "missing" };
+  const entry = maybeEntry.value;
+  const maybeResolvedName = parseRepositoryId(entry.full_name);
+  if (Option.isNone(maybeResolvedName)) return { status: "missing" };
   if (entry.default_branch !== branch) return { status: "conflict" };
+
+  const http = yield* GitHubHttp;
+  const path = ["repos", maybeResolvedName.value.owner, maybeResolvedName.value.name];
   const head = yield* http.read({ token, path: [...path, "git", "ref", "heads", branch], query: {} });
   if (isMissing(head)) return { status: "missing" };
   if (!succeeded(head)) return yield* gitHubFailure("GitHub refused to read the preparation branch");
@@ -326,17 +358,12 @@ export function* dispatchLockPreparation(
   return { status: "dispatched", runId: String(runId) };
 }
 
-/** Authorizes the numeric repository ID, then appends through that repository's GitHub Ref ID and exact old head. */
+/** Verifies the numeric repository ID and owner within connection reach, then appends through GitHub's Ref ID and exact old head. */
 export function* commitSource(input: SourceCommit): Effect.fn.Return<Answer, GitHubFailure, GitHubHttp> {
-  const { token, id, maybeImmutableIds, repositoryImmutableId, ownerImmutableId, expectedHead, title, files, deletions } = input;
+  const { token, id, reach, repositoryImmutableId, ownerImmutableId, expectedHead, title, files, deletions } = input;
   const maybeName = parseRepositoryId(id);
-  if (
-    Option.isNone(maybeName) ||
-    !isNumericId(repositoryImmutableId) ||
-    !isNumericId(ownerImmutableId) ||
-    !Option.exists(maybeImmutableIds, (pinned) => pinned.includes(repositoryImmutableId))
-  ) {
-    return yield* gitHubFailure("Writing source requires a grant pinned to this GitHub repository");
+  if ((!isNumericId(id) && Option.isNone(maybeName)) || !isNumericId(repositoryImmutableId) || !isNumericId(ownerImmutableId)) {
+    return yield* gitHubFailure("Writing source requires a valid GitHub repository and owner ID");
   }
   const branchName = input.branch;
   if (
@@ -353,8 +380,8 @@ export function* commitSource(input: SourceCommit): Effect.fn.Return<Answer, Git
   const purpose = "for this commit";
   const maybeEntry = yield* readSourceRepository({
     token,
-    name: maybeName.value,
     id,
+    reach,
     maybePin: Option.some({ repositoryImmutableId, ownerImmutableId }),
     purpose,
   });

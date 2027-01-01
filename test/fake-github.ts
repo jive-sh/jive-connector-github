@@ -256,6 +256,12 @@ export class FakeGitHub {
     ["freebies", Option.some("free")],
     ["quiet", Option.none()],
   ]);
+  /** Numeric GitHub IDs for organizations in `plans`. */
+  orgIds = new Map<string, number>([
+    ["acme", 84],
+    ["freebies", 85],
+    ["quiet", 86],
+  ]);
   organizationDefaultBranch = "main";
   grantedScope = "read:org,repo";
   expires = true;
@@ -357,7 +363,7 @@ export class FakeGitHub {
       visibility: "public",
       default_branch: "main",
       archived: false,
-      ownerId: 84,
+      ownerId: Option.getOrElse(Option.fromUndefinedOr(this.orgIds.get(owner.toLowerCase())), () => 84),
       rulesets: [],
       recentCommits: [{ sha: this.sourceHead, commit: { verification: { verified: true, reason: "valid" } } }],
       maybeCommitsRefusal: Option.none(),
@@ -681,6 +687,16 @@ export class FakeGitHub {
 
   private api(method: string, path: Segments, body: string, query: URLSearchParams, maybeIfNoneMatch: Option.Option<string>): Response {
     if (path.is(0, "user")) {
+      if (path.count === 2 && method === "GET" && /^[1-9][0-9]*$/.test(path.at(1))) {
+        const numericId = path.at(1);
+        if (numericId === String(this.userId)) return json({ id: this.userId, login: this.userLogin });
+        const maybeOrg = Arr.findFirst([...this.orgIds], ([, id]) => String(id) === numericId);
+        if (Option.isSome(maybeOrg)) {
+          const [login, id] = maybeOrg.value;
+          return json({ id, login });
+        }
+        return notFound();
+      }
       if (path.is(1, "orgs"))
         return json(
           pageOf(
@@ -702,6 +718,13 @@ export class FakeGitHub {
       return this.userBroken ? json({ message: "Server Error" }, 500) : json({ id: this.userId, login: this.userLogin });
     }
     if (path.is(0, "users") && method === "GET") {
+      if (path.count === 2) {
+        const target = path.at(1).toLowerCase();
+        if (target === this.userLogin.toLowerCase()) return json({ id: this.userId, login: this.userLogin });
+        const maybeKnown = Arr.findFirst([...this.users], (login) => login.toLowerCase() === target);
+        if (Option.isSome(maybeKnown)) return json({ id: 99, login: maybeKnown.value });
+        return notFound();
+      }
       if (path.is(2, "repos")) {
         const target = path.at(1).toLowerCase();
         const isKnownUser = target === this.userLogin.toLowerCase() || [...this.users].some((login) => login.toLowerCase() === target);
@@ -739,6 +762,13 @@ export class FakeGitHub {
       }
       return notFound();
     }
+    if (path.is(0, "organizations") && path.count === 2 && method === "GET") {
+      const maybeOrg = Arr.findFirst([...this.orgIds], ([, id]) => String(id) === path.at(1));
+      if (Option.isNone(maybeOrg)) return notFound();
+      const [login, id] = maybeOrg.value;
+      const maybePlan = Option.flatten(Option.fromUndefinedOr(this.plans.get(login)));
+      return json({ id, login, html_url: `https://github.com/${login}`, ...Record.getSomes({ plan: Option.map(maybePlan, (name) => ({ name })) }) });
+    }
     if (path.is(0, "orgs")) {
       if (path.is(2, "events") && method === "GET") {
         const target = path.at(1).toLowerCase();
@@ -757,8 +787,10 @@ export class FakeGitHub {
       const maybeOrganization = Arr.findFirst([...this.plans], ([login]) => login.toLowerCase() === path.at(1).toLowerCase());
       if (Option.isNone(maybeOrganization)) return notFound();
       const [login, maybePlan] = maybeOrganization.value;
-      if (path.count === 2)
-        return json({ id: 1, login, html_url: `https://github.com/${login}`, ...Record.getSomes({ plan: Option.map(maybePlan, (name) => ({ name })) }) });
+      if (path.count === 2) {
+        const id = Option.getOrElse(Option.fromUndefinedOr(this.orgIds.get(login)), () => 1);
+        return json({ id, login, html_url: `https://github.com/${login}`, ...Record.getSomes({ plan: Option.map(maybePlan, (name) => ({ name })) }) });
+      }
       if (method === "GET")
         return json(
           pageOf(
@@ -961,6 +993,10 @@ export class FakeGitHub {
     if (Option.isNone(repository.maybePages)) return notFound();
     const current = repository.maybePages.value;
     if (method === "GET") return json(this.pagesAnswer(repository, current));
+    if (method === "DELETE") {
+      repository.maybePages = Option.none();
+      return empty(204);
+    }
     if (method === "PUT") {
       const changes = bodyOf(ChangedPages, body);
       if (Option.exists(changes.source, (source) => source.branch === "gh-pages") && Option.isNone(repository.maybeGhPagesHead)) {

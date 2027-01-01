@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Array as Arr, Effect, Option, Record, Result, Schema } from "effect";
-import type { SystemCtx, SystemError } from "jive-abstract-connector";
+import type { SystemError } from "jive-abstract-connector";
 import { siteFileLimits } from "jive-resource-provider-static-site-host";
 import { pathProblem } from "../src/component/github/pages/files";
-import { CI_JOB_REFUSED, githubPagesSites } from "../src/component/github/pages/sites";
+import { githubPagesSites } from "../src/component/github/pages/sites";
 import { FakeGitHub, gitBlobSha, NewTree, SERVED } from "./fake-github-pages";
 import { bodyOf, withoutDomain } from "./json";
 
@@ -25,28 +25,18 @@ const token = { accessToken: "gho_connection", maybeRefreshToken: Option.none() 
 const unused = () => {
   throw new Error("the site's code used Convex");
 };
-const ALLOW_ADMINISTER_JSON = '{"status":"allowed","immutableIds":null}';
-const REFUSE_ADMINISTER_JSON = '{"status":"refused","reason":"no administer grant"}';
-function administerQuery(replyJson: string, onAsk: () => void = () => {}): SystemCtx["runQuery"] {
-  return async () => {
-    onAsk();
-    return JSON.parse(replyJson);
-  };
-}
 const call = {
   token,
-  maybeImmutableIds: Option.none(),
   connection: "connection",
+  organization: "test",
+  reach: ["jive-sh"],
   parts: { owner: "jive-sh", name: "docs" },
-  caller: { holder: "repository:test", organization: "test" },
-  ctx: { runQuery: administerQuery(REFUSE_ADMINISTER_JSON), runMutation: unused, runAction: unused },
+  ctx: { runQuery: unused, runMutation: unused, runAction: unused },
   id,
 };
-const withAdminister = { ...call, ctx: { ...call.ctx, runQuery: administerQuery(ALLOW_ADMINISTER_JSON) } };
-/** The deploy job of jive-sh/docs, granted `publish` pinned to GitHub's repository 42. */
-const pinned = { ...call, maybeImmutableIds: Option.some(["42"]), caller: { ...call.caller, holder: "repository:42" } };
-const pinnedWithAdminister = { ...pinned, ctx: { ...call.ctx, runQuery: administerQuery(JSON.stringify({ status: "allowed", immutableIds: ["42"] })) } };
-type Call = typeof call | typeof pinned;
+/** Same repository addressed by its lasting numeric GitHub repository ID. */
+const opaque = { ...call, id: "42", parts: {} };
+type Call = typeof call | typeof opaque;
 
 const bytesOf = (value: string | Uint8Array): Uint8Array => (typeof value === "string" ? new TextEncoder().encode(value) : value);
 const base64Of = (value: string | Uint8Array): string => Buffer.from(bytesOf(value)).toString("base64");
@@ -104,92 +94,105 @@ const textsGiven = () =>
     .flatMap(({ body }) => bodyOf(NewTree, body).tree)
     .flatMap(({ content }) => Option.toArray(content));
 
-test("refuses every operation but publishing with a pinned grant, and publishing with an invalid pin, before reading GitHub's address", async () => {
-  const pages = githubPagesSites(unused);
-  const manifest = manifestOf(site);
-  const operations = [
-    pages.create({ ...pinned, spec: { repository: pinned.parts } }),
-    pages.setup({ ...pinned, repository: { provider: "git-host", resourceType: "repository", id } }),
-    pages.get(pinned),
-    pages.list({ ...pinned, parent: { owner: pinned.parts.owner } }),
-    pages.update({ ...pinned, changes: withoutDomain }),
-    pages.remove(pinned),
-    ...[Option.some([]), Option.some(["not-a-number"])].flatMap((maybeImmutableIds) => [
-      pages.publishedFiles({ ...pinned, maybeImmutableIds }),
-      pages.stageFiles({ ...pinned, maybeImmutableIds, files: [] }),
-      pages.publish({ ...pinned, maybeImmutableIds, files: manifest, message: "Deploy" }),
-      pages.publication({ ...pinned, maybeImmutableIds, revision: "a".repeat(40) }),
-    ]),
-  ];
-  for (const operation of operations) {
-    expect(await answerOf<unknown>(operation)).toEqual({ status: "refused", reason: expect.stringContaining("immutable ID grant") });
-  }
-  expect(github.requests).toEqual([]);
-});
+describe("resolve and opaque numeric repository IDs", () => {
+  test("resolves owner/repo to its numeric GitHub repository ID, returns not_found when missing or redirected, and refuses out-of-reach owners", async () => {
+    expect(await Effect.runPromise(sites().resolve({ ...call, name: id, parts: call.parts }))).toEqual({ status: "resolved", immutableId: "42" });
+    expect(await Effect.runPromise(sites().resolve({ ...call, name: "jive-sh/missing", parts: { owner: "jive-sh", name: "missing" } }))).toEqual({
+      status: "not_found",
+    });
+    expect(await answerOf(sites().resolve({ ...call, reach: ["other"], name: id, parts: call.parts }))).toEqual({
+      status: "refused",
+      reason: 'the connection doesn\'t reach "jive-sh"',
+    });
+    github.intercept = ({ path }) =>
+      path === "repos/jive-sh/docs"
+        ? Option.some(Response.json({ message: "Moved Permanently" }, { status: 301, headers: { location: `${github.url}/repositories/42` } }))
+        : Option.none();
+    expect(await Effect.runPromise(sites().resolve({ ...call, name: id, parts: call.parts }))).toEqual({ status: "not_found" });
+  });
 
-test("a job that deploys nothing may read a publication's build, and nothing else of publishing, before anything is sent", async () => {
-  const job = { ...pinned, caller: { ...pinned.caller, holder: "ci-job:42" } };
-  const pages = githubPagesSites(unused);
-  for (const operation of [
-    pages.publishedFiles(job),
-    pages.stageFiles({ ...job, files: [{ path: "index.html", contentBase64: base64Of("x") }] }),
-    pages.publish({ ...job, files: manifestOf(site), message: "Deploy" }),
-  ]) {
-    expect(await answerOf<unknown>(operation)).toEqual({ status: "refused", reason: CI_JOB_REFUSED });
-  }
-  github.pushBuilt({ branch: "gh-pages", files: site, build: "built" });
-  expect(await answerOf(sites().publication({ ...job, revision: github.head("gh-pages") }))).toEqual({ status: "served" });
-});
+  test("accepts opaque numeric ID on get/update/remove/setup/publishing and refuses out-of-reach owners", async () => {
+    const head = github.push({ branch: "gh-pages", files: site });
+    const linked = { provider: "git-host" as const, resourceType: "repository" as const, id: "42", system: "github" };
+    expect(await Effect.runPromise(sites().get(opaque))).toEqual({
+      status: "found",
+      resource: { id, url: "https://jive-sh.github.io/docs/", domain: JSON.parse("null"), revision: head },
+    });
+    expect(await Effect.runPromise(sites().setup({ ...opaque, repository: linked }))).toMatchObject({ status: "ready", resource: { id } });
+    expect(await Effect.runPromise(sites().update({ ...opaque, changes: { domain: "docs.jive.sh" } }))).toMatchObject({
+      status: "ready",
+      resource: { id, domain: "docs.jive.sh" },
+    });
+    expect(await Effect.runPromise(sites().remove(opaque))).toEqual({ status: "removed" });
 
-describe("a grant pinned to the repository's ID", () => {
-  test("reads, stages and publishes it, and its other branches and Pages settings stay as they were", async () => {
+    // Out-of-reach opaque ID is refused across every operation with zero writes.
+    github.maybePages = Option.some(SERVED);
+    const outOfReach = { ...opaque, reach: ["other"] };
+    github.requests.length = 0;
+    for (const operation of [
+      sites().get(outOfReach),
+      sites().update({ ...outOfReach, changes: { domain: "evil.example" } }),
+      sites().remove(outOfReach),
+      sites().setup({ ...outOfReach, repository: linked }),
+      sites().publishedFiles(outOfReach),
+      sites().stageFiles({ ...outOfReach, files: [{ path: "index.html", contentBase64: base64Of("x") }] }),
+      sites().publish({ ...outOfReach, files: manifestOf(site), message: "Deploy" }),
+      sites().publication({ ...outOfReach, revision: head }),
+    ]) {
+      expect(await answerOf<unknown>(operation)).toEqual({ status: "refused", reason: 'the connection doesn\'t reach "jive-sh"' });
+    }
+    expect(writes()).toEqual([]);
+
+    // Unknown numeric ID answers missing (and refused on setup) with zero writes.
+    const unknown = { ...opaque, id: "999" };
+    github.requests.length = 0;
+    expect(await Effect.runPromise(sites().get(unknown))).toEqual({ status: "missing" });
+    expect(await Effect.runPromise(sites().update({ ...unknown, changes: {} }))).toEqual({ status: "missing" });
+    expect(await Effect.runPromise(sites().remove(unknown))).toEqual({ status: "missing" });
+    expect(await Effect.runPromise(sites().setup({ ...unknown, repository: linked }))).toMatchObject({ status: "refused" });
+    expect(await Effect.runPromise(sites().publishedFiles(unknown))).toEqual({ status: "missing" });
+    expect(await Effect.runPromise(sites().stageFiles({ ...unknown, files: [] }))).toEqual({ status: "missing" });
+    expect(await Effect.runPromise(sites().publish({ ...unknown, files: manifestOf(site), message: "Deploy" }))).toEqual({ status: "missing" });
+    expect(await Effect.runPromise(sites().publication({ ...unknown, revision: head }))).toEqual({ status: "missing" });
+    expect(writes()).toEqual([]);
+  });
+
+  test("reads, stages and publishes by opaque numeric ID, and verifies owner before every request", async () => {
     const main = github.push({ branch: "main", files: { "README.md": "source" } });
-    expect(await deploy(site, pinned)).toEqual({ status: "published", revision: github.head("gh-pages") });
+    expect(await deploy(site, opaque)).toEqual({ status: "published", revision: github.head("gh-pages") });
     for (const build of github.builds) build.status = "built";
-    expect(await answerOf(sites().publication({ ...pinned, revision: github.head("gh-pages") }))).toEqual({ status: "served" });
+    expect(await answerOf(sites().publication({ ...opaque, revision: github.head("gh-pages") }))).toEqual({ status: "served" });
     expect(github.filesOf("gh-pages")).toEqual(site);
     expect(github.head("main")).toBe(main);
     expect(github.requests.every(({ path }) => path === "repositories/42" || path.startsWith("repos/jive-sh/docs"))).toBe(true);
     expect(writes().every(({ path }) => path.startsWith("repos/jive-sh/docs/git/"))).toBe(true);
-    // GitHub's repository and owner IDs are read again before each request after the pin's own check.
     const paths = github.requests.map(({ path }) => path);
     paths.forEach((path, index) => {
       if (path.startsWith("repos/jive-sh/docs/")) expect(Arr.get(paths, index - 1)).toEqual(Option.some("repositories/42"));
     });
   });
 
-  test.each([
-    { name: "another repository ID", identity: { id: 43 }, reason: "no longer matches the pinned site grant" },
-    { name: "another repository name", identity: { name: "server" }, reason: "no longer matches the pinned site grant" },
-  ])("refuses $name before anything is written", async ({ identity, reason }) => {
-    github.identity = { ...github.identity, ...identity };
-    for (const answer of [await publishedFiles(pinned), await stage(site, pinned), await publishManifest(manifestOf(site), Option.none(), pinned)]) {
-      expect(answer).toEqual({ status: "refused", reason: expect.stringContaining(reason) });
-    }
-    expect(writes()).toEqual([]);
-  });
-
   test("a transfer to another owner before the branch moves stops the publish", async () => {
     const head = github.push({ branch: "gh-pages", files: { "index.html": "old", ".nojekyll": "" } });
-    expect(await stage(site, pinned)).toMatchObject({ status: "staged" });
+    expect(await stage(site, opaque)).toMatchObject({ status: "staged" });
     github.onRequest = ({ path }) => {
       if (path.endsWith("git/commits")) github.identity.owner.id = 2002;
     };
-    expect(await publishManifest(manifestOf(site), Option.none(), pinned)).toEqual({ status: "refused", reason: expect.stringContaining("no longer matches") });
+    expect(await publishManifest(manifestOf(site), Option.none(), opaque)).toEqual({ status: "refused", reason: expect.stringContaining("no longer matches") });
     expect(github.head("gh-pages")).toBe(head);
     expect(branchMoves()).toEqual([]);
   });
 
   test("a redirect GitHub answers a moved repository with is never followed, and gh-pages stays where it was", async () => {
     const head = github.push({ branch: "gh-pages", files: { "index.html": "old", ".nojekyll": "" } });
-    expect(await stage(site, pinned)).toMatchObject({ status: "staged" });
+    expect(await stage(site, opaque)).toMatchObject({ status: "staged" });
     github.intercept = ({ method, path }) =>
       method === "PATCH" && path === "repos/jive-sh/docs/git/refs/heads/gh-pages"
         ? Option.some(
             Response.json({ message: "Moved Permanently" }, { status: 307, headers: { location: `${github.url}/repositories/42/git/refs/heads/gh-pages` } }),
           )
         : Option.none();
-    expect(await publishManifest(manifestOf(site), Option.none(), pinned)).toEqual({ status: "refused", reason: expect.stringContaining("HTTP 307") });
+    expect(await publishManifest(manifestOf(site), Option.none(), opaque)).toEqual({ status: "refused", reason: expect.stringContaining("HTTP 307") });
     expect(github.head("gh-pages")).toBe(head);
     expect(github.requests.some(({ path }) => path.startsWith("repositories/42/git/"))).toBe(false);
   });
@@ -806,11 +809,11 @@ describe("idempotent auto-provisioning on deploy", () => {
     }
   };
 
-  test("fresh first deploy auto-provisions gh-pages and Pages with a pinned grant without altering CNAME/domain", async () => {
+  test("fresh first deploy auto-provisions gh-pages and Pages by opaque numeric ID without altering CNAME/domain", async () => {
     github.maybePages = Option.none();
     const main = github.push({ branch: "main", files: { "README.md": "source" } });
 
-    const first = await deploy(site, pinned);
+    const first = await deploy(site, opaque);
     expect(first).toEqual({ status: "published", revision: github.head("gh-pages") });
     expect(github.maybePages).toEqual(Option.some(SERVED));
     expect(github.filesOf("gh-pages")).toEqual(site);
@@ -818,7 +821,6 @@ describe("idempotent auto-provisioning on deploy", () => {
     expect(pagesWrites()).toEqual([
       expect.objectContaining({ method: "POST", body: JSON.stringify({ build_type: "legacy", source: { branch: "gh-pages", path: "/" } }) }),
     ]);
-    // Every request after the initial pin check re-verifies the pinned repository and owner IDs.
     const paths = github.requests.map(({ path }) => path);
     paths.forEach((path, index) => {
       if (path.startsWith("repos/jive-sh/docs/")) expect(Arr.get(paths, index - 1)).toEqual(Option.some("repositories/42"));
@@ -827,7 +829,7 @@ describe("idempotent auto-provisioning on deploy", () => {
     // Repeat deploy is idempotent and makes zero Pages writes.
     for (const build of github.builds) build.status = "built";
     github.requests.length = 0;
-    expect(await deploy(site, pinned)).toEqual(first);
+    expect(await deploy(site, opaque)).toEqual(first);
     expect(writes()).toEqual([]);
   });
 
@@ -999,37 +1001,14 @@ describe("idempotent auto-provisioning on deploy", () => {
     }
   });
 
-  test("refuses mismatched or invalid immutable-ID pins and mid-flight transfers before creating gh-pages or Pages", async () => {
+  test("stops auto-provisioning on mid-flight owner transfer when addressed by opaque numeric ID", async () => {
     seedBlobs(site);
     github.maybePages = Option.none();
-
-    // Invalid pins and ci-job: refuse before contacting GitHub.
-    const emptyPin = { ...pinned, maybeImmutableIds: Option.some<Array<string>>([]) };
-    const nonNumericPin = { ...pinned, maybeImmutableIds: Option.some(["not-a-number"]) };
-    const ciJob = { ...pinned, caller: { ...pinned.caller, holder: "ci-job:42" } };
-    for (const bad of [emptyPin, nonNumericPin, ciJob]) {
-      expect(await publishedFiles(bad)).toMatchObject({ status: "refused" });
-      expect(await stage(site, bad)).toMatchObject({ status: "refused" });
-      expect(await publishManifest(manifestOf(site), Option.none(), bad)).toMatchObject({ status: "refused" });
-    }
-    expect(github.requests).toEqual([]);
-
-    // Mismatched repository ID refuses all deploy operations with zero writes.
-    github.identity = { ...github.identity, id: 43 };
-    for (const answer of [await publishedFiles(pinned), await stage(site, pinned), await publishManifest(manifestOf(site), Option.none(), pinned)]) {
-      expect(answer).toEqual({ status: "refused", reason: expect.stringContaining("no longer matches the pinned site grant") });
-    }
-    expect(writes()).toEqual([]);
-    expect(github.maybePages).toEqual(Option.none());
-    expect(github.refs.has("gh-pages")).toBe(false);
-
-    // Owner transfer right before POST /pages stops Pages creation.
-    github.identity = { ...github.identity, id: 42 };
     github.push({ branch: "gh-pages", files: { ".nojekyll": "" } });
     github.onRequest = ({ method, path }) => {
       if (method === "GET" && path.endsWith("git/ref/heads/gh-pages")) github.identity.owner.id = 2002;
     };
-    expect(await publishedFiles(pinned)).toEqual({ status: "refused", reason: expect.stringContaining("no longer matches") });
+    expect(await publishedFiles(opaque)).toEqual({ status: "refused", reason: expect.stringContaining("no longer matches") });
     expect(pagesWrites()).toEqual([]);
     expect(github.maybePages).toEqual(Option.none());
   });
@@ -1050,12 +1029,6 @@ describe("idempotent auto-provisioning on deploy", () => {
 
 describe("source correction and Enforce HTTPS", () => {
   const pagesPuts = () => writes().filter(({ method, path }) => method === "PUT" && path.endsWith("/pages"));
-  const seedBlobs = (files: Files) => {
-    for (const value of Object.values(files)) {
-      const bytes = bytesOf(value);
-      github.blobs.set(gitBlobSha(bytes), bytes);
-    }
-  };
 
   const wrongSources = [
     {
@@ -1076,7 +1049,7 @@ describe("source correction and Enforce HTTPS", () => {
   ];
 
   for (const { name, pages, problem } of wrongSources) {
-    test(`without administer, ${name} refuses publishedFiles, stageFiles, and publish naming the missing administer grant with zero writes`, async () => {
+    test(`publishing against ${name} refuses publishedFiles, stageFiles, and publish naming sites.setup with zero writes`, async () => {
       github.maybePages = Option.some(pages);
       for (const answer of [await publishedFiles(), await stage(site), await publishManifest(manifestOf(site))]) {
         expect(answer).toEqual({
@@ -1085,82 +1058,14 @@ describe("source correction and Enforce HTTPS", () => {
         });
         expect(answer).toEqual({
           status: "refused",
-          reason: expect.stringContaining('an "administer" grant on static-site-host.site "jive-sh/docs"'),
+          reason: expect.stringContaining('sites.setup with "administer" permission on static-site-host.site "jive-sh/docs"'),
         });
       }
       expect(writes()).toEqual([]);
     });
-
-    test(`with administer, ${name} is corrected to gh-pages at / while preserving any custom domain`, async () => {
-      github.maybePages = Option.some({ ...pages, maybeDomain: Option.some("docs.jive.sh") });
-      expect(await deploy({ ...site, CNAME: "docs.jive.sh\n" }, withAdminister)).toEqual({
-        status: "published",
-        revision: github.head("gh-pages"),
-      });
-      expect(github.maybePages).toEqual(Option.some({ ...SERVED, maybeDomain: Option.some("docs.jive.sh") }));
-      expect(pagesPuts()).toEqual([
-        expect.objectContaining({
-          body: JSON.stringify({ cname: "docs.jive.sh", build_type: "legacy", source: { branch: "gh-pages", path: "/" } }),
-        }),
-      ]);
-      expect(github.filesOf("gh-pages")).toEqual({ ...site, CNAME: "docs.jive.sh\n" });
-    });
   }
 
-  test("with administer, direct publish with expectedHeadSha: null creates gh-pages, corrects a wrong source, and publishes", async () => {
-    seedBlobs(site);
-    github.maybePages = Option.some({ ...SERVED, maybeBuildType: Option.some("workflow"), maybeSource: Option.some({ branch: "main", path: "/" }) });
-    expect(await publishManifest(manifestOf(site), Option.some(Option.none()), withAdminister)).toEqual({
-      status: "published",
-      revision: github.head("gh-pages"),
-    });
-    expect(github.maybePages).toEqual(Option.some(SERVED));
-    expect(github.filesOf("gh-pages")).toEqual(site);
-  });
-
-  test("turns on Enforce HTTPS with administer once the certificate exists (custom domain and github.io), idempotently", async () => {
-    // Custom domain with approved certificate: turns on https_enforced while preserving cname.
-    github.maybePages = Option.some({
-      ...SERVED,
-      maybeDomain: Option.some("docs.jive.sh"),
-      maybeHttpsEnforced: Option.some(false),
-      maybeHttpsCertificateState: Option.some("approved"),
-    });
-    expect(await deploy({ ...site, CNAME: "docs.jive.sh\n" }, withAdminister)).toEqual({
-      status: "published",
-      revision: github.head("gh-pages"),
-    });
-    expect(github.maybePages).toEqual(
-      Option.some({
-        ...SERVED,
-        maybeDomain: Option.some("docs.jive.sh"),
-        maybeHttpsEnforced: Option.some(true),
-        maybeHttpsCertificateState: Option.some("approved"),
-      }),
-    );
-    expect(pagesPuts()).toEqual([expect.objectContaining({ body: JSON.stringify({ cname: "docs.jive.sh", https_enforced: true }) })]);
-
-    // Repeat deploy when https_enforced is already true makes zero PUTs and never queries administer.
-    for (const build of github.builds) build.status = "built";
-    github.requests.length = 0;
-    let queries = 0;
-    const counted = { ...withAdminister, ctx: { ...call.ctx, runQuery: administerQuery(ALLOW_ADMINISTER_JSON, () => (queries += 1)) } };
-    expect(await deploy({ ...site, CNAME: "docs.jive.sh\n" }, counted)).toEqual({
-      status: "published",
-      revision: github.head("gh-pages"),
-    });
-    expect(writes()).toEqual([]);
-    expect(queries).toBe(0);
-
-    // Default *.github.io site (no custom domain) with https_enforced: false turns it on without sending cname.
-    github.maybePages = Option.some({ ...SERVED, maybeHttpsEnforced: Option.some(false), maybeHttpsCertificateState: Option.none() });
-    github.requests.length = 0;
-    expect(await deploy(site, withAdminister)).toEqual({ status: "published", revision: github.head("gh-pages") });
-    expect(github.maybePages).toEqual(Option.some(SERVED));
-    expect(pagesPuts()).toEqual([expect.objectContaining({ body: JSON.stringify({ https_enforced: true }) })]);
-  });
-
-  test("skips Enforce HTTPS cleanly while a custom domain certificate does not exist yet, both with and without administer", async () => {
+  test("skips Enforce HTTPS cleanly while a custom domain certificate does not exist yet", async () => {
     for (const maybeHttpsCertificateState of [Option.none<string>(), Option.some("authorization_pending"), Option.some("errored")]) {
       github.maybePages = Option.some({
         ...SERVED,
@@ -1185,7 +1090,7 @@ describe("source correction and Enforce HTTPS", () => {
     }
   });
 
-  test("without administer, refuses when certificate exists and Enforce HTTPS is off with zero PUT writes", async () => {
+  test("publishing refuses when certificate exists and Enforce HTTPS is off with zero PUT writes", async () => {
     for (const pages of [
       { ...SERVED, maybeDomain: Option.some("docs.jive.sh"), maybeHttpsEnforced: Option.some(false), maybeHttpsCertificateState: Option.some("approved") },
       { ...SERVED, maybeHttpsEnforced: Option.some(false), maybeHttpsCertificateState: Option.none() },
@@ -1196,46 +1101,30 @@ describe("source correction and Enforce HTTPS", () => {
       for (const answer of [await publishedFiles(), await stage(files), await publishManifest(manifestOf(files))]) {
         expect(answer).toEqual({
           status: "refused",
-          reason: expect.stringContaining('Turning on Enforce HTTPS requires an "administer" grant on static-site-host.site "jive-sh/docs"'),
+          reason: expect.stringContaining('Turning on Enforce HTTPS requires running sites.setup with "administer" permission'),
         });
       }
       expect(writes()).toEqual([]);
     }
   });
 
-  test("fixes both wrong source and Enforce HTTPS in a single PUT when administer is held, and names both when missing", async () => {
-    const pages = {
+  test("publishing names both wrong source and Enforce HTTPS when both need sites.setup", async () => {
+    github.maybePages = Option.some({
       ...SERVED,
       maybeBuildType: Option.some("workflow" as const),
       maybeSource: Option.some({ branch: "main", path: "/" }),
       maybeDomain: Option.some("docs.jive.sh"),
       maybeHttpsEnforced: Option.some(false),
       maybeHttpsCertificateState: Option.some("approved"),
-    };
-    github.maybePages = Option.some(pages);
+    });
     const refused = await publishManifest(manifestOf({ ...site, CNAME: "docs.jive.sh\n" }));
     expect(refused).toEqual({
       status: "refused",
       reason: expect.stringContaining(
-        'Correcting the Pages source and turning on Enforce HTTPS requires an "administer" grant on static-site-host.site "jive-sh/docs"',
+        'Correcting the Pages source and turning on Enforce HTTPS requires running sites.setup with "administer" permission on static-site-host.site "jive-sh/docs"',
       ),
     });
     expect(writes()).toEqual([]);
-
-    expect(await deploy({ ...site, CNAME: "docs.jive.sh\n" }, withAdminister)).toEqual({
-      status: "published",
-      revision: github.head("gh-pages"),
-    });
-    expect(pagesPuts()).toEqual([
-      expect.objectContaining({
-        body: JSON.stringify({
-          cname: "docs.jive.sh",
-          build_type: "legacy",
-          source: { branch: "gh-pages", path: "/" },
-          https_enforced: true,
-        }),
-      }),
-    ]);
   });
 
   test("create, setup, and update turn on Enforce HTTPS once the certificate exists and skip while pending", async () => {
@@ -1285,46 +1174,5 @@ describe("source correction and Enforce HTTPS", () => {
         body: JSON.stringify({ build_type: "legacy", source: { branch: "gh-pages", path: "/" }, https_enforced: true }),
       }),
     ]);
-  });
-
-  test("enforces immutable-ID pins before any PUT /pages write for both pinned and unpinned publish calls", async () => {
-    // Pinned publish + matching pinned administer re-verifies owner before PUT /pages.
-    github.maybePages = Option.some({
-      ...SERVED,
-      maybeBuildType: Option.some("workflow"),
-      maybeSource: Option.some({ branch: "main", path: "/" }),
-      maybeHttpsEnforced: Option.some(false),
-    });
-    expect(await deploy(site, pinnedWithAdminister)).toEqual({ status: "published", revision: github.head("gh-pages") });
-    expect(pagesPuts()).toHaveLength(1);
-    const paths = github.requests.map(({ path }) => path);
-    paths.forEach((path, index) => {
-      if (path.startsWith("repos/jive-sh/docs/")) expect(Arr.get(paths, index - 1)).toEqual(Option.some("repositories/42"));
-    });
-
-    // Owner transfer right before PUT /pages stops the write.
-    github.maybePages = Option.some({ ...SERVED, maybeHttpsEnforced: Option.some(false) });
-    github.requests.length = 0;
-    github.onRequest = ({ method, path }) => {
-      if (method === "GET" && path === "repos/jive-sh/docs/pages") github.identity.owner.id = 2002;
-    };
-    expect(await publishedFiles(pinnedWithAdminister)).toEqual({ status: "refused", reason: expect.stringContaining("no longer matches") });
-    expect(pagesPuts()).toEqual([]);
-
-    // Pinned publish + mismatched administer pin refuses before any write.
-    github.identity.owner.id = 1001;
-    github.onRequest = () => {};
-    const mismatchedAdmin = { ...pinned, ctx: { ...call.ctx, runQuery: administerQuery(JSON.stringify({ status: "allowed", immutableIds: ["99"] })) } };
-    expect(await publishedFiles(mismatchedAdmin)).toEqual({ status: "refused", reason: expect.stringContaining("no longer matches the pinned site grant") });
-    expect(pagesPuts()).toEqual([]);
-
-    // Unpinned publish + pinned administer verifies pin with manualRedirect before PUT /pages.
-    const pinnedAdminOnly = { ...call, ctx: { ...call.ctx, runQuery: administerQuery(JSON.stringify({ status: "allowed", immutableIds: ["42"] })) } };
-    github.identity.id = 43;
-    expect(await publishedFiles(pinnedAdminOnly)).toEqual({ status: "refused", reason: expect.stringContaining("no longer matches the pinned site grant") });
-    expect(pagesPuts()).toEqual([]);
-    github.identity.id = 42;
-    expect(await publishedFiles(pinnedAdminOnly)).toMatchObject({ status: "found" });
-    expect(pagesPuts()).toEqual([expect.objectContaining({ body: JSON.stringify({ https_enforced: true }) })]);
   });
 });
