@@ -622,9 +622,7 @@ describe("repositories.get, list, update and remove", () => {
 
   test("refuses to make private what the free plan would stop protecting, changing nothing", async () => {
     github.add({ owner: "freebies", name: "site" }).rulesets = [PROTECTING];
-    expect((await ask(system.resources.repository.update({ token, reach, id: "freebies/site", changes: { visibility: "private" } }))).status).toBe(
-      "refused",
-    );
+    expect((await ask(system.resources.repository.update({ token, reach, id: "freebies/site", changes: { visibility: "private" } }))).status).toBe("refused");
     expect(github.requests("PATCH")).toEqual([]);
   });
 
@@ -674,9 +672,7 @@ describe("repositories.archiveLink", () => {
     { name: "a short commit hash", ref: "deadbee" },
   ])("refuses a ref that is $name, and GitHub isn't asked", async ({ ref }) => {
     github.add({ owner: "acme", name: "site" });
-    expect(await failure(system.resources.repository.archiveLink({ token, reach, id: "acme/site", ref }))).toContain(
-      "branch, tag or whole commit hash",
-    );
+    expect(await failure(system.resources.repository.archiveLink({ token, reach, id: "acme/site", ref }))).toContain("branch, tag or whole commit hash");
     expect(github.seen).toEqual([]);
   });
 
@@ -858,10 +854,7 @@ describe("repositories.checkRuns", () => {
   test("a pin that isn't GitHub's numbers is refused before GitHub is asked, and numeric IDs enforce reach", async () => {
     github.add({ owner: "acme", name: "site" });
     github.checkRuns.set(`acme/site@${commit}`, runs(1));
-    for (const asked of [
-      pinnedRuns({ ...pin, ownerImmutableId: "eighty-four" }),
-      pinnedRuns({ ...pin, repositoryImmutableId: "not-a-number" }),
-    ]) {
+    for (const asked of [pinnedRuns({ ...pin, ownerImmutableId: "eighty-four" }), pinnedRuns({ ...pin, repositoryImmutableId: "not-a-number" })]) {
       expect(await failure(asked)).toContain("Invalid check runs repository pin");
     }
     expect(github.seen).toEqual([]);
@@ -1105,9 +1098,7 @@ describe("pullRequests", () => {
     open((plain) => ({ ...plain, state: "closed" }));
     expect(await ask(pullRequests().list({ token, reach, parent: { organization: "acme", repository: "site" } }))).toHaveLength(101);
     expect(
-      (await ask(pullRequests().list({ token, reach, parent: { organization: "acme", repository: "site", head: "fix-links" } }))).map(
-        ({ id }) => id,
-      ),
+      (await ask(pullRequests().list({ token, reach, parent: { organization: "acme", repository: "site", head: "fix-links" } }))).map(({ id }) => id),
     ).toEqual(["acme/site/101"]);
   });
 

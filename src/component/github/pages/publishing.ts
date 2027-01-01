@@ -151,10 +151,7 @@ function* filesAt(input: {
  * Idempotently provisions GitHub Pages when missing, and refuses without mutating Pages settings when an existing
  * site has a wrong Pages source or ready-but-unenforced HTTPS.
  */
-export function* publishedFiles(input: {
-  readonly github: GitHub;
-  readonly repository: Repository;
-}): Effect.fn.Return<PublishedFilesOutcome, GitHubFailure> {
+export function* publishedFiles(input: { readonly github: GitHub; readonly repository: Repository }): Effect.fn.Return<PublishedFilesOutcome, GitHubFailure> {
   const { github, repository } = input;
   const ensured = yield* ensurePagesSite({ github, repository });
   if (ensured.status === "refused") return ensured;
