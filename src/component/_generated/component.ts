@@ -879,6 +879,15 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       >;
     };
     repositories: {
+      accountPermission: FunctionReference<
+        "action",
+        "internal",
+        { connection: string; id: string; login: string; organization: string },
+        | { role: "administer" | "write" | "read" | "none"; status: "found" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       archiveLink: FunctionReference<
         "action",
         "internal",
@@ -1014,6 +1023,22 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      editPullRequestComment: FunctionReference<
+        "action",
+        "internal",
+        {
+          body: string;
+          comment: string;
+          connection: string;
+          id: string;
+          organization: string;
+        },
+        | { status: "edited" }
+        | { status: "notOwn" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       get: FunctionReference<
         "action",
         "internal",
@@ -1063,6 +1088,76 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      pullRequestConversation: FunctionReference<
+        "action",
+        "internal",
+        {
+          connection: string;
+          id: string;
+          number: number;
+          organization: string;
+        },
+        | {
+            account: { login: string };
+            comments: Array<{
+              author: string | null;
+              body: string;
+              byConnection: boolean;
+              createdAt: number;
+              id: string;
+              key: string | null;
+              reactions: Array<{
+                by: string | null;
+                reaction:
+                  | "+1"
+                  | "-1"
+                  | "laugh"
+                  | "confused"
+                  | "heart"
+                  | "hooray"
+                  | "rocket"
+                  | "eyes";
+              }>;
+              updatedAt: number;
+              url: string;
+            }>;
+            pullRequest: {
+              body: string | null;
+              number: number;
+              state: "open" | "closed" | "merged";
+              title: string;
+              url: string;
+            };
+            status: "found";
+          }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      reactToPullRequestComment: FunctionReference<
+        "action",
+        "internal",
+        {
+          comment: string;
+          connection: string;
+          id: string;
+          on: boolean;
+          organization: string;
+          reaction:
+            | "+1"
+            | "-1"
+            | "laugh"
+            | "confused"
+            | "heart"
+            | "hooray"
+            | "rocket"
+            | "eyes";
+        },
+        | { status: "reacted" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       remove: FunctionReference<
         "action",
         "internal",
@@ -1070,6 +1165,23 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { status: "removed" }
         | { status: "missing" }
         | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      replyToPullRequest: FunctionReference<
+        "action",
+        "internal",
+        {
+          body: string;
+          connection: string;
+          id: string;
+          key: string;
+          number: number;
+          organization: string;
+        },
+        | { comment: string; status: "posted"; url: string }
+        | { comment: string; status: "alreadyPosted"; url: string }
+        | { status: "missing" }
         | { reason: string; status: "refused" },
         Name
       >;

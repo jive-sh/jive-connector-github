@@ -13,4 +13,9 @@ export const {
   sourceWriteAccess,
   dispatchLockPreparation,
   commitSource,
+  pullRequestConversation,
+  replyToPullRequest,
+  editPullRequestComment,
+  reactToPullRequestComment,
+  accountPermission,
 } = connector.resourceType("repository");

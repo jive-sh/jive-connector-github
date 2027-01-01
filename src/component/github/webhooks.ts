@@ -1,11 +1,12 @@
 import { makeFunctionReference } from "convex/server";
 import { Array as Arr, Effect, Option, Record, Schema } from "effect";
 import { openCredential, reachIncludes, type SystemPollEventsResult, type SystemWebhookInput, type SystemWebhookResult } from "jive-abstract-connector";
-import type { PullRequestEventPayload, PushEventPayload } from "jive-resource-provider-git-host";
+import type { PullRequestCommentEventPayload, PullRequestEventPayload, PushEventPayload } from "jive-resource-provider-git-host";
 import { decoded, isMissing, reasonOf, succeeded, unexpected } from "./answers";
 import { gitHubFailure, type GitHubFailure } from "./failure";
 import { GitHubHttp, isGitHubAppToken, type GitHubAnswer, type GitHubToken } from "./http/interface";
 import { isNumericId, isOrganizationName, parseRepositoryId } from "./names";
+import { pollReactions, ReactionPositions, type PolledReactions } from "./reactions";
 import { storedAppMetadataOf } from "./signIn";
 
 const SIGNATURE_PREFIX = "sha256=";
@@ -265,6 +266,68 @@ const receivedPush = (body: string, deliveryId: string): SystemWebhookResult => 
   };
 };
 
+/**
+ * An `issue_comment` delivery, as far as it is read. `issue.pull_request` is there only when the issue is a pull request
+ * (https://docs.github.com/en/webhooks/webhook-events-and-payloads#issue_comment); `comment.user` is null for a deleted account.
+ */
+const WebhookIssueCommentBody = Schema.fromJsonString(
+  Schema.Struct({
+    action: Schema.String,
+    repository: Schema.Struct({ full_name: Schema.String }),
+    issue: Schema.Struct({
+      number: Schema.Int.check(Schema.isGreaterThan(0)),
+      pull_request: Schema.OptionFromOptionalKey(Schema.Struct({ url: Schema.String })),
+    }),
+    comment: Schema.Struct({
+      id: Schema.Int.check(Schema.isGreaterThan(0)),
+      html_url: Schema.String,
+      created_at: Schema.String,
+      user: Schema.OptionFromNullOr(Schema.Struct({ login: Schema.String })),
+    }),
+  }),
+);
+
+/**
+ * An `issue_comment` delivery as a `pull_request.comment.created` event: only for a comment just posted, only on a pull
+ * request. An edit or a deletion, or a comment on a plain issue, emits nothing. The event's id names the comment, not the
+ * delivery, so the same comment delivered twice is one event.
+ */
+const receivedIssueComment = (body: string): SystemWebhookResult => {
+  const maybeEnvelope = Schema.decodeUnknownOption(ActionEnvelope)(body);
+  if (Option.isNone(maybeEnvelope)) return { status: "refused", reason: "Invalid GitHub issue_comment webhook payload." };
+  if (maybeEnvelope.value.action !== "created") {
+    return { status: "ignored", reason: `Unhandled GitHub issue_comment action "${maybeEnvelope.value.action}"` };
+  }
+  const maybeParsed = Schema.decodeUnknownOption(WebhookIssueCommentBody)(body);
+  if (Option.isNone(maybeParsed)) return { status: "refused", reason: "Invalid GitHub issue_comment webhook payload." };
+  const { repository, issue, comment } = maybeParsed.value;
+  if (Option.isNone(issue.pull_request)) return { status: "ignored", reason: "GitHub issue_comment on a plain issue, not a pull request" };
+  const payload: PullRequestCommentEventPayload = {
+    repository: repository.full_name,
+    prNumber: issue.number,
+    commentId: String(comment.id),
+    author: Option.getOrElse(
+      Option.map(comment.user, ({ login }) => login),
+      () => "ghost",
+    ),
+    url: comment.html_url,
+  };
+  return {
+    status: "received",
+    events: [
+      {
+        provider: "git-host",
+        resourceType: "repository",
+        instance: repository.full_name,
+        eventType: "pull_request.comment.created",
+        eventId: `pull_request.comment.created:${comment.id}`,
+        occurredAt: parseTimestampMs([Option.some(comment.created_at)]),
+        payload,
+      },
+    ],
+  };
+};
+
 const InstallationEnvelope = Schema.fromJsonString(
   Schema.Struct({
     installation: Schema.OptionFromOptionalKey(
@@ -456,7 +519,8 @@ const resolveCandidateWebhookSecrets = (input: SystemWebhookInput): Effect.Effec
 
 /**
  * Verifies an inbound GitHub webhook delivery via HMAC-SHA256 (`X-Hub-Signature-256`) and normalizes `pull_request`
- * `opened` and `synchronize` events into `git-host.repository` `ResourceEvent`s.
+ * `opened` and `synchronize`, `push`, and `issue_comment` `created` on a pull request into `git-host.repository`
+ * `ResourceEvent`s. No event is emitted from a delivery whose signature doesn't verify.
  */
 export const receiveWebhook = (input: SystemWebhookInput): Effect.Effect<SystemWebhookResult, GitHubFailure> =>
   Effect.gen(function* () {
@@ -484,6 +548,7 @@ export const receiveWebhook = (input: SystemWebhookInput): Effect.Effect<SystemW
     if (maybeEvent.value === "ping") {
       return { status: "ignored" as const, reason: "GitHub ping event" };
     }
+    if (maybeEvent.value === "issue_comment") return receivedIssueComment(input.body);
     if (maybeEvent.value !== "pull_request" && maybeEvent.value !== "push") {
       return { status: "ignored" as const, reason: `Unhandled GitHub event "${maybeEvent.value}"` };
     }
@@ -537,20 +602,30 @@ export const receiveWebhook = (input: SystemWebhookInput): Effect.Effect<SystemW
     };
   });
 
+/**
+ * Where a poll is: `owner`, `etag` and `lastEventId` in GitHub's Events API, and `repositories`, where the poll of each
+ * repository's reactions is (`reactions.ts`).
+ */
 const PollCursor = Schema.fromJsonString(
   Schema.Struct({
     owner: Schema.OptionFromOptionalKey(Schema.String),
     etag: Schema.OptionFromOptionalKey(Schema.String),
     lastEventId: Schema.OptionFromOptionalKey(Schema.String),
+    repositories: Schema.OptionFromOptionalKey(ReactionPositions),
   }),
 );
+const encodeReactionPositions = Schema.encodeSync(ReactionPositions);
 
 const encodePollCursor = (cursor: {
   readonly owner: Option.Option<string>;
   readonly etag: Option.Option<string>;
   readonly lastEventId: Option.Option<string>;
+  readonly repositories: Option.Option<ReactionPositions>;
 }): Option.Option<string> => {
-  const fields = Record.getSomes(cursor);
+  const fields = {
+    ...Record.getSomes({ owner: cursor.owner, etag: cursor.etag, lastEventId: cursor.lastEventId }),
+    ...Option.match(cursor.repositories, { onNone: () => ({}), onSome: (positions) => ({ repositories: encodeReactionPositions(positions) }) }),
+  };
   return Object.keys(fields).length === 0 ? Option.none() : Option.some(JSON.stringify(fields));
 };
 
@@ -621,6 +696,7 @@ export function* pollEvents({
   let maybeOwner = Option.none<string>();
   let maybeEtag = Option.none<string>();
   let maybeLastEventId = Option.none<string>();
+  let maybeRepositories = Option.none<ReactionPositions>();
 
   if (Option.isSome(maybeCursor)) {
     const maybeParsed = Schema.decodeUnknownOption(PollCursor)(maybeCursor.value);
@@ -639,6 +715,8 @@ export function* pollEvents({
       Option.map(maybeParsed.value.lastEventId, (value) => value.trim()),
       (value) => value.length > 0,
     );
+    // Until `events.poll` is given `instances`, the repositories whose reactions are read are the cursor's.
+    maybeRepositories = maybeParsed.value.repositories;
   }
 
   if (Option.isSome(maybeOwner) && !isOrganizationName(maybeOwner.value)) {
@@ -667,13 +745,44 @@ export function* pollEvents({
     answer = yield* http.readConditional({ token, path: ["users", user.login, "received_events"], query, maybeIfNoneMatch: maybeEtag });
   }
 
-  if (answer.status === 304) {
+  /**
+   * The poll's answer: the Events API's `events`, then the reactions on the connection's keyed comments in each repository
+   * the cursor names. The repositories come from the cursor until `events.poll` is given them as `instances`: then they
+   * are those, each at the position the cursor holds for it, null for one it holds none for. A poll that found nothing new
+   * answers the cursor it was given.
+   */
+  const finish = function* (activity: {
+    readonly events: Extract<SystemPollEventsResult, { readonly status: "polled" }>["events"];
+    readonly maybeEtag: Option.Option<string>;
+    readonly maybeLastEventId: Option.Option<string>;
+    readonly unchanged: boolean;
+  }): Effect.fn.Return<SystemPollEventsResult, GitHubFailure, GitHubHttp> {
+    const maybeRead: Option.Option<PolledReactions> = Option.isSome(maybeRepositories)
+      ? Option.some(yield* pollReactions({ token, reach, positions: maybeRepositories.value, now: Date.now() }))
+      : Option.none();
+    const reacted = Option.getOrElse(
+      Option.map(maybeRead, ({ events }) => events),
+      () => [],
+    );
+    // pollReactions answers a repository's own position where it found nothing new there.
+    const samePositions = Option.match(Option.all({ read: maybeRead, given: maybeRepositories }), {
+      onNone: () => true,
+      onSome: ({ read, given }) => Object.entries(given).every(([name, at]) => Option.exists(Record.get(read.positions, name), (next) => next === at)),
+    });
+    if (activity.unchanged && reacted.length === 0 && samePositions) return { status: "polled" as const, events: [], maybeNextCursor: maybeCursor };
     return {
       status: "polled" as const,
-      events: [],
-      maybeNextCursor: maybeCursor,
+      events: [...activity.events, ...reacted],
+      maybeNextCursor: encodePollCursor({
+        owner: maybeOwner,
+        etag: activity.maybeEtag,
+        lastEventId: activity.maybeLastEventId,
+        repositories: Option.map(maybeRead, ({ positions }) => positions),
+      }),
     };
-  }
+  };
+
+  if (answer.status === 304) return yield* finish({ events: [], maybeEtag, maybeLastEventId, unchanged: true });
   if (!succeeded(answer)) return yield* unexpected({ answer, doing });
 
   const rawEvents = yield* decoded({ schema: RawGitHubEvents, answer, doing });
@@ -797,9 +906,5 @@ export function* pollEvents({
     () => maybeLastEventId,
   );
 
-  return {
-    status: "polled" as const,
-    events: normalized,
-    maybeNextCursor: encodePollCursor({ owner: maybeOwner, etag: maybeNextEtag, lastEventId: maybeNextLastEventId }),
-  };
+  return yield* finish({ events: normalized, maybeEtag: maybeNextEtag, maybeLastEventId: maybeNextLastEventId, unchanged: false });
 }

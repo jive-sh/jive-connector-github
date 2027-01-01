@@ -4,6 +4,7 @@ import type { gitHost } from "jive-resource-provider-git-host";
 import { GITHUB_APP_OPTION_ID, GITHUB_CUSTOM_APP_OPTION_ID, githubIdentity } from "../../identity";
 import { readGitHubAppConfigFromEnv, type GitHubAppConfig } from "./appAuth";
 import { checkRuns } from "./checkRuns";
+import * as conversations from "./conversations";
 import {
   credentialFor,
   customGitHubAppCredentialFor,
@@ -121,6 +122,11 @@ export const gitHubSystem = (addresses: () => GitHubAddresses, maybeAppConfig: (
         dispatchLockPreparation: execute(dispatchLockPreparation),
         commitSource: (input: Committed) =>
           ofConnection(run(() => commitSource({ ...input, deletions: Option.getOrElse(Option.fromUndefinedOr(input.deletions), () => []) }))),
+        pullRequestConversation: execute(conversations.pullRequestConversation),
+        replyToPullRequest: execute(conversations.replyToPullRequest),
+        editPullRequestComment: execute(conversations.editPullRequestComment),
+        reactToPullRequestComment: execute(conversations.reactToPullRequestComment),
+        accountPermission: execute(conversations.accountPermission),
       },
       pullRequest: {
         create: execute(pullRequests.create),

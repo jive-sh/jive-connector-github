@@ -83,6 +83,11 @@ declared site to its GitHub repository via `sites.setup` without GitHub-specific
 | `repositories.checkRuns` | Answers every check run GitHub [lists for a branch, tag or whole commit hash](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference), with GitHub's default filter, `latest`: each run's `name`, `status`, `conclusion`, and its output's `title` and `summary`. A ref GitHub has no commit for is missing. For an immutable read grant, pass `pin: { repositoryImmutableId, ownerImmutableId }`. | `read` |
 | `repositories.defaultBranchHead` | Answers the default branch's name and the commit at its head, `{ status: "found", branch, headCommit }`, resolved by [GraphQL](https://docs.github.com/en/graphql/reference/git#object-ref) exactly as `commitSource` checks `expectedHead`. A repository with no commit, or a renamed repository's old name, is missing. For an immutable read grant, pass `pin: { repositoryImmutableId, ownerImmutableId }`; a repository whose GitHub ids no longer match it is missing. | `read` |
 | `repositories.commitSource` | Appends one commit to the default branch with [`createCommitOnBranch`](https://docs.github.com/en/graphql/reference/commits#mutation-createcommitonbranch), only while that branch's head is still `expectedHead` (`conflict` otherwise) and only for the repository and owner GitHub ids the grant pins. It adds or replaces each of `files` (whole files, base64) and deletes each of `deletions` (`{ path }`, which may be left out), together or either alone: 1 to 32 changes, at most 1,000,000 base64 characters, paths of at most 512 characters, and no path twice across both lists. A deletion of a path the branch doesn't have at `expectedHead` is refused and nothing is committed, as GitHub [aborts such a commit](https://docs.github.com/en/graphql/reference/git#input-object-filechanges). | `write-source`, pinned |
+| `repositories.pullRequestConversation` | Reads one of the repository's pull requests and every [conversation comment](https://docs.github.com/en/rest/issues/comments#list-issue-comments) on it, oldest first, each with who reacted how, the account the connection acts as, and the reply key of each of the connection's replies. More than 4,000 comments are refused, never answered in part. See [Pull request conversations](#pull-request-conversations). | `read` |
+| `repositories.replyToPullRequest` | Posts a comment on one of the repository's pull requests once per `key` | `comment` |
+| `repositories.editPullRequestComment` | Replaces the text of one of the connection's replies, keeping its key; any other comment is `notOwn` | `comment` |
+| `repositories.reactToPullRequestComment` | Puts the connection's reaction on a pull request comment, or takes it off | `comment` |
+| `repositories.accountPermission` | An account's role on the repository now: `administer`, `write`, `read` or `none` | `read` |
 | `pullRequests.create` | Opens a pull request between two branches of the repository or returns the one already open between them. | A `pullRequest` grant with `write-source` on the repository ID (`acme/site`) |
 | `pullRequests.get` | Reads one by its id, `owner/name/number`, open, closed or merged, including `author` and `labels` | `read` |
 | `pullRequests.list` | Reads the repository's open pull requests, including `author` and `labels`. When `head` is given, it filters to that branch of the repository. | `read` on `*` |
@@ -182,6 +187,52 @@ id. When they don't, it answers missing, as `repositories.archiveLink` does. It 
 moves before its pages are read, because GitHub then answers the old owner and name with a redirect, which isn't
 followed.
 
+## Pull request conversations
+
+A workflow that answers comments on every pull request of a repository binds the repository, with `read` and `comment`.
+Every call is made on the repository by GitHub's lasting number for it (`/repositories/{id}/…`), read once from the id
+the call names, so nothing an argument or a comment's text says reaches another repository. A comment is GitHub's issue
+comment, whose address also reaches a plain issue's comments: an edit of or a reaction to one of those answers
+`missing` and changes nothing, as does a comment of another repository.
+
+- **The reply key** is kept in the comment, since the connector keeps nothing: the body's first line is
+  `<!-- jive-key: <the key's UTF-8 bytes in hex> -->`, which [GitHub shows nobody](https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#hiding-content-with-comments).
+  A key is 1 to 200 characters. Written in hex, it can't end the marker early, and the marker is read only at the very
+  start of a body, so a marker in the text a caller passes is text. It is read only from comments the connected account
+  wrote; in anyone else's comment a marker is text, and the comment has no key. GitHub writes an App's bot as `name[bot]`
+  in REST and as `name` in some GraphQL answers, so the connected account is compared without `[bot]`, and by its type:
+  an App's connection owns only what a `Bot` wrote, a person's only what no bot wrote. A person whose login is the App's
+  name is never the App.
+- **`replyToPullRequest`** looks for the connection's own comment under the key first, and answers it, `alreadyPosted`,
+  when there is one. Two calls with one key at the same moment can both find none and both post. So after posting, a
+  call reads the conversation again: of the connection's comments under the key the earliest is the reply, and a call
+  whose comment isn't the earliest deletes its own and answers the earliest, `alreadyPosted`. One reply remains, and both
+  calls answer it. Its watchers may have been notified of the one deleted.
+- **`editPullRequestComment`** changes only a comment the connected account wrote that carries a key. The connected
+  account can be a person's own, whose own comments it wrote too, so a comment without a key is `notOwn` and stays as it
+  is, as is every other account's.
+- **`accountPermission`** reads [GitHub's repository permission for the account](https://docs.github.com/en/rest/collaborators/collaborators#get-repository-permissions-for-a-user),
+  its highest role from every grant: the repository's, a team's, the organization's or the enterprise's. GitHub answers it
+  as a base role, which maps to the contract's words:
+
+  | GitHub's role | Answered as | Why |
+  | --- | --- | --- |
+  | [Admin](https://docs.github.com/en/organizations/managing-user-access-to-your-organizations-repositories/managing-repository-roles/repository-roles-for-an-organization#permissions-for-each-role) | `administer` | |
+  | [Maintain](https://docs.github.com/en/organizations/managing-user-access-to-your-organizations-repositories/managing-repository-roles/repository-roles-for-an-organization#permissions-for-each-role) | `write` | It may push; GitHub answers it `write` |
+  | [Write](https://docs.github.com/en/organizations/managing-user-access-to-your-organizations-repositories/managing-repository-roles/repository-roles-for-an-organization#permissions-for-each-role) | `write` | |
+  | [Triage](https://docs.github.com/en/organizations/managing-user-access-to-your-organizations-repositories/managing-repository-roles/repository-roles-for-an-organization#permissions-for-each-role) | `read` | It manages issues and pull requests but can't push; GitHub answers it `read` |
+  | [Read](https://docs.github.com/en/organizations/managing-user-access-to-your-organizations-repositories/managing-repository-roles/repository-roles-for-an-organization#permissions-for-each-role) | `read` | |
+  | [A custom role](https://docs.github.com/en/organizations/managing-user-access-to-your-organizations-repositories/managing-repository-roles/about-custom-repository-roles) | its base role's | GitHub answers the role it inherits, so it is `write` only where that role may push |
+  | None, or an account GitHub doesn't know | `none` | A login no person can have, such as a bot's, is `none` without asking |
+
+On a GitHub App connection these need two repository permissions more than before, which a `repository` now asks for:
+**Pull requests: Read** (reading a pull request) and **Issues: Read and write** (reading and posting comments, and
+[reacting to them, which only Issues covers](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps)).
+The App must ask for them first (`clanker-jive`'s settings, or an organization's own App's), and then each organization
+that installed it approves them on GitHub. Until then, the conversation calls fail with GitHub's refusal, the other
+repository calls work as before, and a new App sign-in that checks `repository` is refused for the missing permissions.
+An OAuth sign-in's `repo` covers them.
+
 ## Events a connection delivers
 
 A connection turns what happens on GitHub into typed `git-host.repository` events, which an organization delivers to the
@@ -197,6 +248,28 @@ workflows that start from them. Two functions do it:
 | --- | --- | --- |
 | `pull_request.opened`, `pull_request.synchronize` | `pull_request` with action `opened` or `synchronize` | `PullRequestEvent` with those actions |
 | `push` (0.20.0) | `push` to a branch | `PushEvent` to a branch |
+| `pull_request.comment.created` | `issue_comment` with action `created`, on a pull request | — |
+| `pull_request.comment.reacted` | — (GitHub sends no webhook for a reaction) | The reactions on the connection's keyed comments |
+
+**`pull_request.comment.created`** comes only from a signed [`issue_comment`](https://docs.github.com/en/webhooks/webhook-events-and-payloads#issue_comment)
+delivery with action `created` whose issue is a pull request. A comment on a plain issue, an edit and a deletion emit
+nothing. It carries `{ repository, prNumber, commentId, author, url }`, and its ID is `pull_request.comment.created:<comment id>`,
+so the same comment delivered twice is one event. The App, or the repository's webhook, must subscribe to **Issue comment**
+events.
+
+**`pull_request.comment.reacted`** comes from `events.poll`. It reads the repositories the cursor names, as
+`{ "repositories": { "<owner>/<name>": { "since": "<time>" | null } } }` beside the Events API's fields: a repository whose
+`since` is null starts now. For each, it lists the comments updated in the last 14 days (`sort=updated`, each next page
+asked for from the last update read, so a comment edited or deleted meanwhile moves no other past the read), keeps the
+connection's own keyed comments posted in those 14 days on a pull request, reads every page of their reactions, and emits
+each reaction given at or after `since`, `{ repository, prNumber, commentId, reaction, by }`, with the ID
+`pull_request.comment.reacted:<comment id>:<reaction id>`. The next `since` is the newest reaction read, never later than
+five minutes before the poll began, so a reaction given while the poll read is read by the next one, at the cost of some
+events delivered twice, which their IDs make one. A poll that finds nothing answers the cursor it was given; one that
+fails is refused whole. **Cost:** per poll, one GraphQL call for who the connection is; per repository, one call for the
+repository, one per page of 100 recent comments, one per pull request a keyed comment with reactions is on, and one per such comment's
+page of 100 reactions. When `events.poll` is given the repositories to ask about (`instances`), they replace the cursor's
+list, and the cursor keeps only each one's `since`.
 
 A `push` event carries the branch, the repository's default branch, the commits before and after it, and whether it was
 forced or deleted the branch. A webhook delivery says all of that. The Events API keeps only the ref and the two commits,

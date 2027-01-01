@@ -52,7 +52,7 @@ export const githubIdentity = {
             "     • Metadata: Read-only",
             "     • Pages: Read and write (if publishing GitHub Pages)",
             "   - Organization permissions: Members: Read-only (if enabling organization resource)",
-            "   - Subscribe to events: Pull request, Push",
+            "   - Subscribe to events: Pull request, Push, Issue comment",
             "   - Webhook: Active",
             "   - Webhook URL: {{webhookUrl}}",
             "   - Webhook secret: generate a strong random secret and enter it below (sealed inside this connection)",

@@ -135,6 +135,11 @@ const APP_PERMISSIONS_OF_TYPE: ReadonlyArray<{
       { name: "contents", level: "write" },
       { name: "checks", level: "read" },
       { name: "actions", level: "write" },
+      // A pull request's conversation: reading a pull request needs Pull requests; reacting to a comment, and reading its
+      // reactions, needs Issues, which also reads, posts, edits and deletes the comments
+      // (https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps).
+      { name: "pull_requests", level: "read" },
+      { name: "issues", level: "write" },
     ],
   },
   {
@@ -163,7 +168,7 @@ const APP_PERMISSION_SUMMARY: Readonly<Record<GitHubAppPermissionName, string>> 
   administration: "create repositories and manage repository settings, visibility, and branch protection rulesets",
   checks: "read commit check runs",
   contents: "read repository archives and commit source or Pages content",
-  issues: "post conversation comments on pull requests",
+  issues: "read, post, edit and react to conversation comments on pull requests",
   members: "read organization membership and plan information",
   metadata: "read basic repository metadata",
   pages: "configure GitHub Pages sites and inspect Pages builds",
