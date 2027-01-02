@@ -24,3 +24,17 @@ export {
   type Scope,
 } from "../component/github/credential";
 export type { GitHubAppInstallationToken, GitHubOAuthToken, GitHubToken } from "../component/github/http/interface";
+export {
+  GITHUB_ALLOWED_HOSTS,
+  GITHUB_API_HOST,
+  GITHUB_WEB_HOST,
+  GITHUB_WORKER_COMPATIBILITY_DATE,
+  GITHUB_WORKER_MANIFEST,
+  MAX_WORKER_ALLOWED_HOSTS,
+  gitHubServiceUrlOf,
+  isHostAllowedForGitHubWorker,
+  isSafePublicHostname,
+  isValidAllowedHost,
+  matchesAllowedHost,
+  type GitHubWorkerManifest,
+} from "../worker-manifest";
