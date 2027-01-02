@@ -110,17 +110,17 @@ async function specFor(github: FakeGitHub, kind: "personal" | "organization"): P
   };
 
   // The shared checks inspect account status. Also require the actual resource refusal for each injected failure.
-  let expectedReason = Option.none<string>();
+  let maybeExpectedReason = Option.none<string>();
   const restore = async () => {
     github.maybeEveryCall = Option.none();
     repository.default_branch = "main";
-    expectedReason = Option.none();
+    maybeExpectedReason = Option.none();
   };
   const failure = (status: number, message: string) => ({
     name: `HTTP ${status}`,
     trigger: async () => {
       github.maybeEveryCall = Option.some(() => Response.json({ message }, { status }));
-      expectedReason = Option.some(status === 401 ? "sign in again" : `HTTP ${status}`);
+      maybeExpectedReason = Option.some(status === 401 ? "sign in again" : `HTTP ${status}`);
     },
     restore,
   });
@@ -135,8 +135,8 @@ async function specFor(github: FakeGitHub, kind: "personal" | "organization"): P
     maybeSetupStep: personal ? Option.some(sshSetup(github)) : Option.none(),
     callProtectedResource: async (caller) => {
       const reply = await get(caller);
-      if (Option.isSome(expectedReason)) {
-        expect(reply).toMatchObject({ status: "refused", reason: expect.stringContaining(expectedReason.value) });
+      if (Option.isSome(maybeExpectedReason)) {
+        expect(reply).toMatchObject({ status: "refused", reason: expect.stringContaining(maybeExpectedReason.value) });
       }
       return reply;
     },
@@ -149,7 +149,7 @@ async function specFor(github: FakeGitHub, kind: "personal" | "organization"): P
       const path = personal ? "/user/repos" : `/orgs/${owner}/repos`;
       const request = Option.getOrThrow(Arr.findFirst(github.seen.slice(before), (entry) => entry.method === "GET" && entry.path === path));
       if (personal) {
-        expect(new URLSearchParams(request.query).get("affiliation")).toBe("owner");
+        expect(Option.fromNullOr(new URLSearchParams(request.query).get("affiliation"))).toEqual(Option.some("owner"));
         const signingKeys = github.seen.filter((entry) => entry.path === `/users/${owner}/ssh_signing_keys`);
         expect(signingKeys.some(({ query }) => new URLSearchParams(query).has("page", "2"))).toBe(true);
       }
@@ -158,7 +158,7 @@ async function specFor(github: FakeGitHub, kind: "personal" | "organization"): P
     maybeSecretLeakCheck: Option.some({
       triggerLeak: async () => {
         repository.default_branch = currentToken();
-        expectedReason = Option.some("gave an answer that can't be returned");
+        maybeExpectedReason = Option.some("gave an answer that can't be returned");
       },
       restore,
     }),
